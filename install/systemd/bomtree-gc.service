@@ -1,0 +1,7 @@
+[Unit]
+Description=Bomtree Store Garbage Collection
+Documentation=https://github.com/bomtree/bomtree-system
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/bomtree gc --store /bomtree --run-dir /run/bomtree --socket /run/bomtree/bomtreed.sock
