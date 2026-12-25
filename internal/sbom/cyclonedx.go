@@ -1,0 +1,131 @@
+package sbom
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+
+	"github.com/bomtree/bomtree-system/internal/eval"
+	"github.com/bomtree/bomtree-system/internal/ref"
+	"github.com/bomtree/bomtree-system/internal/store"
+)
+
+// ExportCycloneDX emits a deterministic CycloneDX 1.6 JSON document covering every
+// package, build tool, runtime library, and first-class source dependency in g.
+func ExportCycloneDX(g *eval.Graph, st *store.Store, opts Options) ([]byte, error) {
+	if g == nil {
+		return nil, fmt.Errorf("cannot export SBOM for nil graph")
+	}
+	opts = opts.normalize()
+
+	nodeIDs := make([]string, 0, len(g.Nodes))
+	for id := range g.Nodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+
+	components := make([]map[string]any, 0, len(nodeIDs))
+	dependencies := make([]map[string]any, 0, len(nodeIDs))
+
+	for _, id := range nodeIDs {
+		n := g.Nodes[id]
+		compType := "application"
+		if n.Kind == "source" {
+			compType = "library"
+		}
+
+		hashes := []map[string]string{}
+		if n.Source.Hash != "" {
+			hashes = append(hashes, map[string]string{
+				"alg":     "SHA-256",
+				"content": store.TrimHashPrefix(n.Source.Hash),
+			})
+		}
+		outHash := lookupOutputHash(st, n.InputHash)
+		if outHash != "" {
+			hashes = append(hashes, map[string]string{
+				"alg":     "SHA-256",
+				"content": store.TrimHashPrefix(outHash),
+			})
+		}
+
+		props := []map[string]string{
+			{"name": "bomtree:kind", "value": n.Kind},
+			{"name": "bomtree:repo", "value": n.RepoURL},
+			{"name": "bomtree:commit", "value": n.CommitSHA},
+			{"name": "bomtree:arch", "value": n.TargetArch},
+			{"name": "bomtree:input_hash", "value": n.InputHash},
+		}
+		if feats := ref.FormatEnabledFeatures(n.Features); feats != "" {
+			props = append(props, map[string]string{"name": "bomtree:features", "value": feats})
+		}
+		if outHash != "" {
+			props = append(props, map[string]string{"name": "bomtree:output_hash", "value": outHash})
+		}
+
+		comp := map[string]any{
+			"bom-ref":    n.ID,
+			"type":       compType,
+			"name":       n.Package,
+			"version":    n.Version,
+			"hashes":     hashes,
+			"properties": props,
+		}
+		if n.PURL != "" {
+			comp["purl"] = n.PURL
+		}
+		if n.License != "" {
+			comp["licenses"] = []map[string]any{
+				{"expression": n.License},
+			}
+		}
+		if n.Source.URL != "" {
+			comp["externalReferences"] = []map[string]string{
+				{"type": "distribution", "url": n.Source.URL},
+			}
+		}
+		components = append(components, comp)
+
+		seen := make(map[string]bool)
+		var depRefs []string
+		for _, list := range [][]string{n.BuildDeps, n.RuntimeDeps, n.SourceDeps} {
+			for _, depID := range list {
+				if !seen[depID] {
+					seen[depID] = true
+					depRefs = append(depRefs, depID)
+				}
+			}
+		}
+		sort.Strings(depRefs)
+		dependencies = append(dependencies, map[string]any{
+			"ref":       n.ID,
+			"dependsOn": depRefs,
+		})
+	}
+
+	rootSum := sha256.Sum256([]byte(fmt.Sprintf("%v", nodeIDs)))
+	doc := map[string]any{
+		"bomFormat":    "CycloneDX",
+		"specVersion":  "1.6",
+		"serialNumber": fmt.Sprintf("urn:uuid:%s-%s-%s-%s-%s", hex.EncodeToString(rootSum[0:4]), hex.EncodeToString(rootSum[4:6]), hex.EncodeToString(rootSum[6:8]), hex.EncodeToString(rootSum[8:10]), hex.EncodeToString(rootSum[10:16])),
+		"version":      1,
+		"metadata": map[string]any{
+			"timestamp": opts.Created,
+			"tools": map[string]any{
+				"components": []map[string]string{
+					{"type": "application", "name": "bomtree", "version": opts.ToolVersion},
+				},
+			},
+		},
+		"components":   components,
+		"dependencies": dependencies,
+	}
+
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}

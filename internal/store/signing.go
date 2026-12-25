@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -352,3 +354,114 @@ func unmarshalMLDSA65Pub(b64 string) (*mldsa65.PublicKey, error) {
 	}
 	return &pk, nil
 }
+
+func unmarshalMLDSA65Priv(b64 string) (*mldsa65.PrivateKey, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, fmt.Errorf("decoding ml-dsa-65 private key: %w", err)
+	}
+	if len(raw) != mldsa65.PrivateKeySize {
+		return nil, fmt.Errorf("invalid ml-dsa-65 private key length %d (want %d)", len(raw), mldsa65.PrivateKeySize)
+	}
+	var sk mldsa65.PrivateKey
+	if err := sk.UnmarshalBinary(raw); err != nil {
+		return nil, fmt.Errorf("unmarshaling ml-dsa-65 private key: %w", err)
+	}
+	return &sk, nil
+}
+
+// String encodes the private key with its explicit private-key algorithm prefix using base64.RawURLEncoding:
+//   - ed25519-priv:<b64url>
+//   - ml-dsa-65-priv:<b64url>
+//   - ed25519+ml-dsa-65-priv:<b64url-ed>+<b64url-mldsa>
+func (s *Signer) String() string {
+	if s == nil {
+		return ""
+	}
+	switch s.algo {
+	case AlgoEd25519:
+		return AlgoEd25519 + "-priv:" + base64.RawURLEncoding.EncodeToString(s.ed)
+	case AlgoMLDSA65:
+		return AlgoMLDSA65 + "-priv:" + base64.RawURLEncoding.EncodeToString(s.mldsa.Bytes())
+	case AlgoHybrid:
+		return AlgoHybrid + "-priv:" +
+			base64.RawURLEncoding.EncodeToString(s.ed) + "+" +
+			base64.RawURLEncoding.EncodeToString(s.mldsa.Bytes())
+	default:
+		return ""
+	}
+}
+
+// ParsePrivateKey parses an algorithm-prefixed private key string.
+func ParsePrivateKey(encoded string) (*Signer, error) {
+	prefix, body, ok := strings.Cut(strings.TrimSpace(encoded), ":")
+	if !ok || body == "" {
+		return nil, fmt.Errorf("invalid private key: expected <algo>-priv:<data>")
+	}
+	switch prefix {
+	case AlgoEd25519 + "-priv":
+		raw, err := base64.RawURLEncoding.DecodeString(body)
+		if err != nil {
+			return nil, fmt.Errorf("decoding ed25519 private key: %w", err)
+		}
+		if len(raw) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("invalid ed25519 private key length %d (want %d)", len(raw), ed25519.PrivateKeySize)
+		}
+		return &Signer{algo: AlgoEd25519, ed: ed25519.PrivateKey(raw)}, nil
+
+	case AlgoMLDSA65 + "-priv":
+		mlPriv, err := unmarshalMLDSA65Priv(body)
+		if err != nil {
+			return nil, err
+		}
+		return &Signer{algo: AlgoMLDSA65, mldsa: mlPriv}, nil
+
+	case AlgoHybrid + "-priv":
+		edB64, mlB64, ok := strings.Cut(body, "+")
+		if !ok || edB64 == "" || mlB64 == "" || strings.Contains(mlB64, "+") {
+			return nil, fmt.Errorf("invalid hybrid private key: expected ed25519+ml-dsa-65-priv:<ed_b64>+<mldsa_b64>")
+		}
+		edRaw, err := base64.RawURLEncoding.DecodeString(edB64)
+		if err != nil {
+			return nil, fmt.Errorf("decoding hybrid ed25519 private key: %w", err)
+		}
+		if len(edRaw) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("invalid hybrid ed25519 private key length %d (want %d)", len(edRaw), ed25519.PrivateKeySize)
+		}
+		mlPriv, err := unmarshalMLDSA65Priv(mlB64)
+		if err != nil {
+			return nil, fmt.Errorf("hybrid private key: %w", err)
+		}
+		return &Signer{algo: AlgoHybrid, ed: ed25519.PrivateKey(edRaw), mldsa: mlPriv}, nil
+
+	default:
+		return nil, fmt.Errorf("unsupported private key algorithm prefix %q", prefix)
+	}
+}
+
+// WriteKeyPair writes the private key (0600) and public key (0644) to disk.
+func WriteKeyPair(privPath, pubPath string, pub *Verifier, priv *Signer) error {
+	if pub == nil || priv == nil {
+		return fmt.Errorf("key pair must not be nil")
+	}
+	if err := os.MkdirAll(filepath.Dir(privPath), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(privPath, []byte(priv.String()+"\n"), 0o600); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(pubPath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(pubPath, []byte(pub.String()+"\n"), 0o644)
+}
+
+// LoadPrivateKeyFile reads and parses a private key file produced by WriteKeyPair.
+func LoadPrivateKeyFile(path string) (*Signer, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return ParsePrivateKey(string(data))
+}
+

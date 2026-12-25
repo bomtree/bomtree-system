@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 
+	"github.com/bomtree/bomtree-system/internal/cache"
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/fetch"
 	"github.com/bomtree/bomtree-system/internal/sandbox"
@@ -23,6 +25,8 @@ type Options struct {
 	BuilderID      string
 	KeyID          string
 	SigningKey     *store.Signer
+	RemoteCache    *cache.Client
+	TrustPolicy    *cache.TrustPolicy
 }
 
 // BuildStatus describes how a node was satisfied during BuildGraph.
@@ -31,6 +35,7 @@ type BuildStatus string
 const (
 	StatusBuilt       BuildStatus = "built"
 	StatusCacheHit    BuildStatus = "cache_hit"
+	StatusSubstituted BuildStatus = "substituted"
 	StatusEarlyCutoff BuildStatus = "early_cutoff"
 	StatusFetched     BuildStatus = "fetched"
 )
@@ -133,6 +138,28 @@ func (b *Builder) buildBinaryNode(
 				LibDir:             libDir,
 				Outputs:            cached.Outputs,
 			}, nil
+		}
+	}
+
+	// 1b. Remote binary cache substitution (strictly verified before accepting).
+	if b.Opts.RemoteCache != nil && b.Opts.TrustPolicy != nil {
+		pulled, _, pullErr := b.Opts.RemoteCache.PullRealisation(ctx, b.Store, node.InputHash, b.Opts.TrustPolicy)
+		if pullErr == nil {
+			libDir, _ := b.verifyRealisationOutputs(pulled)
+			return &NodeResult{
+				NodeID:             node.ID,
+				Package:            node.Package,
+				Version:            node.Version,
+				Kind:               node.Kind,
+				InputHash:          node.InputHash,
+				EffectiveInputHash: pulled.EffectiveInputHash,
+				Status:             StatusSubstituted,
+				LibDir:             libDir,
+				Outputs:            pulled.Outputs,
+			}, nil
+		}
+		if !errors.Is(pullErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("remote cache error for %s: %w", node.InputHash, pullErr)
 		}
 	}
 

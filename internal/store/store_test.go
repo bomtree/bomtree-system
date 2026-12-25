@@ -273,3 +273,52 @@ func TestHybridTamperDowngradeAndStandaloneAlgos(t *testing.T) {
 		})
 	}
 }
+
+func TestPrivateKeySerializationRoundTrip(t *testing.T) {
+	payload := []byte("bomtree-privkey-roundtrip")
+	for name, gen := range map[string]func() (*Verifier, *Signer, error){
+		AlgoHybrid:  func() (*Verifier, *Signer, error) { return GenerateHybridKeyPair(nil) },
+		AlgoMLDSA65: func() (*Verifier, *Signer, error) { return GenerateMLDSA65KeyPair(nil) },
+		AlgoEd25519: func() (*Verifier, *Signer, error) { return GenerateEd25519KeyPair(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			pub, priv, err := gen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			privPath := filepath.Join(dir, "builder.key")
+			pubPath := filepath.Join(dir, "builder.pub")
+			if err := WriteKeyPair(privPath, pubPath, pub, priv); err != nil {
+				t.Fatalf("WriteKeyPair: %v", err)
+			}
+			info, err := os.Stat(privPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Fatalf("private key mode = %o, want 0600", info.Mode().Perm())
+			}
+			loadedPriv, err := LoadPrivateKeyFile(privPath)
+			if err != nil {
+				t.Fatalf("LoadPrivateKeyFile: %v", err)
+			}
+			pubBytes, err := os.ReadFile(pubPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			loadedPub, err := ParsePublicKey(string(pubBytes))
+			if err != nil {
+				t.Fatalf("ParsePublicKey: %v", err)
+			}
+			sig, err := loadedPriv.Sign(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !loadedPub.Verify(payload, sig) {
+				t.Fatalf("round-tripped %s key pair failed verification", name)
+			}
+		})
+	}
+}
+

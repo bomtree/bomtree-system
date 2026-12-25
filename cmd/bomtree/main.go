@@ -13,15 +13,18 @@ import (
 	"time"
 
 	"github.com/bomtree/bomtree-system/internal/builder"
+	"github.com/bomtree/bomtree-system/internal/cache"
 	"github.com/bomtree/bomtree-system/internal/composefs"
 	"github.com/bomtree/bomtree-system/internal/daemon"
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/fetch"
 	"github.com/bomtree/bomtree-system/internal/gc"
+	"github.com/bomtree/bomtree-system/internal/importer"
 	"github.com/bomtree/bomtree-system/internal/lockfile"
 	"github.com/bomtree/bomtree-system/internal/ref"
 	"github.com/bomtree/bomtree-system/internal/repo"
 	"github.com/bomtree/bomtree-system/internal/sandbox"
+	"github.com/bomtree/bomtree-system/internal/sbom"
 	"github.com/bomtree/bomtree-system/internal/shell"
 	"github.com/bomtree/bomtree-system/internal/store"
 )
@@ -82,6 +85,14 @@ func main() {
 		err = cmdRun(ctx, args)
 	case "gc":
 		err = cmdGC(args)
+	case "keygen":
+		err = cmdKeygen(args)
+	case "cache":
+		err = cmdCache(ctx, args)
+	case "sbom":
+		err = cmdSBOM(ctx, args)
+	case "import":
+		err = cmdImport(ctx, args)
 	case "store":
 		err = cmdStore(args)
 	case "lock":
@@ -114,6 +125,10 @@ Commands:
   shell [flags] [ref]...           Launch an isolated Bomtree shell
   run [flags] <ref> -- <cmd>...    Run a command in a package's isolated namespace
   gc [flags]                       Run mark-and-sweep garbage collection
+  keygen [flags]                   Generate hybrid PQ (ed25519+ml-dsa-65) builder keypair
+  cache push|pull [flags] <hash>   Push/pull signed artifacts to a static HTTP/S3/file cache
+  sbom [flags] <ref>...            Export exact SPDX 3.0 or CycloneDX 1.6 SBOM JSON
+  import [flags] <lockfile>        Import go.sum or Cargo.lock into sources/ via AST merge
   store ls [--store DIR]           List cached src, pkg, and realisations in /bomtree
   lock [flags]                     Evaluate bomtree.star and write bomtree.lock
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>
@@ -435,6 +450,8 @@ func cmdBuild(ctx context.Context, args []string) error {
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.star)")
+	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://)")
+	keysFile := fs.String("keys", "", "path to keys.star trust policy (required with --cache)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
 	asJSON := fs.Bool("json", false, "print build result as JSON")
 	if err := fs.Parse(args); err != nil {
@@ -442,7 +459,24 @@ func cmdBuild(ctx context.Context, args []string) error {
 	}
 	refs := fs.Args()
 	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--host-toolchain] [--json] <ref>...")
+		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--cache URL --keys keys.star] [--host-toolchain] [--json] <ref>...")
+	}
+
+	var remote *cache.Client
+	var policy *cache.TrustPolicy
+	if *cacheURL != "" {
+		if *keysFile == "" {
+			return fmt.Errorf("--keys <keys.star> is required when --cache is specified")
+		}
+		var err error
+		remote, err = cache.NewClient(*cacheURL)
+		if err != nil {
+			return err
+		}
+		policy, err = cache.EvalTrustPolicy(*keysFile)
+		if err != nil {
+			return err
+		}
 	}
 
 	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
@@ -452,6 +486,8 @@ func cmdBuild(ctx context.Context, args []string) error {
 	st := store.New(*storeDir)
 	b := builder.New(st, builder.Options{
 		AllowHostUsr: *hostToolchain,
+		RemoteCache:  remote,
+		TrustPolicy:  policy,
 	})
 	res, err := b.BuildGraph(ctx, g)
 	if err != nil {
@@ -812,6 +848,203 @@ func cmdGC(args []string) error {
 			GracePeriod: *grace,
 			DryRun:      *dryRun,
 		})
+	}
+	if err != nil {
+		return err
+	}
+	return printJSON(rep)
+}
+
+func cmdKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	algo := fs.String("algo", store.AlgoHybrid, "signature algorithm (ed25519+ml-dsa-65, ml-dsa-65, ed25519)")
+	outPriv := fs.String("out-priv", "builder.key", "output path for private key (written with 0600)")
+	outPub := fs.String("out-pub", "builder.pub", "output path for public key (written with 0644)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var (
+		pub  *store.Verifier
+		priv *store.Signer
+		err  error
+	)
+	switch *algo {
+	case store.AlgoHybrid:
+		pub, priv, err = store.GenerateHybridKeyPair(nil)
+	case store.AlgoMLDSA65:
+		pub, priv, err = store.GenerateMLDSA65KeyPair(nil)
+	case store.AlgoEd25519:
+		pub, priv, err = store.GenerateEd25519KeyPair(nil)
+	default:
+		return fmt.Errorf("unsupported algorithm %q (supported: %s, %s, %s)",
+			*algo, store.AlgoHybrid, store.AlgoMLDSA65, store.AlgoEd25519)
+	}
+	if err != nil {
+		return err
+	}
+	if err := store.WriteKeyPair(*outPriv, *outPub, pub, priv); err != nil {
+		return err
+	}
+	fmt.Printf("Generated %s keypair: private=%s (0600) public=%s (0644)\n", *algo, *outPriv, *outPub)
+	return nil
+}
+
+func cmdCache(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: bomtree cache <push|pull> [flags] <input-hash>...")
+	}
+	switch args[0] {
+	case "push":
+		fs := flag.NewFlagSet("cache push", flag.ContinueOnError)
+		cacheURL := fs.String("cache", "", "remote cache URL (file://, http(s)://, s3://)")
+		storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+		signKeyPath := fs.String("sign-key", "", "optional path to private signing key file")
+		builderID := fs.String("builder-id", "local", "builder identifier recorded in signature")
+		keyID := fs.String("key-id", "local", "key identifier matching keys.star")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *cacheURL == "" || fs.NArg() == 0 {
+			return fmt.Errorf("usage: bomtree cache push --cache <url> [--store DIR] [--sign-key FILE] [--builder-id ID] [--key-id ID] <input-hash>...")
+		}
+		client, err := cache.NewClient(*cacheURL)
+		if err != nil {
+			return err
+		}
+		var signer *store.Signer
+		if *signKeyPath != "" {
+			signer, err = store.LoadPrivateKeyFile(*signKeyPath)
+			if err != nil {
+				return err
+			}
+		}
+		st := store.New(*storeDir)
+		for _, inHash := range fs.Args() {
+			stats, err := client.PushRealisation(ctx, st, inHash, signer, *builderID, *keyID)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("pushed %s (blobs=%d skipped=%d manifests=%d merged_sigs=%d)\n",
+				inHash, stats.UploadedBlobs, stats.SkippedBlobs, stats.UploadedManifests, stats.MergedSignatures)
+		}
+		return nil
+
+	case "pull":
+		fs := flag.NewFlagSet("cache pull", flag.ContinueOnError)
+		cacheURL := fs.String("cache", "", "remote cache URL (file://, http(s)://, s3://)")
+		keysFile := fs.String("keys", "", "path to keys.star trust policy")
+		storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *cacheURL == "" || *keysFile == "" || fs.NArg() != 1 {
+			return fmt.Errorf("usage: bomtree cache pull --cache <url> --keys <keys.star> [--store DIR] <input-hash>")
+		}
+		client, err := cache.NewClient(*cacheURL)
+		if err != nil {
+			return err
+		}
+		policy, err := cache.EvalTrustPolicy(*keysFile)
+		if err != nil {
+			return err
+		}
+		st := store.New(*storeDir)
+		r, stats, err := client.PullRealisation(ctx, st, fs.Arg(0), policy)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("pulled %s (%s:%s, blobs=%d skipped=%d manifests=%d)\n",
+			r.InputHash, r.Package, r.Version, stats.DownloadedBlobs, stats.SkippedBlobs, stats.DownloadedManifests)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown cache subcommand %q (expected push or pull)", args[0])
+	}
+}
+
+func cmdSBOM(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("sbom", flag.ContinueOnError)
+	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
+	wsFile := fs.String("f", "", "optional workspace Starlark file")
+	format := fs.String("format", "spdx", "output format (spdx or cyclonedx)")
+	outFile := fs.String("o", "", "optional output file path (defaults to stdout)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	refs := fs.Args()
+	if len(refs) == 0 {
+		return fmt.Errorf("usage: bomtree sbom [--store DIR] [--target ARCH] [-f bomtree.star] [--format spdx|cyclonedx] [-o FILE] <ref>...")
+	}
+
+	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
+	if err != nil {
+		return err
+	}
+	st := store.New(*storeDir)
+
+	var out []byte
+	switch strings.ToLower(*format) {
+	case "spdx", "spdx3":
+		out, err = sbom.ExportSPDX3(g, st, sbom.Options{})
+	case "cyclonedx", "cdx":
+		out, err = sbom.ExportCycloneDX(g, st, sbom.Options{})
+	default:
+		return fmt.Errorf("unsupported SBOM format %q (expected spdx or cyclonedx)", *format)
+	}
+	if err != nil {
+		return err
+	}
+
+	if *outFile != "" {
+		if err := os.WriteFile(*outFile, out, 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("Wrote %s (%d bytes)\n", *outFile, len(out))
+		return nil
+	}
+	fmt.Print(string(out))
+	return nil
+}
+
+func cmdImport(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	repoDir := fs.String("repo-dir", ".", "path to Bomtree package repository working tree")
+	goproxy := fs.String("goproxy", "https://proxy.golang.org", "GOPROXY URL for go.sum imports")
+	cratesURL := fs.String("crates-url", "https://static.crates.io/crates", "crates.io archive base URL for Cargo.lock imports")
+	verify := fs.Bool("verify", false, "download and verify Cargo.lock crate checksums during import")
+	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory (used with --verify)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return fmt.Errorf("usage: bomtree import [--repo-dir DIR] [--goproxy URL] [--crates-url URL] [--verify] <go.sum|Cargo.lock>")
+	}
+	lockPath := fs.Arg(0)
+	base := strings.ToLower(filepath.Base(lockPath))
+
+	var rep *importer.ImportReport
+	var err error
+	switch base {
+	case "go.sum":
+		rep, err = importer.ImportGoSum(ctx, lockPath, importer.GoSumOptions{
+			RepoDir:    *repoDir,
+			GoProxyURL: *goproxy,
+		})
+	case "cargo.lock":
+		var st *store.Store
+		if *verify {
+			st = store.New(*storeDir)
+		}
+		rep, err = importer.ImportCargoLock(ctx, lockPath, importer.CargoLockOptions{
+			RepoDir:       *repoDir,
+			CratesBaseURL: *cratesURL,
+			Verify:        *verify,
+			Store:         st,
+		})
+	default:
+		return fmt.Errorf("unsupported lockfile %q (expected go.sum or Cargo.lock)", lockPath)
 	}
 	if err != nil {
 		return err
