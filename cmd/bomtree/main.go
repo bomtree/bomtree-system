@@ -21,12 +21,12 @@ func defaultStoreDir() string {
 	if env := os.Getenv("BOMTREE_STORE"); env != "" {
 		return env
 	}
-	if _, err := os.Stat("/store"); err == nil {
-		return "/store"
+	if _, err := os.Stat("/bomtree"); err == nil {
+		return "/bomtree"
 	}
 	home, err := os.UserHomeDir()
 	if err == nil {
-		return filepath.Join(home, ".cache", "bomtree", "store")
+		return filepath.Join(home, ".local", "share", "bomtree")
 	}
 	return "/tmp/bomtree-store"
 }

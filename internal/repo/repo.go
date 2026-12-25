@@ -32,7 +32,7 @@ type ResolvedRepo struct {
 	TreeDir      string `json:"-"`
 }
 
-// Manager handles Git partial clones, revision/tag-prefix resolution, and /store/repos/ caching.
+// Manager handles Git partial clones, revision/tag-prefix resolution, and /bomtree/repos/ caching.
 type Manager struct {
 	StoreDir string
 	Aliases  map[string]string
@@ -102,7 +102,7 @@ func repoID(url string) string {
 }
 
 // ResolveAndFetch resolves rev/commitPrefix in the repository, verifies inline tag+prefix pins,
-// and returns a ResolvedRepo pointing to an immutable materialized tree in /store/repos/.
+// and returns a ResolvedRepo pointing to an immutable materialized tree in /bomtree/repos/.
 func (m *Manager) ResolveAndFetch(ctx context.Context, repoSpec, rev, commitPrefix string) (ResolvedRepo, error) {
 	if rev == "" && commitPrefix == "" {
 		return ResolvedRepo{}, fmt.Errorf("repository %q: revision or commit prefix is required", repoSpec)

@@ -32,13 +32,13 @@ Bomtree separates **storage** (immutable, hybrid-addressed, deduplicated) from *
 
 ```mermaid
 flowchart TD
-    subgraph Store["Immutable Store (/store)"]
-        REPO["/store/repos/ (Cached Git Repo Trees by Commit SHA)"]
-        REAL["/store/realisations/ (Signed input_hash -> output_hash)"]
-        OBJ["/store/objects/ab/cdef... (Deduplicated File Blobs)"]
-        SRC["/store/src/ (Source Package Manifests)"]
-        PKG["/store/pkg/ (Content-Addressed Split Output Manifests)"]
-        ENV["/store/env/*.cfs (Cached EROFS Metadata Images)"]
+    subgraph Store["Immutable Store (/bomtree)"]
+        REPO["/bomtree/repos/ (Cached Git Repo Trees by Commit SHA)"]
+        REAL["/bomtree/realisations/ (Signed input_hash -> output_hash)"]
+        OBJ["/bomtree/objects/ab/cdef... (Deduplicated File Blobs)"]
+        SRC["/bomtree/src/ (Source Package Manifests)"]
+        PKG["/bomtree/pkg/ (Content-Addressed Split Output Manifests)"]
+        ENV["/bomtree/env/*.cfs (Cached EROFS Metadata Images)"]
     end
 
     subgraph Runtime["Runtime FHS Views"]
@@ -60,7 +60,7 @@ flowchart TD
 
 ### 2.1 On-Disk Layout
 ```text
-/store/
+/bomtree/
   objects/00..ff/<sha256>                      # Single sharded content-addressed file blob store
   repos/<repo-id>/<commit-sha>/                # Read-only cached checkouts of package repos (sparse/partial)
   src/<hash>-<name>-<ver>.manifest             # Phase 1 verified source package index
@@ -93,20 +93,20 @@ flowchart TD
 
 ### 2.2 Hybrid Input/Output Addressing & Early Cutoff
 Bomtree combines the best properties of input-addressed and content-addressed stores:
-1. **Input-addressed lookup (`input_hash`):** Computed from the canonical Phase 0 Build IR (resolved source hashes, `build_deps` output hashes, `target` arch, feature flags, and build script). Allows instant O(1) lookup in `/store/realisations/` or a remote binary cache *before* running any build.
-2. **Content-addressed outputs (`output_hash`):** After Phase 2 finishes, each split output (`out`, `dev`, `doc`, `debug`) is hashed by its normalized file tree and stored at `/store/pkg/<output-hash>-...`.
+1. **Input-addressed lookup (`input_hash`):** Computed from the canonical Phase 0 Build IR (resolved source hashes, `build_deps` output hashes, `target` arch, feature flags, and build script). Allows instant O(1) lookup in `/bomtree/realisations/` or a remote binary cache *before* running any build.
+2. **Content-addressed outputs (`output_hash`):** After Phase 2 finishes, each split output (`out`, `dev`, `doc`, `debug`) is hashed by its normalized file tree and stored at `/bomtree/pkg/<output-hash>-...`.
 3. **Early cutoff:** If a build dependency changes (e.g., a comment fix in a header or a compiler patch) and rebuilding a library produces the exact same `output_hash`, downstream packages see an unchanged `input_hash` and skip rebuilding completely.
 
 ### 2.3 Why `composefs` + Single Object Store?
-* **Avoids overlayfs stacking limits:** Naive per-package `overlayfs` layers fail past ~500 layers (`OVL_MAX_STACK`) and degrade path lookup linearly. `composefs` compiles any number of packages (50 or 5,000) into a **single EROFS metadata image** stacked over **one** `/store/objects/` backing directory.
-* **Shared page cache:** Host processes and all `bomtree shell` sessions read the exact same underlying inodes in `/store/objects/`, sharing kernel page cache with zero RAM duplication.
-* **Profile-based `fs-verity`:** `fs-verity` on `/store/objects/` is **opt-in by profile**—enabled by default on server and sealed production profiles for kernel-enforced, per-page cryptographic integrity verification, and disabled by default on developer workstations to avoid install-time `ioctl` overhead on thousands of small files.
+* **Avoids overlayfs stacking limits:** Naive per-package `overlayfs` layers fail past ~500 layers (`OVL_MAX_STACK`) and degrade path lookup linearly. `composefs` compiles any number of packages (50 or 5,000) into a **single EROFS metadata image** stacked over **one** `/bomtree/objects/` backing directory.
+* **Shared page cache:** Host processes and all `bomtree shell` sessions read the exact same underlying inodes in `/bomtree/objects/`, sharing kernel page cache with zero RAM duplication.
+* **Profile-based `fs-verity`:** `fs-verity` on `/bomtree/objects/` is **opt-in by profile**—enabled by default on server and sealed production profiles for kernel-enforced, per-page cryptographic integrity verification, and disabled by default on developer workstations to avoid install-time `ioctl` overhead on thousands of small files.
 
 ### 2.4 The `bomtreed` Local Daemon
 Mounting kernel EROFS images currently requires `CAP_SYS_ADMIN` in the initial user namespace. Rather than falling back to slower FUSE (`erofsfuse`) for unprivileged users, a minimal privileged Go daemon (`bomtreed`) handles:
 1. Validating and mounting pre-built `.cfs` images into an unprivileged user’s mount namespace for `bomtree shell` / `bomtree run`.
 2. Registering active mounts as ephemeral GC roots in `/run/bomtree/active-mounts/`.
-3. Coordinating atomic writes to `/store/objects/` and synchronizing with garbage collection.
+3. Coordinating atomic writes to `/bomtree/objects/` and synchronizing with garbage collection.
 
 ---
 
@@ -147,7 +147,7 @@ bomtree/bomtree/
 #### How a Single Package Repo Scales
 1. **Multi-version `.star` files:** All versions of a library (e.g., `sources/cargo/serde.star` or `pkgs/p/python/BUILD.star`) live in one `.star` file, reducing file count by 5–10× and keeping Git trees compact.
 2. **Lazy evaluation:** `starlark-go` evaluates only the `.star` files reachable from the requested target closure—never loading the entire repository.
-3. **Partial clone & sparse materialization:** `bomtree` fetches repo revisions using Git blobless partial clones (`--filter=blob:none`) and caches only materialized commit trees in `/store/repos/`.
+3. **Partial clone & sparse materialization:** `bomtree` fetches repo revisions using Git blobless partial clones (`--filter=blob:none`) and caches only materialized commit trees in `/bomtree/repos/`.
 
 ### 3.2 Nix-Like Package Reference Syntax
 Packages are addressed by five components: **repository**, **commit hash or tag**, **package name**, **optional version (or version alias)**, and **optional feature flags**.
@@ -350,8 +350,8 @@ When a system generation is activated:
 * Package unit files live in `/usr/lib/systemd/system/`; local overrides and admin units live in `/etc/systemd/system/`.
 * **System updates (`bomtree apply` / `bomtree upgrade` / `bomtree install <ref>`):**
   1. Evaluates `/etc/bomtree/system.star` against pinned commits in `/etc/bomtree/system.lock`.
-  2. Resolves the closure, fetches/builds missing outputs, and compiles a new `.cfs` EROFS image in `/store/env/`.
-  3. Creates `/store/generations/<N>` and updates the `systemd-boot` entry (including kernel/initrd if changed).
+  2. Resolves the closure, fetches/builds missing outputs, and compiles a new `.cfs` EROFS image in `/bomtree/env/`.
+  3. Creates `/bomtree/generations/<N>` and updates the `systemd-boot` entry (including kernel/initrd if changed).
   4. Uses **`systemd-soft-reboot`** when only userspace changed (fast atomic `/usr` switch without firmware/kernel reboot) and full reboot when kernel/initrd changed.
 * **Rollbacks:** Selecting a previous generation in `systemd-boot` (or running `bomtree rollback`) reverts `/usr` (and kernel/initrd) immediately. Passing `bomtree rollback --with-etc` restores the corresponding `/etc` snapshot as well.
 
@@ -374,7 +374,7 @@ bomtree shell --with-user-tools
 Execution flow:
 1. **Evaluate & resolve closure:** Evaluate the requested Starlark targets at their pinned repo commits to resolve exact content-addressed `out` manifests.
 2. **Lookup or compile `.cfs`:** Compute `closure_hash` from the sorted list of package output hashes.
-   * **Cache hit (~2–5 ms):** `/store/env/<closure_hash>.cfs` already exists.
+   * **Cache hit (~2–5 ms):** `/bomtree/env/<closure_hash>.cfs` already exists.
    * **Cache miss (~50–300 ms):** Merge in-memory manifests, generate `/usr/lib/` symlinks for unconflicted libraries, verify no conflicting binary paths, and write the `.cfs` image.
 3. **Mount & enter namespace:** `bomtreed` creates a mount namespace with `/usr` mounted to the `.cfs` image, registers an ephemeral GC root tied to the shell’s lifecycle, and execs the user’s shell with `$PWD`, `/home`, `/tmp`, and `/etc/resolv.conf` accessible.
 
@@ -384,7 +384,7 @@ Execution flow:
 * **`bomtree run <ref> -- <args>`:** Enters a package’s `.cfs` mount namespace for a single command—ideal for running isolated CLI tools or pinning `systemd` services to exact dependency closures.
 
 ### 6.3 Standalone / Foreign-Distro Mode (Root Daemon & Unprivileged Fallback)
-Because `bomtree shell`, `bomtree run`, and `bomtree build` keep all state under `/store/` and `/run/bomtree/` (never mutating the host’s `/usr`, `/etc`, or `/var`), Bomtree runs cleanly alongside any modern Linux distribution—Debian, Ubuntu, Fedora, Arch, Alpine, etc.—without replacing the OS or requiring host `systemd` (only full OS generations and rollbacks require `systemd`).
+Because `bomtree shell`, `bomtree run`, and `bomtree build` keep all state under `/bomtree/` and `/run/bomtree/` (never mutating the host’s `/usr`, `/etc`, or `/var`), Bomtree runs cleanly alongside any modern Linux distribution—Debian, Ubuntu, Fedora, Arch, Alpine, etc.—without replacing the OS or requiring host `systemd` (only full OS generations and rollbacks require `systemd`).
 
 #### Distro-Agnostic Namespace Isolation
 To behave identically across merged-`/usr`, non-merged-`/usr`, and musl host distributions:
@@ -397,8 +397,8 @@ Two lightweight install scripts let users adopt Bomtree on existing Linux machin
 
 | Mode | Script | Install Path & Store | How Shells Mount `/usr` |
 | :--- | :--- | :--- | :--- |
-| **Root daemon** *(recommended — full speed & shared page cache)* | `install/install-daemon.sh`<br>`curl -fsSL https://bomtree.org/install.sh \| sudo sh` | Binaries in `/usr/local/bin/` (`bomtree`, `bomtreed`); store in `/store/`; socket `/run/bomtree/bomtreed.sock` owned by group `bomtree`. | `bomtreed` validates and mounts kernel EROFS `.cfs` images into the caller’s mount namespace and registers ephemeral GC roots. Installs & enables `systemd` units (`bomtreed.service`, `bomtree-gc.timer`) when available, or prints OpenRC/runit/standalone init instructions when `systemd` is absent. Includes `install/uninstall.sh` for clean removal. |
-| **Unprivileged / rootless** *(no root required)* | `install/install-user.sh`<br>`curl -fsSL https://bomtree.org/install-user.sh \| sh` | Binary (plus optional `erofsfuse` / user-namespace helper) in `~/.local/bin/`; store in `~/.local/share/bomtree/store`. | Enters unprivileged user + mount namespaces (`CLONE_NEWUSER \| CLONE_NEWNS`) using a FUSE (`erofsfuse`) or symlink-tree `/usr` fallback when kernel EROFS mounting isn’t permitted without `CAP_SYS_ADMIN`. Trade-off: slightly higher mount overhead and no cross-user page-cache sharing compared to `bomtreed`. |
+| **Root daemon** *(recommended — full speed & shared page cache)* | `install/install-daemon.sh`<br>`curl -fsSL https://bomtree.org/install.sh \| sudo sh` | Binaries in `/usr/local/bin/` (`bomtree`, `bomtreed`); store in `/bomtree/`; socket `/run/bomtree/bomtreed.sock` owned by group `bomtree`. | `bomtreed` validates and mounts kernel EROFS `.cfs` images into the caller’s mount namespace and registers ephemeral GC roots. Installs & enables `systemd` units (`bomtreed.service`, `bomtree-gc.timer`) when available, or prints OpenRC/runit/standalone init instructions when `systemd` is absent. Includes `install/uninstall.sh` for clean removal. |
+| **Unprivileged / rootless** *(no root required)* | `install/install-user.sh`<br>`curl -fsSL https://bomtree.org/install-user.sh \| sh` | Binary (plus optional `erofsfuse` / user-namespace helper) in `~/.local/bin/`; store in `~/.local/share/bomtree`. | Enters unprivileged user + mount namespaces (`CLONE_NEWUSER \| CLONE_NEWNS`) using a FUSE (`erofsfuse`) or symlink-tree `/usr` fallback when kernel EROFS mounting isn’t permitted without `CAP_SYS_ADMIN`. Trade-off: slightly higher mount overhead and no cross-user page-cache sharing compared to `bomtreed`. |
 
 ---
 
@@ -410,14 +410,14 @@ Every package build is strictly split into Starlark evaluation + two execution p
 flowchart LR
     R["Single Package Repo (.star)"] --> E["Phase 0: starlark-go Eval (Pure, Offline)"]
     E --> CACHE{"Hybrid Cache Lookup\n(input_hash -> signed output_hash)"}
-    CACHE -- "Cache Hit" --> P["Commit to /store/pkg/ + /store/objects/"]
+    CACHE -- "Cache Hit" --> P["Commit to /bomtree/pkg/ + /bomtree/objects/"]
     CACHE -- "Cache Miss" --> P1
 
     subgraph P1["Phase 1: Fetch (Network Allowed, No Arbitrary Code)"]
         F["Audited Fetchers: https | git | oci"] --> V["Verify Cryptographic Hash"]
     end
 
-    V --> S["/store/src/ + /store/objects/"]
+    V --> S["/bomtree/src/ + /bomtree/objects/"]
     S --> P2
     D["Declared build_deps (dev) & source_deps"] --> P2
 
@@ -439,7 +439,7 @@ flowchart LR
 ### 7.2 Phase 1: Fetch
 * **Allowed handlers:** Audited built-in fetchers (`https`, `https_tarball`, `git`, `oci`).
 * **Mandatory hashing:** Every source declaration must include a `sha256` (or `blake3`) digest of the canonicalized output. Unpinned branches or floating URLs without hashes are rejected.
-* **Global deduplication:** Fetched files are ingested into `/store/objects/` and indexed in `/store/src/<hash>-<name>-<ver>.manifest`.
+* **Global deduplication:** Fetched files are ingested into `/bomtree/objects/` and indexed in `/bomtree/src/<hash>-<name>-<ver>.manifest`.
 
 ### 7.3 Phase 2: Build
 * **Sandbox:** Linux namespaces (`net` with loopback only, `pid`, `mount`, `ipc`, `uts`, `user`, `cgroup`) + `seccomp` baseline.
@@ -448,7 +448,7 @@ flowchart LR
   * `/usr`: composefs view of `build_deps`
   * `/src/main`: read-only view of the package’s Phase 1 source
   * `/src/deps/<name>@<ver>`: read-only views of every declared `source_deps` package
-* **Outputs:** The build writes into `$OUT/out/usr`, `$OUT/dev/usr`, `$OUT/doc/usr`, and `$OUT/debug/usr` (with shared libraries placed in `/usr/lib/bomtree/<pkg>-<hash>/`). After exit, Bomtree normalizes timestamps, ingests unique files into `/store/objects/`, computes each output’s content-addressed `output_hash`, and records the `input_hash` → `output_hash` realisation.
+* **Outputs:** The build writes into `$OUT/out/usr`, `$OUT/dev/usr`, `$OUT/doc/usr`, and `$OUT/debug/usr` (with shared libraries placed in `/usr/lib/bomtree/<pkg>-<hash>/`). After exit, Bomtree normalizes timestamps, ingests unique files into `/bomtree/objects/`, computes each output’s content-addressed `output_hash`, and records the `input_hash` → `output_hash` realisation.
 
 ### 7.4 Strictly From-Scratch Self-Hosting Bootstrap (`bomtree/bomtree-system`)
 Bomtree never ingests prebuilt `.deb` binaries. Bootstrapping a new architecture or verifying toolchain purity is orchestrated from `bomtree/bomtree-system` (evaluating package recipes from `bomtree/bomtree`) via a 4-stage self-hosting pipeline:
@@ -461,7 +461,7 @@ Bomtree never ingests prebuilt `.deb` binaries. Bootstrapping a new architecture
 
 ## 8. Remote Binary Cache & Trust Model
 
-Because `/store/objects/`, `/store/pkg/`, and `/store/realisations/` are immutable and content-addressed, Bomtree’s remote binary cache is a **pure static HTTP(S) / S3-compatible object layout**—trivially mirrorable on any CDN, object store, or internal web server with zero custom server logic.
+Because `/bomtree/objects/`, `/bomtree/pkg/`, and `/bomtree/realisations/` are immutable and content-addressed, Bomtree’s remote binary cache is a **pure static HTTP(S) / S3-compatible object layout**—trivially mirrorable on any CDN, object store, or internal web server with zero custom server logic.
 
 ### 8.1 Static Cache Layout
 ```text
@@ -485,7 +485,7 @@ https://cache.bomtree.org/
       quorum = 1,  # Set to 2+ for multi-builder reproducible-build attestation
   )
   ```
-* **Verification on fetch:** `bomtree` verifies (1) that the realisation meets the configured signature quorum, (2) that each downloaded manifest hashes to `output_hash`, and (3) that every downloaded blob hashes to its exact SHA-256 before committing into `/store/objects/`.
+* **Verification on fetch:** `bomtree` verifies (1) that the realisation meets the configured signature quorum, (2) that each downloaded manifest hashes to `output_hash`, and (3) that every downloaded blob hashes to its exact SHA-256 before committing into `/bomtree/objects/`.
 
 ---
 
@@ -493,7 +493,7 @@ https://cache.bomtree.org/
 
 ### 9.1 Solving the "Opaque Vendor Tarball" Problem
 In Bomtree, every upstream language library is a `source` target in the same repository:
-* **Downloaded once, cached once:** If 30 packages depend on `//sources/go-mod/golang.org/x/crypto:0.28.0`, it is fetched once and stored once in `/store/objects/`.
+* **Downloaded once, cached once:** If 30 packages depend on `//sources/go-mod/golang.org/x/crypto:0.28.0`, it is fetched once and stored once in `/bomtree/objects/`.
 * **Thin language bridges:** Tiny, reusable `build` helper packages (automatically wired in by `lib/go.star`, `lib/rust.star`, etc.) assemble offline toolchain registries inside the Phase 2 sandbox using symlinks (zero file copying):
   * **Go (`bomtree-go-proxy`):** Generates a `file://` `GOPROXY` layout + `.mod`/`.zip` index from `/src/deps/go-mod/*` and sets `GOSUMDB=off`.
   * **Rust (`bomtree-cargo-vendor`):** Generates `.cargo/config.toml` pointing `[source.crates-io]` to a symlinked vendor directory and builds with `--offline`.
@@ -524,18 +524,18 @@ Because compilers, C shared libraries, and every statically linked Go/Rust/JS so
 Removing a package (`bomtree remove nginx`) immediately creates a new system generation without `nginx` (keeping rollback intact). Disk reclamation is handled by **mark-and-sweep garbage collection** (`bomtree gc`) and a weekly `bomtree-gc.timer`.
 
 ### 10.1 GC Roots
-An object, manifest, realisation, or cached repo tree in `/store/` is kept alive if reachable from any of:
+An object, manifest, realisation, or cached repo tree in `/bomtree/` is kept alive if reachable from any of:
 1. **System generations:** Currently booted generation, active default generation, and retained rollback generations (e.g., last 3 or last 14 days).
 2. **Active runtime mounts:** Ephemeral roots in `/run/bomtree/active-mounts/` maintained by `bomtreed` for every open `bomtree shell` or isolated service.
 3. **Pinned dev shells:** Persistent user roots (`bomtree shell --pin`) and LRU-cached `.cfs` shell images within their TTL.
 4. **In-progress workers:** Active Phase 1 fetches and Phase 2 builds registered in `/run/bomtree/active-builds/`.
 
 ### 10.2 Mark-and-Sweep Algorithm & Race Safety
-1. **Mark manifests & metadata:** Walk all GC roots → prune unreachable `.cfs`, `pkg`, `src`, `realisations`, and unreferenced repo commits in `/store/repos/`.
+1. **Mark manifests & metadata:** Walk all GC roots → prune unreachable `.cfs`, `pkg`, `src`, `realisations`, and unreferenced repo commits in `/bomtree/repos/`.
 2. **Mark blobs (in memory):** Read surviving manifests and load all referenced SHA-256 hashes into an in-memory hash set (~16–25 MB RAM for 500,000 unique objects).
-3. **Sweep `/store/objects/`:** Walk `00..ff` and `unlink()` any object not in the live set.
+3. **Sweep `/bomtree/objects/`:** Walk `00..ff` and `unlink()` any object not in the live set.
 4. **Preventing concurrent races:**
-   * New blobs are staged in `/store/tmp/` and atomically `rename()`d into `/store/objects/` *before* committing their manifest.
+   * New blobs are staged in `/bomtree/tmp/` and atomically `rename()`d into `/bomtree/objects/` *before* committing their manifest.
    * GC skips any unreferenced blob whose `ctime` is newer than `(gc_start_time - 60s)`.
    * `bomtreed` uses a lightweight shared `flock` for root registration and a brief exclusive lock at the end of the mark phase to close any TOCTOU window.
 
@@ -555,8 +555,8 @@ bomtree/bomtree-system/
   internal/
     ref/                       # <repo>@<rev>#<pkg>[:<ver>][[feat,...]] parser & resolver
     eval/                      # Pure starlark-go evaluator, Build IR, override() graph rewrites
-    repo/                      # Git partial-clone fetcher & /store/repos/ cache
-    store/                     # /store/objects/, manifests, realisations, GC mark-and-sweep
+    repo/                      # Git partial-clone fetcher & /bomtree/repos/ cache
+    store/                     # /bomtree/objects/, manifests, realisations, GC mark-and-sweep
     fetch/                     # Phase 1 audited fetchers (https, https_tarball, git, oci)
     sandbox/                   # Phase 2 Linux namespace + seccomp builder & proactive RPATH wrapper
     composefs/                 # EROFS .cfs image compiler & mount helpers
@@ -565,8 +565,8 @@ bomtree/bomtree-system/
     etc/                       # /usr/share/factory/etc sync, ucf-style 3-way merge & snapshots
   bootstrap/                   # Stage 0 -> Stage 3 self-hosting bootstrap scripts & verification
   install/                     # Foreign-distro installer & uninstaller scripts
-    install-daemon.sh          # Installs bomtree + bomtreed, /store, bomtree group & socket
-    install-user.sh            # Rootless install into ~/.local/bin & ~/.local/share/bomtree/store
+    install-daemon.sh          # Installs bomtree + bomtreed, /bomtree, bomtree group & socket
+    install-user.sh            # Rootless install into ~/.local/bin & ~/.local/share/bomtree
     uninstall.sh               # Clean removal for daemon or rootless installs
     systemd/
       bomtreed.service         # systemd unit for privileged bomtreed daemon
@@ -575,7 +575,7 @@ bomtree/bomtree-system/
 ```
 
 ### Proposed Milestones
-1. **M1 — Starlark Evaluator & Reference Resolver:** Implement `<repo>@<rev>#<pkg>[:<ver>][[feat,...]]` parser, Git partial-clone fetcher (`/store/repos/`), `starlark-go` evaluator, `override()` graph rewrites, and `bomtree.lock` generation against `bomtree/bomtree`.
-2. **M2 — Store & 2-Phase Hermetic Builder:** Implement `/store/objects/`, Phase 1 fetchers (`https`, `https_tarball`, `git`), Phase 2 Linux namespace sandbox, multi-output (`out`/`dev`/`doc`/`debug`) manifests, proactive `/usr/lib/bomtree/<pkg>-<hash>/` RPATH wrapper, and hybrid `input_hash` → `output_hash` realisations.
+1. **M1 — Starlark Evaluator & Reference Resolver:** Implement `<repo>@<rev>#<pkg>[:<ver>][[feat,...]]` parser, Git partial-clone fetcher (`/bomtree/repos/`), `starlark-go` evaluator, `override()` graph rewrites, and `bomtree.lock` generation against `bomtree/bomtree`.
+2. **M2 — Store & 2-Phase Hermetic Builder:** Implement `/bomtree/objects/`, Phase 1 fetchers (`https`, `https_tarball`, `git`), Phase 2 Linux namespace sandbox, multi-output (`out`/`dev`/`doc`/`debug`) manifests, proactive `/usr/lib/bomtree/<pkg>-<hash>/` RPATH wrapper, and hybrid `input_hash` → `output_hash` realisations.
 3. **M3 — `composefs`, `bomtreed`, Foreign-Distro Mode & `bomtree shell`:** Build EROFS `.cfs` generator, `bomtreed` privileged mount daemon, `pivot_root` + `/etc/ld.so.cache` isolation for foreign distros, unprivileged user-namespace fallback mode, `install/install-daemon.sh` + `install/install-user.sh` installer scripts, `bomtree shell` (with `--with-user-tools`), `bomtree run`, and `bomtree gc`.
 4. **M4 — Binary Cache, SBOMs & Self-Hosting Bootstrap:** Add static HTTP/S3 cache push/pull with Ed25519 quorum verification, SPDX 3.0 / CycloneDX SBOM export, `bomtree import` (`go.sum`, `Cargo.lock`), and the Stage 0 → Stage 3 self-hosting `x86_64` bootstrap in `bomtree/bomtree-system/bootstrap/`.
