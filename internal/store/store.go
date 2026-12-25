@@ -1,10 +1,8 @@
 package store
 
 import (
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -56,11 +54,13 @@ type Manifest struct {
 	OutputHash    string  `json:"output_hash"` // sha256:<hex>
 }
 
-// Signature records an Ed25519 builder attestation over a Realisation payload.
+// Signature records an algorithm-agile builder attestation over a Realisation payload
+// (default: post-quantum hybrid ed25519+ml-dsa-65).
 type Signature struct {
 	BuilderID string `json:"builder_id"`
 	KeyID     string `json:"key_id"`
-	Sig       string `json:"sig"` // base64-encoded Ed25519 signature
+	Algorithm string `json:"algorithm"`
+	Sig       string `json:"sig"` // algorithm-prefixed signature string
 }
 
 // Realisation maps an input_hash (and effective_input_hash) to content-addressed output hashes.
@@ -484,7 +484,7 @@ func (s *Store) ReadRealisation(inputHash string) (*Realisation, error) {
 	return &r, nil
 }
 
-// CanonicalRealisationPayload returns the deterministic bytes signed by builder Ed25519 keys.
+// CanonicalRealisationPayload returns the deterministic bytes signed by builder keys.
 func CanonicalRealisationPayload(r *Realisation) ([]byte, error) {
 	payload := struct {
 		InputHash string            `json:"input_hash"`
@@ -494,54 +494,6 @@ func CanonicalRealisationPayload(r *Realisation) ([]byte, error) {
 		Outputs:   r.Outputs,
 	}
 	return json.Marshal(payload)
-}
-
-// SignRealisation appends an Ed25519 signature over r's canonical payload.
-func SignRealisation(r *Realisation, builderID, keyID string, priv ed25519.PrivateKey) error {
-	if len(priv) != ed25519.PrivateKeySize {
-		return fmt.Errorf("invalid Ed25519 private key length %d", len(priv))
-	}
-	payload, err := CanonicalRealisationPayload(r)
-	if err != nil {
-		return err
-	}
-	sig := ed25519.Sign(priv, payload)
-	r.Signatures = append(r.Signatures, Signature{
-		BuilderID: builderID,
-		KeyID:     keyID,
-		Sig:       base64.StdEncoding.EncodeToString(sig),
-	})
-	return nil
-}
-
-// VerifyRealisation verifies that r has at least quorum valid signatures from distinct trusted keys.
-func VerifyRealisation(r *Realisation, pubKeys map[string]ed25519.PublicKey, quorum int) error {
-	if quorum <= 0 {
-		quorum = 1
-	}
-	payload, err := CanonicalRealisationPayload(r)
-	if err != nil {
-		return err
-	}
-	verified := make(map[string]bool)
-	for _, s := range r.Signatures {
-		pub, ok := pubKeys[s.KeyID]
-		if !ok || len(pub) != ed25519.PublicKeySize {
-			continue
-		}
-		sigBytes, err := base64.StdEncoding.DecodeString(s.Sig)
-		if err != nil || len(sigBytes) != ed25519.SignatureSize {
-			continue
-		}
-		if ed25519.Verify(pub, payload, sigBytes) {
-			verified[s.KeyID] = true
-		}
-	}
-	if len(verified) < quorum {
-		return fmt.Errorf("realisation %s has %d valid signature(s), requires quorum of %d",
-			r.InputHash, len(verified), quorum)
-	}
-	return nil
 }
 
 func (s *Store) writeJSONAtomic(dst string, v any) error {

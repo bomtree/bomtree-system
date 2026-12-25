@@ -473,19 +473,20 @@ https://cache.bomtree.org/
 ```
 
 ### 8.2 Cryptographic Verification & Multi-Builder Quorum
-* **Signed realisations:** Every `realisations/<input-hash>.json` carries Ed25519 signatures over `(input_hash, outputs_map, builder_id, timestamp)`.
+* **Signed realisations (post-quantum hybrid by default):** Every `realisations/<input-hash>.json` carries **hybrid `ed25519+ml-dsa-65` signatures** over `(input_hash, outputs_map, builder_id, timestamp)`—combining classical Ed25519 with NIST FIPS 204 **ML-DSA-65**. Both halves must verify, protecting against either classical or quantum forgery (and strictly rejecting algorithm downgrades). Because Bomtree signs one small JSON realisation per package build (not per file), the ~3.3 KB ML-DSA-65 signature overhead is negligible.
+* **Algorithm-agile key prefixes:** Trust entries identify their algorithm explicitly (`ed25519+ml-dsa-65:...` default, `ml-dsa-65:...`, `ed25519:...`, and optional hash-based `slh-dsa:...` for offline root keys).
 * **Configured trust policy (`/etc/bomtree/keys.star`):**
   ```python
   trust_policy(
       keys = {
-          "bomtree-ci-eu": "ed25519:...",
-          "bomtree-ci-us": "ed25519:...",
-          "rebuilder-independent": "ed25519:...",
+          "bomtree-ci-eu": "ed25519+ml-dsa-65:...",
+          "bomtree-ci-us": "ed25519+ml-dsa-65:...",
+          "rebuilder-independent": "ed25519+ml-dsa-65:...",
       },
       quorum = 1,  # Set to 2+ for multi-builder reproducible-build attestation
   )
   ```
-* **Verification on fetch:** `bomtree` verifies (1) that the realisation meets the configured signature quorum, (2) that each downloaded manifest hashes to `output_hash`, and (3) that every downloaded blob hashes to its exact SHA-256 before committing into `/bomtree/objects/`.
+* **Verification on fetch:** `bomtree` verifies (1) that the realisation meets the configured signature quorum using matching algorithm prefixes, (2) that each downloaded manifest hashes to `output_hash`, and (3) that every downloaded blob hashes to its exact SHA-256 before committing into `/bomtree/objects/`.
 
 ---
 
@@ -560,7 +561,7 @@ bomtree/bomtree-system/
     fetch/                     # Phase 1 audited fetchers (https, https_tarball, git, oci)
     sandbox/                   # Phase 2 Linux namespace + seccomp builder & proactive RPATH wrapper
     composefs/                 # EROFS .cfs image compiler & mount helpers
-    cache/                     # Static HTTP(S)/S3 binary cache client & Ed25519 quorum verifier
+    cache/                     # Static HTTP(S)/S3 binary cache client & hybrid PQ (ed25519+ml-dsa-65) quorum verifier
     sbom/                      # SPDX 3.0 & CycloneDX exporters
     etc/                       # /usr/share/factory/etc sync, ucf-style 3-way merge & snapshots
   bootstrap/                   # Stage 0 -> Stage 3 self-hosting bootstrap scripts & verification
@@ -578,4 +579,4 @@ bomtree/bomtree-system/
 1. **M1 — Starlark Evaluator & Reference Resolver:** Implement `<repo>@<rev>#<pkg>[:<ver>][[feat,...]]` parser, Git partial-clone fetcher (`/bomtree/repos/`), `starlark-go` evaluator, `override()` graph rewrites, and `bomtree.lock` generation against `bomtree/bomtree`.
 2. **M2 — Store & 2-Phase Hermetic Builder:** Implement `/bomtree/objects/`, Phase 1 fetchers (`https`, `https_tarball`, `git`), Phase 2 Linux namespace sandbox, multi-output (`out`/`dev`/`doc`/`debug`) manifests, proactive `/usr/lib/bomtree/<pkg>-<hash>/` RPATH wrapper, and hybrid `input_hash` → `output_hash` realisations.
 3. **M3 — `composefs`, `bomtreed`, Foreign-Distro Mode & `bomtree shell`:** Build EROFS `.cfs` generator, `bomtreed` privileged mount daemon, `pivot_root` + `/etc/ld.so.cache` isolation for foreign distros, unprivileged user-namespace fallback mode, `install/install-daemon.sh` + `install/install-user.sh` installer scripts, `bomtree shell` (with `--with-user-tools`), `bomtree run`, and `bomtree gc`.
-4. **M4 — Binary Cache, SBOMs & Self-Hosting Bootstrap:** Add static HTTP/S3 cache push/pull with Ed25519 quorum verification, SPDX 3.0 / CycloneDX SBOM export, `bomtree import` (`go.sum`, `Cargo.lock`), and the Stage 0 → Stage 3 self-hosting `x86_64` bootstrap in `bomtree/bomtree-system/bootstrap/`.
+4. **M4 — Binary Cache, SBOMs & Self-Hosting Bootstrap:** Add static HTTP/S3 cache push/pull with hybrid PQ (`ed25519+ml-dsa-65`) quorum verification, SPDX 3.0 / CycloneDX SBOM export, `bomtree import` (`go.sum`, `Cargo.lock`), and the Stage 0 → Stage 3 self-hosting `x86_64` bootstrap in `bomtree/bomtree-system/bootstrap/`.

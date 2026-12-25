@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"debug/elf"
 	"encoding/hex"
@@ -184,11 +183,11 @@ gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/calc-b" -lmath
 
 	repoV1 := makeRepo("# build pass 1")
 	st := store.New(t.TempDir())
-	pub, priv, err := ed25519.GenerateKey(nil)
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubKeys := map[string]ed25519.PublicKey{"test-key": pub}
+	pubKeys := map[string]*store.Verifier{"test-key": pub}
 
 	mgr := repo.NewManager(st.Root, map[string]string{"r1": repoV1})
 	host, _ := eval.ParseArch("x86_64")
@@ -216,10 +215,13 @@ gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/calc-b" -lmath
 		t.Fatalf("expected built status, got calc-a=%s calc-b=%s", calcARes.Status, calcBRes.Status)
 	}
 
-	// Verify Ed25519 signature on stored realisation.
+	// Verify hybrid PQ (ed25519+ml-dsa-65) signature on stored realisation.
 	realA, err := st.ReadRealisation(calcARes.InputHash)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(realA.Signatures) != 1 || realA.Signatures[0].Algorithm != store.AlgoHybrid {
+		t.Fatalf("unexpected realisation signatures: %+v", realA.Signatures)
 	}
 	if err := store.VerifyRealisation(realA, pubKeys, 1); err != nil {
 		t.Fatalf("realisation signature verify failed: %v", err)

@@ -2,9 +2,10 @@ package store
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -129,15 +130,27 @@ func TestIngestDeterminismAndMaterialize(t *testing.T) {
 
 func TestRealisationSignAndVerifyQuorum(t *testing.T) {
 	st := New(t.TempDir())
-	pub1, priv1, err := ed25519.GenerateKey(nil)
+	pub1, priv1, err := GenerateHybridKeyPair(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub2, priv2, err := ed25519.GenerateKey(nil)
+	pub2, priv2, err := GenerateHybridKeyPair(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pubKeys := map[string]ed25519.PublicKey{"k1": pub1, "k2": pub2}
+
+	// Verify ParsePublicKey / String round-trip with algorithm-prefixed keys.
+	encoded1 := pub1.String()
+	if !strings.HasPrefix(encoded1, AlgoHybrid+":") {
+		t.Fatalf("unexpected encoded key prefix: %q", encoded1[:32])
+	}
+	parsedKeys, err := ParsePublicKeys(map[string]string{
+		"k1": encoded1,
+		"k2": pub2.String(),
+	})
+	if err != nil {
+		t.Fatalf("ParsePublicKeys: %v", err)
+	}
 
 	r := &Realisation{
 		InputHash:  "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -149,10 +162,13 @@ func TestRealisationSignAndVerifyQuorum(t *testing.T) {
 	if err := SignRealisation(r, "ci-eu", "k1", priv1); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyRealisation(r, pubKeys, 1); err != nil {
+	if r.Signatures[0].Algorithm != AlgoHybrid {
+		t.Fatalf("signature algorithm = %q, want %q", r.Signatures[0].Algorithm, AlgoHybrid)
+	}
+	if err := VerifyRealisation(r, parsedKeys, 1); err != nil {
 		t.Fatalf("quorum 1 failed: %v", err)
 	}
-	if err := VerifyRealisation(r, pubKeys, 2); err == nil {
+	if err := VerifyRealisation(r, parsedKeys, 2); err == nil {
 		t.Fatal("expected quorum 2 to fail with 1 signature")
 	}
 
@@ -160,7 +176,7 @@ func TestRealisationSignAndVerifyQuorum(t *testing.T) {
 	if err := SignRealisation(r, "ci-eu-dup", "k1", priv1); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyRealisation(r, pubKeys, 2); err == nil {
+	if err := VerifyRealisation(r, parsedKeys, 2); err == nil {
 		t.Fatal("expected quorum 2 to fail with duplicate key")
 	}
 
@@ -174,7 +190,86 @@ func TestRealisationSignAndVerifyQuorum(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyRealisation(loaded, pubKeys, 2); err != nil {
+	if err := VerifyRealisation(loaded, parsedKeys, 2); err != nil {
 		t.Fatalf("quorum 2 failed after round-trip: %v", err)
+	}
+}
+
+func TestHybridTamperDowngradeAndStandaloneAlgos(t *testing.T) {
+	payload := []byte(`{"input_hash":"sha256:abc","outputs":{"out":"sha256:def"}}`)
+
+	pub, priv, err := GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := priv.Sign(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pub.Verify(payload, sig) {
+		t.Fatal("valid hybrid signature failed to verify")
+	}
+
+	// Split hybrid signature into Ed25519 and ML-DSA-65 halves and tamper each one.
+	body := strings.TrimPrefix(sig, AlgoHybrid+":")
+	edB64, mlB64, ok := strings.Cut(body, "+")
+	if !ok {
+		t.Fatalf("malformed hybrid signature")
+	}
+	flipFirst := func(b64 string) string {
+		raw, err := base64.RawURLEncoding.DecodeString(b64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[0] ^= 0xff
+		return base64.RawURLEncoding.EncodeToString(raw)
+	}
+	if pub.Verify(payload, AlgoHybrid+":"+flipFirst(edB64)+"+"+mlB64) {
+		t.Fatal("expected tampered Ed25519 half to fail verification")
+	}
+	if pub.Verify(payload, AlgoHybrid+":"+edB64+"+"+flipFirst(mlB64)) {
+		t.Fatal("expected tampered ML-DSA-65 half to fail verification")
+	}
+
+	// Downgrade attack: standalone Ed25519 signature must NOT verify against a hybrid verifier.
+	if pub.Verify(payload, AlgoEd25519+":"+edB64) {
+		t.Fatal("expected algorithm downgrade (ed25519 sig against hybrid key) to be rejected")
+	}
+	rDowngrade := &Realisation{
+		InputHash: "sha256:abc",
+		Outputs:   map[string]string{"out": "sha256:def"},
+		Signatures: []Signature{
+			{BuilderID: "evil", KeyID: "k", Algorithm: AlgoEd25519, Sig: AlgoEd25519 + ":" + edB64},
+		},
+	}
+	if err := VerifyRealisation(rDowngrade, map[string]*Verifier{"k": pub}, 1); err == nil {
+		t.Fatal("expected VerifyRealisation to reject downgraded signature")
+	}
+
+	// Standalone ML-DSA-65 and Ed25519 modes.
+	for name, gen := range map[string]func() (*Verifier, *Signer, error){
+		AlgoMLDSA65: func() (*Verifier, *Signer, error) { return GenerateMLDSA65KeyPair(nil) },
+		AlgoEd25519: func() (*Verifier, *Signer, error) { return GenerateEd25519KeyPair(nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			v, s, err := gen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			parsed, err := ParsePublicKey(v.String())
+			if err != nil {
+				t.Fatalf("ParsePublicKey(%s): %v", name, err)
+			}
+			sg, err := s.Sign(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !parsed.Verify(payload, sg) {
+				t.Fatalf("%s signature failed verification", name)
+			}
+			if parsed.Verify([]byte("other"), sg) {
+				t.Fatalf("%s verified wrong payload", name)
+			}
+		})
 	}
 }

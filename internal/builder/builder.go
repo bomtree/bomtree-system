@@ -2,7 +2,6 @@ package builder
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,7 +22,7 @@ type Options struct {
 	DisableSeccomp bool
 	BuilderID      string
 	KeyID          string
-	SigningKey     ed25519.PrivateKey
+	SigningKey     *store.Signer
 }
 
 // BuildStatus describes how a node was satisfied during BuildGraph.
@@ -394,7 +393,7 @@ func (b *Builder) buildBinaryNode(
 }
 
 func (b *Builder) signIfConfigured(r *store.Realisation) error {
-	if len(b.Opts.SigningKey) == 0 {
+	if b.Opts.SigningKey == nil {
 		return nil
 	}
 	builderID := b.Opts.BuilderID
