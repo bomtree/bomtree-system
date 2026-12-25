@@ -383,6 +383,23 @@ Execution flow:
 * **Opt-in convenience (`--with-user-tools`):** Users can declare personal interactive tools (`vim`, `git`, `tmux`, `fzf`) in `~/.config/bomtree/shell.star`. When `--with-user-tools` is enabled (or opted in per-user for interactive shells), Bomtree merges those packages into the shell’s `.cfs` view **without touching `bomtree.lock`**, keeping CI and teammate environments strictly reproducible.
 * **`bomtree run <ref> -- <args>`:** Enters a package’s `.cfs` mount namespace for a single command—ideal for running isolated CLI tools or pinning `systemd` services to exact dependency closures.
 
+### 6.3 Standalone / Foreign-Distro Mode (Root Daemon & Unprivileged Fallback)
+Because `bomtree shell`, `bomtree run`, and `bomtree build` keep all state under `/store/` and `/run/bomtree/` (never mutating the host’s `/usr`, `/etc`, or `/var`), Bomtree runs cleanly alongside any modern Linux distribution—Debian, Ubuntu, Fedora, Arch, Alpine, etc.—without replacing the OS or requiring host `systemd` (only full OS generations and rollbacks require `systemd`).
+
+#### Distro-Agnostic Namespace Isolation
+To behave identically across merged-`/usr`, non-merged-`/usr`, and musl host distributions:
+* **`pivot_root` into a minimal `tmpfs` rootfs:** Instead of only over-mounting `/usr`, `bomtreed` creates a tiny `tmpfs` root containing merged-`/usr` symlinks (`/bin`, `/sbin`, `/lib`, `/lib64` → `/usr/...`), mounts the `.cfs` image at `/usr`, and bind-mounts only `/home`, `/tmp`, `/proc`, `/dev`, and `$PWD`. This prevents host `/lib64` or `/bin` leakage on non-merged-`/usr` or musl hosts.
+* **Host `/etc` hygiene:** `bomtreed` masks the host’s `/etc/ld.so.cache` and `/etc/ld.so.conf.d` with a shell-scoped (empty or generated) cache and mounts the closure’s own `ca-certificates` bundle, while passing through host `/etc/resolv.conf`, `/etc/hosts`, `/etc/passwd`, `/etc/group`, and `/etc/localtime`.
+* **Kernel requirements:** Linux ≥ 5.19 with EROFS and overlayfs `metacopy`/`redirect_dir` support (`fs-verity` remains opt-in by profile, so dev workstations work on any standard filesystem).
+
+#### Installation Modes & Scripts (`bomtree/bomtree-system/install/`)
+Two lightweight install scripts let users adopt Bomtree on existing Linux machines with either full kernel performance or zero root access:
+
+| Mode | Script | Install Path & Store | How Shells Mount `/usr` |
+| :--- | :--- | :--- | :--- |
+| **Root daemon** *(recommended — full speed & shared page cache)* | `install/install-daemon.sh`<br>`curl -fsSL https://bomtree.org/install.sh \| sudo sh` | Binaries in `/usr/local/bin/` (`bomtree`, `bomtreed`); store in `/store/`; socket `/run/bomtree/bomtreed.sock` owned by group `bomtree`. | `bomtreed` validates and mounts kernel EROFS `.cfs` images into the caller’s mount namespace and registers ephemeral GC roots. Installs & enables `systemd` units (`bomtreed.service`, `bomtree-gc.timer`) when available, or prints OpenRC/runit/standalone init instructions when `systemd` is absent. Includes `install/uninstall.sh` for clean removal. |
+| **Unprivileged / rootless** *(no root required)* | `install/install-user.sh`<br>`curl -fsSL https://bomtree.org/install-user.sh \| sh` | Binary (plus optional `erofsfuse` / user-namespace helper) in `~/.local/bin/`; store in `~/.local/share/bomtree/store`. | Enters unprivileged user + mount namespaces (`CLONE_NEWUSER \| CLONE_NEWNS`) using a FUSE (`erofsfuse`) or symlink-tree `/usr` fallback when kernel EROFS mounting isn’t permitted without `CAP_SYS_ADMIN`. Trade-off: slightly higher mount overhead and no cross-user page-cache sharing compared to `bomtreed`. |
+
 ---
 
 ## 7. Strict 2-Phase Hermetic Build System, Multi-Arch & Bootstrap
@@ -547,11 +564,18 @@ bomtree/bomtree-system/
     sbom/                      # SPDX 3.0 & CycloneDX exporters
     etc/                       # /usr/share/factory/etc sync, ucf-style 3-way merge & snapshots
   bootstrap/                   # Stage 0 -> Stage 3 self-hosting bootstrap scripts & verification
+  install/                     # Foreign-distro installer & uninstaller scripts
+    install-daemon.sh          # Installs bomtree + bomtreed, /store, bomtree group & socket
+    install-user.sh            # Rootless install into ~/.local/bin & ~/.local/share/bomtree/store
+    uninstall.sh               # Clean removal for daemon or rootless installs
+    systemd/
+      bomtreed.service         # systemd unit for privileged bomtreed daemon
+      bomtree-gc.timer         # Weekly garbage collection timer
   setup/                       # OS installer, systemd-boot integration, disk/VM image builders
 ```
 
 ### Proposed Milestones
 1. **M1 — Starlark Evaluator & Reference Resolver:** Implement `<repo>@<rev>#<pkg>[:<ver>][[feat,...]]` parser, Git partial-clone fetcher (`/store/repos/`), `starlark-go` evaluator, `override()` graph rewrites, and `bomtree.lock` generation against `bomtree/bomtree`.
 2. **M2 — Store & 2-Phase Hermetic Builder:** Implement `/store/objects/`, Phase 1 fetchers (`https`, `https_tarball`, `git`), Phase 2 Linux namespace sandbox, multi-output (`out`/`dev`/`doc`/`debug`) manifests, proactive `/usr/lib/bomtree/<pkg>-<hash>/` RPATH wrapper, and hybrid `input_hash` → `output_hash` realisations.
-3. **M3 — `composefs`, `bomtreed` & `bomtree shell`:** Build EROFS `.cfs` generator, `bomtreed` privileged mount daemon, `bomtree shell` (with `--with-user-tools`), `bomtree run`, and `bomtree gc`.
+3. **M3 — `composefs`, `bomtreed`, Foreign-Distro Mode & `bomtree shell`:** Build EROFS `.cfs` generator, `bomtreed` privileged mount daemon, `pivot_root` + `/etc/ld.so.cache` isolation for foreign distros, unprivileged user-namespace fallback mode, `install/install-daemon.sh` + `install/install-user.sh` installer scripts, `bomtree shell` (with `--with-user-tools`), `bomtree run`, and `bomtree gc`.
 4. **M4 — Binary Cache, SBOMs & Self-Hosting Bootstrap:** Add static HTTP/S3 cache push/pull with Ed25519 quorum verification, SPDX 3.0 / CycloneDX SBOM export, `bomtree import` (`go.sum`, `Cargo.lock`), and the Stage 0 → Stage 3 self-hosting `x86_64` bootstrap in `bomtree/bomtree-system/bootstrap/`.
