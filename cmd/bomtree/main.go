@@ -11,10 +11,14 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bomtree/bomtree-system/internal/builder"
 	"github.com/bomtree/bomtree-system/internal/eval"
+	"github.com/bomtree/bomtree-system/internal/fetch"
 	"github.com/bomtree/bomtree-system/internal/lockfile"
 	"github.com/bomtree/bomtree-system/internal/ref"
 	"github.com/bomtree/bomtree-system/internal/repo"
+	"github.com/bomtree/bomtree-system/internal/sandbox"
+	"github.com/bomtree/bomtree-system/internal/store"
 )
 
 func defaultStoreDir() string {
@@ -32,6 +36,8 @@ func defaultStoreDir() string {
 }
 
 func main() {
+	sandbox.MaybeRunInit()
+
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -47,6 +53,12 @@ func main() {
 		err = cmdRef(args)
 	case "eval":
 		err = cmdEval(ctx, args)
+	case "fetch":
+		err = cmdFetch(ctx, args)
+	case "build":
+		err = cmdBuild(ctx, args)
+	case "store":
+		err = cmdStore(args)
 	case "lock":
 		err = cmdLock(ctx, args)
 	case "pin":
@@ -72,6 +84,9 @@ func usage() {
 Commands:
   ref parse <ref>                  Parse a Bomtree package reference and print JSON
   eval [flags] <ref>...            Evaluate package references into Build IR
+  fetch [flags] <ref>...           Run Phase 1 fetch for all sources in closure
+  build [flags] <ref>...           Run 2-phase hermetic build for package closure
+  store ls [--store DIR]           List cached src, pkg, and realisations in /bomtree
   lock [flags]                     Evaluate bomtree.star and write bomtree.lock
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>
   why [flags] <pkg[:ver]>          Query reverse dependencies from a lockfile`)
@@ -307,6 +322,168 @@ func cmdWhy(args []string) error {
 	for _, e := range edges {
 		fmt.Fprintf(os.Stdout, "%s:%s <- %s:%s (%s)\n",
 			e.TargetPackage, e.TargetVersion, e.FromPackage, e.FromVersion, e.Kind)
+	}
+	return nil
+}
+
+func evalGraphHelper(ctx context.Context, storeDir, targetArch, wsFile string, refs []string) (*eval.Graph, error) {
+	host := eval.HostPlatform()
+	target := host
+	if targetArch != "" {
+		var err error
+		target, err = eval.ParseArch(targetArch)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var (
+		aliases   map[string]string
+		overrides []eval.OverrideRule
+		pins      = make(map[string]repo.ResolvedRepo)
+		mgr       *repo.Manager
+	)
+	if wsFile != "" {
+		ws, err := eval.EvalWorkspace(wsFile)
+		if err != nil {
+			return nil, err
+		}
+		aliases = ws.Aliases()
+		overrides = ws.Overrides
+		mgr = repo.NewManager(storeDir, aliases)
+		pins, err = resolveWorkspaceRepos(ctx, mgr, ws)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		mgr = repo.NewManager(storeDir, nil)
+	}
+	ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
+	return ev.EvalRefs(ctx, refs)
+}
+
+func cmdFetch(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
+	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
+	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.star)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	refs := fs.Args()
+	if len(refs) == 0 {
+		return fmt.Errorf("usage: bomtree fetch [--store DIR] [--target ARCH] [-f bomtree.star] <ref>...")
+	}
+
+	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
+	if err != nil {
+		return err
+	}
+	st := store.New(*storeDir)
+
+	var ids []string
+	for id := range g.Nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	for _, id := range ids {
+		n := g.Nodes[id]
+		m, err := fetch.FetchSource(ctx, st, n.Package, n.Version, n.License, n.PURL, n.Source)
+		if err != nil {
+			return err
+		}
+		shortHash := m.OutputHash
+		if len(shortHash) > 19 {
+			shortHash = shortHash[:19]
+		}
+		fmt.Printf("fetched %s:%s (%s) %s\n", n.Package, n.Version, n.Source.Handler, shortHash)
+	}
+	return nil
+}
+
+func cmdBuild(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("build", flag.ContinueOnError)
+	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
+	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.star)")
+	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
+	asJSON := fs.Bool("json", false, "print build result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	refs := fs.Args()
+	if len(refs) == 0 {
+		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--host-toolchain] [--json] <ref>...")
+	}
+
+	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
+	if err != nil {
+		return err
+	}
+	st := store.New(*storeDir)
+	b := builder.New(st, builder.Options{
+		AllowHostUsr: *hostToolchain,
+	})
+	res, err := b.BuildGraph(ctx, g)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	for _, id := range res.Order {
+		nr := res.Nodes[id]
+		var outParts []string
+		var names []string
+		for k := range nr.Outputs {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			h := nr.Outputs[k]
+			if len(h) > 19 {
+				h = h[:19]
+			}
+			outParts = append(outParts, k+"="+h)
+		}
+		extra := ""
+		if nr.LibDir != "" {
+			extra = " libdir=" + nr.LibDir
+		}
+		fmt.Printf("%-12s %s:%s (%s) %s%s\n", nr.Status, nr.Package, nr.Version, nr.Kind, strings.Join(outParts, " "), extra)
+	}
+	return nil
+}
+
+func cmdStore(args []string) error {
+	if len(args) == 0 || args[0] != "ls" {
+		return fmt.Errorf("usage: bomtree store ls [--store DIR]")
+	}
+	fs := flag.NewFlagSet("store ls", flag.ContinueOnError)
+	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+
+	for _, section := range []string{"src", "pkg", "realisations"} {
+		dir := filepath.Join(*storeDir, section)
+		entries, err := os.ReadDir(dir)
+		fmt.Printf("=== %s ===\n", section)
+		if err != nil {
+			if os.IsNotExist(err) {
+				fmt.Println("(empty)")
+				continue
+			}
+			return err
+		}
+		if len(entries) == 0 {
+			fmt.Println("(empty)")
+			continue
+		}
+		for _, e := range entries {
+			fmt.Println(e.Name())
+		}
 	}
 	return nil
 }

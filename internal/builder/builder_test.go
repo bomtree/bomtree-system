@@ -1,0 +1,298 @@
+//go:build linux
+
+package builder
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"debug/elf"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bomtree/bomtree-system/internal/eval"
+	"github.com/bomtree/bomtree-system/internal/repo"
+	"github.com/bomtree/bomtree-system/internal/sandbox"
+	"github.com/bomtree/bomtree-system/internal/store"
+)
+
+func TestMain(m *testing.M) {
+	sandbox.MaybeRunInit()
+	os.Exit(m.Run())
+}
+
+func makeTarGz(t *testing.T, files map[string]string) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, body := range files {
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     0o644,
+			Size:     int64(len(body)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func commitFiles(t *testing.T, files map[string]string, tag string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for rel, body := range files {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	run("add", ".")
+	run("commit", "-m", "seed")
+	run("tag", "-a", tag, "-m", tag)
+	return dir
+}
+
+func TestEndToEndBuildCacheEarlyCutoffAndRpathCoexistence(t *testing.T) {
+	ctx := context.Background()
+
+	libTar, libHash := makeTarGz(t, map[string]string{
+		"math_helper.h": "int helper_val(void);\n",
+		"math_helper.c": "#include \"math_helper.h\"\nint helper_val(void) {\n#ifdef USE_V2\n  return 20;\n#else\n  return 10;\n#endif\n}\n",
+	})
+	calcTar, calcHash := makeTarGz(t, map[string]string{
+		"main.c": "#include <stdio.h>\n#include \"math_helper.h\"\nint main(void){ printf(\"%d\\n\", helper_val()); return 0; }\n",
+	})
+	bannerData := []byte("banner-v1\n")
+	bannerSum := sha256.Sum256(bannerData)
+	bannerHash := "sha256:" + hex.EncodeToString(bannerSum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/libmath.tar.gz":
+			_, _ = w.Write(libTar)
+		case "/calc.tar.gz":
+			_, _ = w.Write(calcTar)
+		case "/banner.txt":
+			_, _ = w.Write(bannerData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	makeRepo := func(comment string) string {
+		files := map[string]string{
+			"sources/data/banner.star": `package(
+    name = "data/banner",
+    version = "1.0.0",
+    kind = "source",
+    license = "MIT",
+    src = source_spec(handler = "https", url = "` + srv.URL + `/banner.txt", hash = "` + bannerHash + `"),
+)
+`,
+			"pkgs/l/libmath/BUILD.star": `def _cmd(ctx):
+    flag = "-DUSE_V2" if ctx.features.v2 else ""
+    return "\n".join([
+        "` + comment + `",
+        'mkdir -p "$OUT/out/usr/lib" "$OUT/out/usr/include"',
+        'gcc -shared -fPIC ' + flag + ' -Wl,-soname,libmath.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libmath.so.1" math_helper.c',
+        'ln -s libmath.so.1 "$OUT/out/usr/lib/libmath.so"',
+        'install -m 0644 math_helper.h "$OUT/out/usr/include/math_helper.h"',
+    ])
+
+package(
+    name = "libmath",
+    version = "1.0.0",
+    default = True,
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/libmath.tar.gz", hash = "` + libHash + `"),
+    features = {
+        "v2": feature(default = False, doc = "Return 20 instead of 10"),
+    },
+    outputs = ["out", "dev"],
+    build_cmd = _cmd,
+)
+`,
+			"pkgs/c/calc-a/BUILD.star": `package(
+    name = "calc-a",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/calc.tar.gz", hash = "` + calcHash + `"),
+    runtime_deps = ["//pkgs/l/libmath"],
+    source_deps = ["//sources/data/banner:1.0.0"],
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+test -f /src/deps/data/banner@1.0.0/banner.txt
+gcc -c main.c -o main.o
+gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/calc-a" -lmath
+""",
+)
+`,
+			"pkgs/c/calc-b/BUILD.star": `package(
+    name = "calc-b",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/calc.tar.gz", hash = "` + calcHash + `"),
+    runtime_deps = ["//pkgs/l/libmath[v2]"],
+    source_deps = ["//sources/data/banner:1.0.0"],
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+test -f /src/deps/data/banner@1.0.0/banner.txt
+gcc -c main.c -o main.o
+gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/calc-b" -lmath
+""",
+)
+`,
+		}
+		return commitFiles(t, files, "v1")
+	}
+
+	repoV1 := makeRepo("# build pass 1")
+	st := store.New(t.TempDir())
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubKeys := map[string]ed25519.PublicKey{"test-key": pub}
+
+	mgr := repo.NewManager(st.Root, map[string]string{"r1": repoV1})
+	host, _ := eval.ParseArch("x86_64")
+
+	// 1. First build: builds both libmath variants and calc-a / calc-b.
+	ev1 := eval.NewEvaluator(mgr, host, host, nil, nil)
+	g1, err := ev1.EvalRefs(ctx, []string{"r1@v1#calc-a", "r1@v1#calc-b"})
+	if err != nil {
+		t.Fatalf("eval v1: %v", err)
+	}
+	b := New(st, Options{
+		AllowHostUsr: true,
+		BuilderID:    "test-builder",
+		KeyID:        "test-key",
+		SigningKey:   priv,
+	})
+	res1, err := b.BuildGraph(ctx, g1)
+	if err != nil {
+		t.Fatalf("BuildGraph v1: %v", err)
+	}
+
+	calcARes := res1.Nodes[g1.Roots[0]]
+	calcBRes := res1.Nodes[g1.Roots[1]]
+	if calcARes.Status != StatusBuilt || calcBRes.Status != StatusBuilt {
+		t.Fatalf("expected built status, got calc-a=%s calc-b=%s", calcARes.Status, calcBRes.Status)
+	}
+
+	// Verify Ed25519 signature on stored realisation.
+	realA, err := st.ReadRealisation(calcARes.InputHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.VerifyRealisation(realA, pubKeys, 1); err != nil {
+		t.Fatalf("realisation signature verify failed: %v", err)
+	}
+
+	// Verify proactive private RPATH coexistence (two distinct libmath dirs!).
+	libARes := res1.Nodes[g1.Nodes[g1.Roots[0]].RuntimeDeps[0]]
+	libBRes := res1.Nodes[g1.Nodes[g1.Roots[1]].RuntimeDeps[0]]
+	if libARes.LibDir == "" || libBRes.LibDir == "" || libARes.LibDir == libBRes.LibDir {
+		t.Fatalf("expected distinct libDirs for libmath vs libmath[v2], got %q and %q", libARes.LibDir, libBRes.LibDir)
+	}
+	verifyRunpath(t, st, calcARes.Outputs["out"], "usr/bin/calc-a", libARes.LibDir)
+	verifyRunpath(t, st, calcBRes.Outputs["out"], "usr/bin/calc-b", libBRes.LibDir)
+
+	// 2. Second build with HTTP server CLOSED -> must hit cache_hit everywhere.
+	srv.Close()
+	res2, err := b.BuildGraph(ctx, g1)
+	if err != nil {
+		t.Fatalf("BuildGraph cached: %v", err)
+	}
+	if res2.Nodes[g1.Roots[0]].Status != StatusCacheHit || res2.Nodes[g1.Roots[1]].Status != StatusCacheHit {
+		t.Fatalf("expected cache_hit, got calc-a=%s calc-b=%s",
+			res2.Nodes[g1.Roots[0]].Status, res2.Nodes[g1.Roots[1]].Status)
+	}
+
+	// 3. Early cutoff test: change a harmless comment in libmath build_cmd.
+	repoV2 := makeRepo("# harmless comment change for early cutoff")
+	mgr2 := repo.NewManager(st.Root, map[string]string{"r2": repoV2})
+	ev2 := eval.NewEvaluator(mgr2, host, host, nil, nil)
+	g2, err := ev2.EvalRefs(ctx, []string{"r2@v1#calc-a"})
+	if err != nil {
+		t.Fatalf("eval v2: %v", err)
+	}
+	res3, err := b.BuildGraph(ctx, g2)
+	if err != nil {
+		t.Fatalf("BuildGraph early cutoff: %v", err)
+	}
+	libA2 := res3.Nodes[g2.Nodes[g2.Roots[0]].RuntimeDeps[0]]
+	calcA2 := res3.Nodes[g2.Roots[0]]
+	if libA2.Status != StatusBuilt {
+		t.Fatalf("expected libmath rebuilt, got %s", libA2.Status)
+	}
+	if libA2.Outputs["out"] != libARes.Outputs["out"] {
+		t.Fatalf("expected identical libmath output hash for early cutoff: %s vs %s", libA2.Outputs["out"], libARes.Outputs["out"])
+	}
+	if calcA2.Status != StatusEarlyCutoff {
+		t.Fatalf("expected calc-a early_cutoff, got %s", calcA2.Status)
+	}
+}
+
+func verifyRunpath(t *testing.T, st *store.Store, outHash, binRel, wantLibDir string) {
+	t.Helper()
+	m, err := st.ReadPkgManifestByHash(outHash, "out")
+	if err != nil {
+		t.Fatalf("ReadPkgManifestByHash: %v", err)
+	}
+	dest := t.TempDir()
+	if err := st.MaterializeManifest(m, dest); err != nil {
+		t.Fatalf("MaterializeManifest: %v", err)
+	}
+	ef, err := elf.Open(filepath.Join(dest, filepath.FromSlash(binRel)))
+	if err != nil {
+		t.Fatalf("elf.Open: %v", err)
+	}
+	defer ef.Close()
+	rps, err := ef.DynString(elf.DT_RUNPATH)
+	if err != nil {
+		t.Fatalf("DynString(DT_RUNPATH): %v", err)
+	}
+	for _, rp := range rps {
+		if strings.Contains(rp, wantLibDir) {
+			return
+		}
+	}
+	t.Fatalf("%s DT_RUNPATH %v missing %q", binRel, rps, wantLibDir)
+}
