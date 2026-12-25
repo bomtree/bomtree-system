@@ -1,0 +1,399 @@
+package eval
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bomtree/bomtree-system/internal/repo"
+)
+
+func commitRepo(t *testing.T, files map[string]string, tag string) (dir string, sha string) {
+	t.Helper()
+	dir = t.TempDir()
+	for rel, content := range files {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-b", "main")
+	run("add", ".")
+	run("commit", "-m", "seed")
+	sha = run("rev-parse", "HEAD")
+	if tag != "" {
+		run("tag", "-a", tag, "-m", tag)
+	}
+	return dir, sha
+}
+
+func testMainRepoFiles() map[string]string {
+	return map[string]string{
+		"REPO.star": `name = "bomtree"
+`,
+		"lib/fetch.star": `def https_tarball(url, hash, strip_prefix = ""):
+    return source_spec(handler = "https_tarball", url = url, hash = hash, strip_prefix = strip_prefix)
+
+def git(url, rev, hash):
+    return source_spec(handler = "git", url = url, rev = rev, hash = hash)
+`,
+		"lib/c.star": `def c_package(name, version, src, license, aliases = None, default = False, features = None, outputs = None, build_deps = None, runtime_deps = None, configure_flags = None, build_cmd = None):
+    def _cmd(ctx):
+        flags = configure_flags(ctx) if type(configure_flags) == "function" else (configure_flags or [])
+        return "./configure " + " ".join(flags) + "\nmake -j$(nproc)\nmake install DESTDIR=$OUT/out"
+    package(
+        name = name,
+        version = version,
+        kind = "binary",
+        license = license,
+        src = src,
+        aliases = aliases,
+        default = default,
+        features = features,
+        outputs = outputs or ["out", "dev"],
+        build_deps = build_deps,
+        runtime_deps = runtime_deps,
+        build_cmd = build_cmd if build_cmd != None else _cmd,
+    )
+`,
+		"lib/go.star": `def go_module_versions(name, license, versions):
+    mod = name.removeprefix("go-mod/")
+    for ver, src in versions.items():
+        package(
+            name = name,
+            version = ver,
+            kind = "source",
+            license = license,
+            purl = "pkg:golang/{m}@v{v}".format(m = mod, v = ver),
+            src = src,
+        )
+
+def go_binary(name, version, license, src, go, runtime_deps = None, go_deps = None, build_cmd = ""):
+    package(
+        name = name,
+        version = version,
+        kind = "binary",
+        license = license,
+        purl = "pkg:bomtree/{n}@{v}".format(n = name, v = version),
+        src = src,
+        build_deps = [go],
+        runtime_deps = runtime_deps,
+        source_deps = go_deps,
+        build_cmd = build_cmd,
+    )
+`,
+		"pkgs/g/glibc/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+load("//lib/c.star", "c_package")
+c_package(name = "glibc", version = "2.40", license = "LGPL-2.1-or-later", src = https_tarball("https://example.invalid/glibc-2.40.tar.xz", "sha256:0000000000000001"))
+`,
+		"pkgs/g/gcc/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+load("//lib/c.star", "c_package")
+c_package(name = "gcc", version = "14.2.0", license = "GPL-3.0-or-later", src = https_tarball("https://example.invalid/gcc-14.2.0.tar.xz", "sha256:0000000000000002"))
+`,
+		"pkgs/o/openssl/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+load("//lib/c.star", "c_package")
+c_package(name = "openssl", version = "3.3.2", aliases = {"3": "3.3.2"}, default = True, license = "Apache-2.0", src = https_tarball("https://example.invalid/openssl-3.3.2.tar.gz", "sha256:0000000000000003"), runtime_deps = ["//pkgs/g/glibc"])
+`,
+		"pkgs/l/libmaxminddb/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+load("//lib/c.star", "c_package")
+c_package(name = "libmaxminddb", version = "1.11.0", license = "Apache-2.0", src = https_tarball("https://example.invalid/libmaxminddb-1.11.0.tar.gz", "sha256:0000000000000004"), runtime_deps = ["//pkgs/g/glibc"])
+`,
+		"pkgs/n/nginx/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+load("//lib/c.star", "c_package")
+
+def _cfg(ctx):
+    flags = ["--prefix=/usr"]
+    if ctx.features.http3:
+        flags.append("--with-http_v3_module")
+    if ctx.features.geoip:
+        flags.append("--with-http_geoip_module")
+    if ctx.target.arch != ctx.host.arch:
+        flags.append("--with-cc=" + ctx.target.cc)
+    return flags
+
+c_package(
+    name = "nginx",
+    version = "1.27.3",
+    aliases = {"1.27": "1.27.3"},
+    default = True,
+    license = "BSD-2-Clause",
+    src = https_tarball("https://example.invalid/nginx-1.27.3.tar.gz", "sha256:0000000000000005"),
+    features = {
+        "http3": feature(default = False, doc = "HTTP/3"),
+        "geoip": feature(default = False, doc = "GeoIP"),
+    },
+    build_deps = ["//pkgs/g/gcc"],
+    runtime_deps = lambda ctx: ["//pkgs/g/glibc", "//pkgs/o/openssl:3"] + (["//pkgs/l/libmaxminddb"] if ctx.features.geoip else []),
+    outputs = ["out", "doc", "debug"],
+    configure_flags = _cfg,
+)
+`,
+		"pkgs/p/python/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+load("//lib/c.star", "c_package")
+c_package(name = "python", version = "3.12.7", aliases = {"3.12": "3.12.7"}, default = False, license = "PSF-2.0", src = https_tarball("https://example.invalid/py-3.12.7.tar.xz", "sha256:0000000000000006"))
+c_package(name = "python", version = "3.13.0", aliases = {"3.13": "3.13.0"}, default = True, license = "PSF-2.0", src = https_tarball("https://example.invalid/py-3.13.0.tar.xz", "sha256:0000000000000007"))
+`,
+		"pkgs/g/go/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+package(name = "go", version = "1.23.2", aliases = {"1.23": "1.23.2"}, default = True, license = "BSD-3-Clause", src = https_tarball("https://example.invalid/go-1.23.2.tar.gz", "sha256:0000000000000008"))
+`,
+		"pkgs/c/caddy/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+load("//lib/go.star", "go_binary")
+go_binary(
+    name = "caddy",
+    version = "2.8.4",
+    license = "Apache-2.0",
+    src = https_tarball("https://example.invalid/caddy-2.8.4.tar.gz", "sha256:0000000000000009"),
+    go = "//pkgs/g/go:1.23",
+    runtime_deps = ["//pkgs/g/glibc"],
+    go_deps = ["//sources/go-mod/golang.org/x/crypto:0.28.0"],
+    build_cmd = "go build ./cmd/caddy",
+)
+`,
+		"sources/go-mod/golang.org/x/crypto.star": `load("//lib/fetch.star", "git")
+load("//lib/go.star", "go_module_versions")
+go_module_versions(
+    name = "go-mod/golang.org/x/crypto",
+    license = "BSD-3-Clause",
+    versions = {
+        "0.28.0": git("https://go.googlesource.com/crypto", "v0.28.0", "sha256:000000000000000a"),
+        "0.31.0": git("https://go.googlesource.com/crypto", "v0.31.0", "sha256:000000000000000b"),
+    },
+)
+`,
+		// Broken package that must never be loaded unless requested (lazy evaluation check).
+		"pkgs/b/broken/BUILD.star": `this is invalid starlark syntax (((
+`,
+		// Cycle test packages.
+		"pkgs/c/cyc-a/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+package(name = "cyc-a", version = "1.0", license = "MIT", src = https_tarball("https://example.invalid/a", "sha256:000000000000000c"), runtime_deps = ["//pkgs/c/cyc-b"])
+`,
+		"pkgs/c/cyc-b/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+package(name = "cyc-b", version = "1.0", license = "MIT", src = https_tarball("https://example.invalid/b", "sha256:000000000000000d"), runtime_deps = ["//pkgs/c/cyc-a"])
+`,
+	}
+}
+
+func TestEvaluatorFeaturesAliasesCrossAndDeterminism(t *testing.T) {
+	ctx := context.Background()
+	mainDir, mainSHA := commitRepo(t, testMainRepoFiles(), "v0.1.0")
+	storeDir := t.TempDir()
+	mgr := repo.NewManager(storeDir, map[string]string{
+		"bomtree": mainDir,
+	})
+	host, _ := ParseArch("x86_64")
+	aarch64, _ := ParseArch("aarch64")
+
+	// 1. Caddy + source_deps + lazy evaluation (broken/BUILD.star never touched)
+	e1 := NewEvaluator(mgr, host, host, nil, nil)
+	g1, err := e1.EvalRefs(ctx, []string{"bomtree@v0.1.0@" + mainSHA[:7] + "#caddy"})
+	if err != nil {
+		t.Fatalf("eval caddy error: %v", err)
+	}
+	caddy := g1.Nodes[g1.Roots[0]]
+	if caddy.Package != "caddy" || caddy.Version != "2.8.4" || len(caddy.SourceDeps) != 1 {
+		t.Fatalf("unexpected caddy node: %+v", caddy)
+	}
+	srcNode := g1.Nodes[caddy.SourceDeps[0]]
+	if srcNode.Kind != "source" || srcNode.TargetArch != "any" || srcNode.PURL != "pkg:golang/golang.org/x/crypto@v0.28.0" {
+		t.Fatalf("unexpected source node: %+v", srcNode)
+	}
+
+	// 2. Determinism check
+	e1b := NewEvaluator(mgr, host, host, nil, nil)
+	g1b, err := e1b.EvalRefs(ctx, []string{"bomtree@v0.1.0@" + mainSHA[:7] + "#caddy"})
+	if err != nil {
+		t.Fatalf("re-eval caddy error: %v", err)
+	}
+	if g1b.Nodes[g1b.Roots[0]].InputHash != caddy.InputHash {
+		t.Fatalf("non-deterministic input hash: %s vs %s", g1b.Nodes[g1b.Roots[0]].InputHash, caddy.InputHash)
+	}
+
+	// 3. Multi-version alias vs default
+	ep := NewEvaluator(mgr, host, host, nil, nil)
+	gp, err := ep.EvalRefs(ctx, []string{"bomtree@v0.1.0#python", "bomtree@v0.1.0#python:3.12"})
+	if err != nil {
+		t.Fatalf("eval python error: %v", err)
+	}
+	if gp.Nodes[gp.Roots[0]].Version != "3.13.0" {
+		t.Fatalf("default python = %s, want 3.13.0", gp.Nodes[gp.Roots[0]].Version)
+	}
+	if gp.Nodes[gp.Roots[1]].Version != "3.12.7" {
+		t.Fatalf("python:3.12 = %s, want 3.12.7", gp.Nodes[gp.Roots[1]].Version)
+	}
+
+	// 4. Feature flags + cross-compilation (x86_64 host -> aarch64 target)
+	enPlain := NewEvaluator(mgr, host, aarch64, nil, nil)
+	gnPlain, err := enPlain.EvalRefs(ctx, []string{"bomtree@v0.1.0#nginx:1.27"})
+	if err != nil {
+		t.Fatalf("eval nginx plain error: %v", err)
+	}
+	nginxPlain := gnPlain.Nodes[gnPlain.Roots[0]]
+	if len(nginxPlain.RuntimeDeps) != 2 {
+		t.Fatalf("plain nginx runtime_deps = %v, want 2", nginxPlain.RuntimeDeps)
+	}
+
+	enFeat := NewEvaluator(mgr, host, aarch64, nil, nil)
+	gnFeat, err := enFeat.EvalRefs(ctx, []string{"bomtree@v0.1.0#nginx:1.27[http3,geoip]"})
+	if err != nil {
+		t.Fatalf("eval nginx[http3,geoip] error: %v", err)
+	}
+	nginxFeat := gnFeat.Nodes[gnFeat.Roots[0]]
+	if len(nginxFeat.RuntimeDeps) != 3 {
+		t.Fatalf("nginx[http3,geoip] runtime_deps = %v, want 3", nginxFeat.RuntimeDeps)
+	}
+	for _, want := range []string{"--with-http_v3_module", "--with-http_geoip_module", "--with-cc=aarch64-linux-gnu-gcc"} {
+		if !strings.Contains(nginxFeat.BuildCmd, want) {
+			t.Fatalf("nginx build_cmd %q missing %q", nginxFeat.BuildCmd, want)
+		}
+	}
+	// build_deps must stay on host arch (x86_64), runtime_deps must use target arch (aarch64).
+	gccNode := gnFeat.Nodes[nginxFeat.BuildDeps[0]]
+	if gccNode.TargetArch != "x86_64" {
+		t.Fatalf("build_dep gcc target_arch = %q, want x86_64", gccNode.TargetArch)
+	}
+	for _, rid := range nginxFeat.RuntimeDeps {
+		if gnFeat.Nodes[rid].TargetArch != "aarch64" {
+			t.Fatalf("runtime_dep %s target_arch = %q, want aarch64", rid, gnFeat.Nodes[rid].TargetArch)
+		}
+	}
+
+	// 5. Unknown feature fails loudly
+	eBadFeat := NewEvaluator(mgr, host, host, nil, nil)
+	if _, err := eBadFeat.EvalRefs(ctx, []string{"bomtree@v0.1.0#nginx[bogus]"}); err == nil {
+		t.Fatal("expected error for unknown feature flag, got nil")
+	}
+
+	// 6. Cycle detection
+	eCyc := NewEvaluator(mgr, host, host, nil, nil)
+	if _, err := eCyc.EvalRefs(ctx, []string{"bomtree@v0.1.0#cyc-a"}); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Fatalf("expected cycle error, got: %v", err)
+	}
+}
+
+func TestOverrideAcrossRepos(t *testing.T) {
+	ctx := context.Background()
+	mainDir, _ := commitRepo(t, testMainRepoFiles(), "v0.1.0")
+	acmeFiles := map[string]string{
+		"pkgs/o/openssl-fips/BUILD.star": `package(
+    name = "openssl-fips",
+    version = "3.3.2-fips",
+    aliases = {"3": "3.3.2-fips"},
+    default = True,
+    license = "Apache-2.0",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/openssl-fips.tar.gz", hash = "sha256:00000000000000ff"),
+)
+`,
+	}
+	acmeDir, acmeSHA := commitRepo(t, acmeFiles, "v1.0.0")
+
+	storeDir := t.TempDir()
+	mgr := repo.NewManager(storeDir, map[string]string{
+		"bomtree": mainDir,
+		"acme":    acmeDir,
+	})
+	host, _ := ParseArch("x86_64")
+
+	// Baseline without override
+	eBase := NewEvaluator(mgr, host, host, nil, nil)
+	gBase, err := eBase.EvalRefs(ctx, []string{"bomtree@v0.1.0#nginx:1.27"})
+	if err != nil {
+		t.Fatalf("baseline eval error: %v", err)
+	}
+	baseHash := gBase.Nodes[gBase.Roots[0]].InputHash
+
+	// With override swapping bomtree#openssl:3 -> acme#openssl-fips:3
+	ov := []OverrideRule{
+		{
+			Target:      "bomtree#openssl:3",
+			Replacement: "acme@v1.0.0@" + acmeSHA[:7] + "#openssl-fips:3",
+		},
+	}
+	eOv := NewEvaluator(mgr, host, host, ov, nil)
+	gOv, err := eOv.EvalRefs(ctx, []string{"bomtree@v0.1.0#nginx:1.27"})
+	if err != nil {
+		t.Fatalf("override eval error: %v", err)
+	}
+	ovNginx := gOv.Nodes[gOv.Roots[0]]
+	if ovNginx.InputHash == baseHash {
+		t.Fatal("expected override to change nginx input_hash")
+	}
+
+	foundFIPS := false
+	for _, rid := range ovNginx.RuntimeDeps {
+		dep := gOv.Nodes[rid]
+		if dep.Package == "openssl-fips" {
+			foundFIPS = true
+			if dep.OverriddenFrom == "" {
+				t.Fatal("expected OverriddenFrom to be recorded on openssl-fips node")
+			}
+		}
+	}
+	if !foundFIPS {
+		t.Fatalf("expected openssl-fips in nginx runtime_deps, got %v", ovNginx.RuntimeDeps)
+	}
+
+	// Override loop detection
+	loopOv := []OverrideRule{
+		{Target: "bomtree#openssl:3", Replacement: "acme@v1.0.0#openssl-fips:3"},
+		{Target: "acme#openssl-fips:3", Replacement: "bomtree@v0.1.0#openssl:3"},
+	}
+	eLoop := NewEvaluator(mgr, host, host, loopOv, nil)
+	if _, err := eLoop.EvalRefs(ctx, []string{"bomtree@v0.1.0#nginx:1.27"}); err == nil || !strings.Contains(err.Error(), "override loop") {
+		t.Fatalf("expected override loop error, got: %v", err)
+	}
+}
+
+func TestEvalWorkspaceSource(t *testing.T) {
+	src := []byte(`
+repos = {
+    "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "v2026.12@9f86d08"),
+    "acme":    repo(url = "https://git.acme.internal/bomtree-pkgs", rev = "e4f5a6b"),
+}
+
+overrides = [
+    override(target = "bomtree#openssl:3", replacement = "acme#openssl-fips:3"),
+]
+
+shell(
+    name = "dev",
+    packages = ["bomtree#go:1.23", "bomtree#nginx:1.27[http3,geoip]"],
+    env = {"CGO_ENABLED": "0"},
+)
+`)
+	cfg, err := EvalWorkspaceSource("bomtree.star", src)
+	if err != nil {
+		t.Fatalf("EvalWorkspaceSource error: %v", err)
+	}
+	bt := cfg.Repos["bomtree"]
+	if bt.Rev != "v2026.12" || bt.CommitPrefix != "9f86d08" {
+		t.Fatalf("unexpected bomtree repo decl: %+v", bt)
+	}
+	if len(cfg.Overrides) != 1 || cfg.Overrides[0].Target != "bomtree#openssl:3" {
+		t.Fatalf("unexpected overrides: %+v", cfg.Overrides)
+	}
+	dev, ok := cfg.Shells["dev"]
+	if !ok || len(dev.Packages) != 2 || dev.Env["CGO_ENABLED"] != "0" {
+		t.Fatalf("unexpected dev shell: %+v", dev)
+	}
+}

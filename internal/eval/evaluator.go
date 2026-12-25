@@ -1,0 +1,600 @@
+package eval
+
+import (
+	"context"
+	"fmt"
+	"path"
+	"regexp"
+	"strings"
+
+	"go.starlark.net/starlark"
+
+	"github.com/bomtree/bomtree-system/internal/ref"
+	"github.com/bomtree/bomtree-system/internal/repo"
+)
+
+var (
+	hashRe = regexp.MustCompile(`^(sha256|blake3):[0-9a-f]{16,128}$`)
+)
+
+// PackageDef holds the unevaluated Starlark registration from package(...).
+// Callable attributes (build_deps, runtime_deps, source_deps, build_cmd, env)
+// remain uninvoked until resolved against a concrete ctx.
+type PackageDef struct {
+	Name        string
+	Version     string
+	Kind        string
+	License     string
+	PURL        string
+	Aliases     map[string]string
+	Default     bool
+	Source      SourceSpec
+	Features    map[string]FeatureDef
+	Outputs     []string
+	BuildDeps   starlark.Value
+	RuntimeDeps starlark.Value
+	SourceDeps  starlark.Value
+	BuildCmd    starlark.Value
+	Env         starlark.Value
+}
+
+// Evaluator evaluates Starlark package graphs purely offline against materialized repo trees.
+type Evaluator struct {
+	Repos     *repo.Manager
+	Host      Platform
+	Target    Platform
+	Overrides []OverrideRule
+	RepoPins  map[string]repo.ResolvedRepo
+
+	moduleCache map[string]starlark.StringDict // key: "<commitSHA>:<cleanPath>"
+	fileCache   map[string][]*PackageDef       // key: "<commitSHA>:<filePath>"
+	resolved    map[string]*Node               // key: Node.ID
+	reposUsed   map[string]repo.ResolvedRepo   // key: "<url>@<commitSHA>"
+	inProgress  map[string]bool                // active cycle detection stack
+	stack       []string
+}
+
+// NewEvaluator constructs an Evaluator with sensible defaults.
+func NewEvaluator(mgr *repo.Manager, host, target Platform, overrides []OverrideRule, pins map[string]repo.ResolvedRepo) *Evaluator {
+	if host.Arch == "" {
+		host = HostPlatform()
+	}
+	if target.Arch == "" {
+		target = host
+	}
+	if pins == nil {
+		pins = make(map[string]repo.ResolvedRepo)
+	}
+	return &Evaluator{
+		Repos:       mgr,
+		Host:        host,
+		Target:      target,
+		Overrides:   overrides,
+		RepoPins:    pins,
+		moduleCache: make(map[string]starlark.StringDict),
+		fileCache:   make(map[string][]*PackageDef),
+		resolved:    make(map[string]*Node),
+		reposUsed:   make(map[string]repo.ResolvedRepo),
+		inProgress:  make(map[string]bool),
+	}
+}
+
+// EvalRefs resolves and evaluates a list of package references into a canonical Build IR Graph.
+func (e *Evaluator) EvalRefs(ctx context.Context, rawRefs []string) (*Graph, error) {
+	if len(rawRefs) == 0 {
+		return nil, fmt.Errorf("no package references provided")
+	}
+
+	roots := make([]string, 0, len(rawRefs))
+	for _, raw := range rawRefs {
+		r, err := ref.Parse(raw)
+		if err != nil {
+			return nil, err
+		}
+		rr, err := e.resolveRepo(ctx, r.Repo, r.Rev, r.CommitPrefix)
+		if err != nil {
+			return nil, err
+		}
+		nodeID, err := e.resolveTarget(ctx, rr, r.Package, r.Version, r.Features, e.Host, e.Target, false, nil)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, nodeID)
+	}
+
+	nodesCopy := make(map[string]*Node, len(e.resolved))
+	for k, v := range e.resolved {
+		nodesCopy[k] = v
+	}
+	reposCopy := make(map[string]repo.ResolvedRepo, len(e.reposUsed))
+	for k, v := range e.reposUsed {
+		reposCopy[k] = v
+	}
+
+	return &Graph{
+		Roots:     roots,
+		Nodes:     nodesCopy,
+		Repos:     reposCopy,
+		Overrides: append([]OverrideRule(nil), e.Overrides...),
+	}, nil
+}
+
+func (e *Evaluator) resolveRepo(ctx context.Context, repoSpec, rev, commitPrefix string) (repo.ResolvedRepo, error) {
+	if rev == "" && commitPrefix == "" {
+		if pinned, ok := e.RepoPins[repoSpec]; ok {
+			e.recordRepo(pinned)
+			return pinned, nil
+		}
+		if _, url, err := e.Repos.ResolveURL(repoSpec); err == nil {
+			if pinned, ok := e.RepoPins[url]; ok {
+				e.recordRepo(pinned)
+				return pinned, nil
+			}
+		}
+		return repo.ResolvedRepo{}, fmt.Errorf("repository %q has no revision and no pin in workspace/lockfile", repoSpec)
+	}
+
+	// If a pin exists for the same repo alias/URL and matches any explicit rev/prefix, reuse it.
+	if pinned, ok := e.RepoPins[repoSpec]; ok {
+		if (rev == "" || pinned.Rev == rev) && (commitPrefix == "" || strings.HasPrefix(pinned.CommitSHA, commitPrefix)) {
+			e.recordRepo(pinned)
+			return pinned, nil
+		}
+	}
+
+	rr, err := e.Repos.ResolveAndFetch(ctx, repoSpec, rev, commitPrefix)
+	if err != nil {
+		return repo.ResolvedRepo{}, err
+	}
+	e.recordRepo(rr)
+	return rr, nil
+}
+
+func (e *Evaluator) recordRepo(rr repo.ResolvedRepo) {
+	key := rr.URL + "@" + rr.CommitSHA
+	e.reposUsed[key] = rr
+}
+
+func (e *Evaluator) matchOverride(repoURL, pkg, reqVersion, resolvedVersion string, aliases map[string]string) (OverrideRule, bool) {
+	for _, rule := range e.Overrides {
+		tr, err := ref.Parse(rule.Target)
+		if err != nil {
+			continue
+		}
+		_, targetURL, err := e.Repos.ResolveURL(tr.Repo)
+		if err != nil || targetURL != repoURL {
+			continue
+		}
+		if tr.Package != pkg {
+			continue
+		}
+		if tr.Version == "" {
+			return rule, true
+		}
+		if reqVersion != "" && tr.Version == reqVersion {
+			return rule, true
+		}
+		if resolvedVersion != "" && tr.Version == resolvedVersion {
+			return rule, true
+		}
+		if resolvedVersion != "" && aliases != nil {
+			if mapped, ok := aliases[tr.Version]; ok && mapped == resolvedVersion {
+				return rule, true
+			}
+		}
+	}
+	return OverrideRule{}, false
+}
+
+func (e *Evaluator) resolveTarget(
+	ctx context.Context,
+	rr repo.ResolvedRepo,
+	pkg string,
+	reqVersion string,
+	featureMods []ref.FeatureMod,
+	host Platform,
+	target Platform,
+	forceSource bool,
+	overrideChain map[string]bool,
+) (string, error) {
+	// Check override matching against requested (repo, pkg, reqVersion) before loading.
+	if rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, "", nil); ok {
+		return e.applyOverride(ctx, rule, rr, pkg, reqVersion, host, target, forceSource, overrideChain)
+	}
+
+	filePath, err := ref.PackageToFilePath(pkg)
+	if err != nil {
+		return "", err
+	}
+	defs, err := e.loadPackageFile(rr, filePath)
+	if err != nil {
+		return "", err
+	}
+	def, err := selectVersion(defs, pkg, reqVersion)
+	if err != nil {
+		return "", err
+	}
+
+	// Check override again now that concrete version and aliases are known.
+	if rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, def.Version, def.Aliases); ok {
+		return e.applyOverride(ctx, rule, rr, pkg, def.Version, host, target, forceSource, overrideChain)
+	}
+
+	effectiveKind := def.Kind
+	if forceSource {
+		if effectiveKind != "source" {
+			return "", fmt.Errorf("source_dep %s:%s has kind %q, expected \"source\"", pkg, def.Version, effectiveKind)
+		}
+	}
+
+	resolvedTarget := target
+	nodeTargetArch := target.Arch
+	if effectiveKind == "source" {
+		nodeTargetArch = "any"
+	}
+
+	features, err := resolveFeatures(def, featureMods)
+	if err != nil {
+		return "", fmt.Errorf("%s:%s: %w", pkg, def.Version, err)
+	}
+
+	nodeID := MakeNodeID(rr.URL, rr.CommitSHA, def.Name, def.Version, features, nodeTargetArch)
+	if _, exists := e.resolved[nodeID]; exists {
+		return nodeID, nil
+	}
+	if e.inProgress[nodeID] {
+		cycle := append(append([]string(nil), e.stack...), nodeID)
+		return "", fmt.Errorf("dependency cycle detected:\n  %s", strings.Join(cycle, "\n  -> "))
+	}
+
+	e.inProgress[nodeID] = true
+	e.stack = append(e.stack, nodeID)
+	defer func() {
+		delete(e.inProgress, nodeID)
+		e.stack = e.stack[:len(e.stack)-1]
+	}()
+
+	evalCtx := buildContextStruct(def.Name, def.Version, host, resolvedTarget, features)
+	thread := e.newPureThread(rr, "eval:"+nodeID)
+
+	buildDepLabels, err := evalStringList(thread, evalCtx, def.BuildDeps, def.Name, "build_deps")
+	if err != nil {
+		return "", err
+	}
+	runtimeDepLabels, err := evalStringList(thread, evalCtx, def.RuntimeDeps, def.Name, "runtime_deps")
+	if err != nil {
+		return "", err
+	}
+	sourceDepLabels, err := evalStringList(thread, evalCtx, def.SourceDeps, def.Name, "source_deps")
+	if err != nil {
+		return "", err
+	}
+	buildCmd, err := evalStringValue(thread, evalCtx, def.BuildCmd, def.Name, "build_cmd")
+	if err != nil {
+		return "", err
+	}
+	envMap, err := evalStringDict(thread, evalCtx, def.Env, def.Name, "env")
+	if err != nil {
+		return "", err
+	}
+
+	// build_deps resolve for the build host platform (host -> host).
+	buildDeps, err := e.resolveDepList(ctx, rr, buildDepLabels, host, host, false)
+	if err != nil {
+		return "", fmt.Errorf("%s:%s build_deps: %w", def.Name, def.Version, err)
+	}
+	// runtime_deps resolve for the target platform (host -> target).
+	runtimeDeps, err := e.resolveDepList(ctx, rr, runtimeDepLabels, host, resolvedTarget, false)
+	if err != nil {
+		return "", fmt.Errorf("%s:%s runtime_deps: %w", def.Name, def.Version, err)
+	}
+	// source_deps are architecture-independent kind="source" packages.
+	sourceDeps, err := e.resolveDepList(ctx, rr, sourceDepLabels, host, resolvedTarget, true)
+	if err != nil {
+		return "", fmt.Errorf("%s:%s source_deps: %w", def.Name, def.Version, err)
+	}
+
+	outputs := append([]string(nil), def.Outputs...)
+	if effectiveKind == "binary" && len(outputs) == 0 {
+		outputs = []string{"out"}
+	}
+
+	node := &Node{
+		ID:          nodeID,
+		Kind:        effectiveKind,
+		RepoURL:     rr.URL,
+		CommitSHA:   rr.CommitSHA,
+		Package:     def.Name,
+		Version:     def.Version,
+		License:     def.License,
+		PURL:        def.PURL,
+		HostArch:    host.Arch,
+		TargetArch:  nodeTargetArch,
+		Features:    features,
+		Outputs:     outputs,
+		Source:      def.Source,
+		BuildDeps:   buildDeps,
+		RuntimeDeps: runtimeDeps,
+		SourceDeps:  sourceDeps,
+		BuildCmd:    buildCmd,
+		Env:         envMap,
+	}
+	if err := node.ComputeInputHash(e.resolved); err != nil {
+		return "", err
+	}
+
+	e.resolved[nodeID] = node
+	return nodeID, nil
+}
+
+func (e *Evaluator) applyOverride(
+	ctx context.Context,
+	rule OverrideRule,
+	origRepo repo.ResolvedRepo,
+	origPkg, origVersion string,
+	host, target Platform,
+	forceSource bool,
+	overrideChain map[string]bool,
+) (string, error) {
+	if overrideChain == nil {
+		overrideChain = make(map[string]bool)
+	}
+	origKey := origRepo.URL + "#" + origPkg
+	if origVersion != "" {
+		origKey += ":" + origVersion
+	}
+	if overrideChain[origKey] {
+		return "", fmt.Errorf("override loop detected involving %q (rule %q -> %q)", origKey, rule.Target, rule.Replacement)
+	}
+	overrideChain[origKey] = true
+	defer delete(overrideChain, origKey)
+
+	repRef, err := ref.Parse(rule.Replacement)
+	if err != nil {
+		return "", fmt.Errorf("invalid override replacement %q: %w", rule.Replacement, err)
+	}
+	repRepo, err := e.resolveRepo(ctx, repRef.Repo, repRef.Rev, repRef.CommitPrefix)
+	if err != nil {
+		return "", fmt.Errorf("resolving override replacement repo %q: %w", repRef.Repo, err)
+	}
+	nodeID, err := e.resolveTarget(ctx, repRepo, repRef.Package, repRef.Version, repRef.Features, host, target, forceSource, overrideChain)
+	if err != nil {
+		return "", err
+	}
+	if node, ok := e.resolved[nodeID]; ok && node.OverriddenFrom == "" {
+		from := fmt.Sprintf("%s@%s#%s", origRepo.URL, origRepo.CommitSHA, origPkg)
+		if origVersion != "" {
+			from += ":" + origVersion
+		}
+		node.OverriddenFrom = from
+	}
+	return nodeID, nil
+}
+
+func (e *Evaluator) resolveDepList(
+	ctx context.Context,
+	currentRepo repo.ResolvedRepo,
+	rawLabels []string,
+	host, target Platform,
+	forceSource bool,
+) ([]string, error) {
+	if len(rawLabels) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(rawLabels))
+	out := make([]string, 0, len(rawLabels))
+	for _, raw := range rawLabels {
+		var nodeID string
+		var err error
+		if strings.HasPrefix(raw, "//") {
+			lbl, parseErr := ref.ParseLabel(raw)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			nodeID, err = e.resolveTarget(ctx, currentRepo, lbl.Package, lbl.Version, lbl.Features, host, target, forceSource, nil)
+		} else {
+			r, parseErr := ref.Parse(raw)
+			if parseErr != nil {
+				return nil, fmt.Errorf("invalid dependency %q (expected '//...' label or repo ref): %w", raw, parseErr)
+			}
+			rr, repoErr := e.resolveRepo(ctx, r.Repo, r.Rev, r.CommitPrefix)
+			if repoErr != nil {
+				return nil, repoErr
+			}
+			nodeID, err = e.resolveTarget(ctx, rr, r.Package, r.Version, r.Features, host, target, forceSource, nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !seen[nodeID] {
+			seen[nodeID] = true
+			out = append(out, nodeID)
+		}
+	}
+	return out, nil
+}
+
+func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*PackageDef, error) {
+	cacheKey := rr.CommitSHA + ":" + filePath
+	if defs, ok := e.fileCache[cacheKey]; ok {
+		return defs, nil
+	}
+
+	rfs := &repo.RepoFS{Root: rr.TreeDir}
+	src, err := rfs.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("reading %s from %s@%s: %w", filePath, rr.URL, rr.CommitSHA[:7], err)
+	}
+
+	var defs []*PackageDef
+	pkgBuiltin := func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		var (
+			name        string
+			version     string
+			srcV        starlark.Value
+			license     string
+			kind        = "binary"
+			aliasesV    starlark.Value = starlark.None
+			isDefault                  = false
+			purl        string
+			featuresV   starlark.Value = starlark.None
+			outputsV    starlark.Value = starlark.None
+			buildDepsV  starlark.Value = starlark.None
+			runtimeDeps starlark.Value = starlark.None
+			sourceDepsV starlark.Value = starlark.None
+			buildCmdV   starlark.Value = starlark.String("")
+			envV        starlark.Value = starlark.None
+		)
+		if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
+			"name", &name,
+			"version", &version,
+			"src", &srcV,
+			"license", &license,
+			"kind?", &kind,
+			"aliases?", &aliasesV,
+			"default?", &isDefault,
+			"purl?", &purl,
+			"features?", &featuresV,
+			"outputs?", &outputsV,
+			"build_deps?", &buildDepsV,
+			"runtime_deps?", &runtimeDeps,
+			"source_deps?", &sourceDepsV,
+			"build_cmd?", &buildCmdV,
+			"env?", &envV,
+		); err != nil {
+			return nil, err
+		}
+
+		if err := ref.ValidatePackageName(name); err != nil {
+			return nil, fmt.Errorf("package(): %w", err)
+		}
+		if version == "" {
+			return nil, fmt.Errorf("package(%q): version must not be empty", name)
+		}
+		if kind != "binary" && kind != "source" {
+			return nil, fmt.Errorf("package(%q:%s): invalid kind %q (must be \"binary\" or \"source\")", name, version, kind)
+		}
+		if license == "" {
+			return nil, fmt.Errorf("package(%q:%s): license must not be empty", name, version)
+		}
+
+		srcSpec, err := unpackSourceSpec(srcV)
+		if err != nil {
+			return nil, fmt.Errorf("package(%q:%s): %w", name, version, err)
+		}
+		aliases, err := unpackStringDict(fn.Name(), "aliases", aliasesV)
+		if err != nil {
+			return nil, err
+		}
+		features, err := unpackFeatures(featuresV)
+		if err != nil {
+			return nil, fmt.Errorf("package(%q:%s): %w", name, version, err)
+		}
+		outputs, err := unpackStringList(fn.Name(), "outputs", outputsV)
+		if err != nil {
+			return nil, err
+		}
+
+		defs = append(defs, &PackageDef{
+			Name:        name,
+			Version:     version,
+			Kind:        kind,
+			License:     license,
+			PURL:        purl,
+			Aliases:     aliases,
+			Default:     isDefault,
+			Source:      srcSpec,
+			Features:    features,
+			Outputs:     outputs,
+			BuildDeps:   buildDepsV,
+			RuntimeDeps: runtimeDeps,
+			SourceDeps:  sourceDepsV,
+			BuildCmd:    buildCmdV,
+			Env:         envV,
+		})
+		return starlark.None, nil
+	}
+
+	pkgFn := starlark.NewBuiltin("package", pkgBuiltin)
+	predeclared := baseBuiltins()
+	predeclared["package"] = pkgFn
+
+	thread := e.newPureThread(rr, "file:"+filePath)
+	thread.SetLocal("bomtree_package_fn", pkgFn)
+	if _, err := starlark.ExecFileOptions(pureFileOptions, thread, filePath, src, predeclared); err != nil {
+		return nil, fmt.Errorf("evaluating %s: %w", filePath, err)
+	}
+	if len(defs) == 0 {
+		return nil, fmt.Errorf("%s registered no packages", filePath)
+	}
+
+	e.fileCache[cacheKey] = defs
+	return defs, nil
+}
+
+func (e *Evaluator) newPureThread(rr repo.ResolvedRepo, name string) *starlark.Thread {
+	loading := make(map[string]bool)
+	return &starlark.Thread{
+		Name: name,
+		Load: func(thread *starlark.Thread, module string) (starlark.StringDict, error) {
+			return e.loadModule(rr, module, loading)
+		},
+	}
+}
+
+func (e *Evaluator) loadModule(rr repo.ResolvedRepo, module string, loading map[string]bool) (starlark.StringDict, error) {
+	if !strings.HasPrefix(module, "//") {
+		return nil, fmt.Errorf("load(%q): only repo-local '//...' loads are permitted", module)
+	}
+	rel := path.Clean(strings.TrimPrefix(module, "//"))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return nil, fmt.Errorf("load(%q): invalid module path", module)
+	}
+
+	key := rr.CommitSHA + ":" + rel
+	if globals, ok := e.moduleCache[key]; ok {
+		return globals, nil
+	}
+	if loading[key] {
+		return nil, fmt.Errorf("load cycle detected involving %q", module)
+	}
+
+	loading[key] = true
+	defer delete(loading, key)
+
+	rfs := &repo.RepoFS{Root: rr.TreeDir}
+	src, err := rfs.ReadFile(rel)
+	if err != nil {
+		return nil, fmt.Errorf("load(%q): %w", module, err)
+	}
+
+	childThread := &starlark.Thread{
+		Name: "load:" + rel,
+		Load: func(_ *starlark.Thread, nested string) (starlark.StringDict, error) {
+			return e.loadModule(rr, nested, loading)
+		},
+	}
+
+	// Provide package() in loaded .star helper modules? No: macros receive/call package
+	// via module globals passed from BUILD.star, OR Starlark resolves builtins in the
+	// module where the function is defined. Expose package? Wait: in starlark-go, a
+	// macro defined in //lib/go.star calling package(...) sees //lib/go.star's predeclared
+	// globals — NOT the caller's. So we must pass a thread-local package hook via Load?
+	// Even cleaner: store the active recorder on the calling thread via thread.Local().
+	predeclared := baseBuiltins()
+	predeclared["package"] = starlark.NewBuiltin("package", func(t *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		recorder, ok := t.Local("bomtree_package_fn").(starlark.Callable)
+		if !ok || recorder == nil {
+			return nil, fmt.Errorf("package() cannot be called during module load")
+		}
+		return starlark.Call(t, recorder, args, kwargs)
+	})
+
+	globals, err := starlark.ExecFileOptions(pureFileOptions, childThread, rel, src, predeclared)
+	if err != nil {
+		return nil, fmt.Errorf("loading %s: %w", module, err)
+	}
+	globals.Freeze()
+	e.moduleCache[key] = globals
+	return globals, nil
+}
