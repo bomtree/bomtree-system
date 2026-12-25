@@ -76,6 +76,7 @@ KVER="$(basename "$KERNEL_PATH" | sed 's/^vmlinuz-//')"
 echo "[build-vm] Using kernel: ${KERNEL_PATH} (version=${KVER})"
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(CDPATH= cd -- "$OUT_DIR" && pwd)"
 WORK="$(mktemp -d -t bomtree-vm-build-XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -223,7 +224,7 @@ if [ -d "$MOD_DIR" ]; then
 fi
 
 INITRD_IMG="${OUT_DIR}/initrd.img"
-(cd "$INITRD_ROOT" && find . | sort | cpio -o -H newc --quiet | gzip -1 > "$INITRD_IMG")
+(cd "$INITRD_ROOT" && find . | sort | cpio -o -H newc --quiet | gzip -1) > "$INITRD_IMG"
 cp "$KERNEL_PATH" "${OUT_DIR}/vmlinuz"
 
 # 5. Stage Generation 1 genuinely using `bomtree image stage` (compiles .cfs + .dir, syncs /etc, creates snapshot & systemd-boot entry).
