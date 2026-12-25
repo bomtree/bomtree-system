@@ -297,6 +297,13 @@ func runInit(cfg Config) (int, error) {
 			return 125, err
 		}
 	}
+	if cfg.AllowHostUsr {
+		if info, err := os.Stat("/etc/alternatives"); err == nil && info.IsDir() {
+			if err := bindMountRO("/etc/alternatives", filepath.Join(etcDir, "alternatives")); err != nil {
+				return 125, fmt.Errorf("mount /etc/alternatives: %w", err)
+			}
+		}
+	}
 
 	// pivot_root into newRoot and detach the host root completely.
 	oldRoot := filepath.Join(newRoot, ".oldroot")

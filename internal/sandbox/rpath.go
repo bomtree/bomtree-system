@@ -40,6 +40,9 @@ func GenerateWrappers(wrapperBinDir string, libDirs []string, targetCC string) e
 		ccFlags = append(ccFlags, "-L"+q, "-Wl,--enable-new-dtags", "-Wl,-rpath,"+q)
 		ldFlags = append(ldFlags, "-L"+q, "--enable-new-dtags", "-rpath", q)
 	}
+	// Ensure self-shipped libraries resolve via composefs /usr/lib before foreign-distro multiarch dirs.
+	ccFlags = append(ccFlags, "-Wl,--enable-new-dtags", "-Wl,-rpath,/usr/lib")
+	ldFlags = append(ldFlags, "--enable-new-dtags", "-rpath", "/usr/lib")
 	ccFlagStr := strings.Join(ccFlags, " ")
 	ldFlagStr := strings.Join(ldFlags, " ")
 
@@ -81,7 +84,7 @@ func buildCCWrapper(realBin, flags string) string {
 	b.WriteString(`link=1
 for arg in "$@"; do
   case "$arg" in
-    -c|-S|-E|-M|-MM|--version|-v|-dumpversion|-dumpmachine|-print-*)
+    -c|-S|-E|-M|-MM|-static|--version|-v|-dumpversion|-dumpmachine|-print-*)
       link=0
       break
       ;;
@@ -139,6 +142,14 @@ func isLinkerSymlink(name string, isSymlink bool) bool {
 // Returns the container-visible libDir (e.g. "/usr/lib/bomtree/libmath-a1b2c3d4e5f6")
 // or "" if the package installs no shared libraries.
 func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (string, error) {
+	if pkgName == "glibc" {
+		if hasDevOutput {
+			if err := moveDevArtifacts(outDir, devDir, "/usr/lib"); err != nil {
+				return "", err
+			}
+		}
+		return "", nil
+	}
 	usrLib := filepath.Join(outDir, "usr", "lib")
 	dirEntries, err := os.ReadDir(usrLib)
 	if err != nil {

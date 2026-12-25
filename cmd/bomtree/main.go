@@ -483,13 +483,14 @@ func cmdBuild(ctx context.Context, args []string) error {
 	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://)")
 	keysFile := fs.String("keys", "", "path to keys.star trust policy (required with --cache)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
+	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	asJSON := fs.Bool("json", false, "print build result as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	refs := fs.Args()
 	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--cache URL --keys keys.star] [--host-toolchain] [--json] <ref>...")
+		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--cache URL --keys keys.star] [--host-toolchain] [--host-pkgs LIST] [--json] <ref>...")
 	}
 
 	var remote *cache.Client
@@ -515,9 +516,10 @@ func cmdBuild(ctx context.Context, args []string) error {
 	}
 	st := store.New(*storeDir)
 	b := builder.New(st, builder.Options{
-		AllowHostUsr: *hostToolchain,
-		RemoteCache:  remote,
-		TrustPolicy:  policy,
+		AllowHostUsr:     *hostToolchain,
+		HostProvidedPkgs: parseHostPkgs(*hostToolchain, *hostPkgs),
+		RemoteCache:      remote,
+		TrustPolicy:      policy,
 	})
 	res, err := b.BuildGraph(ctx, g)
 	if err != nil {
@@ -676,7 +678,10 @@ func buildClosureHelper(
 	}
 
 	st = store.New(storeDir)
-	b := builder.New(st, builder.Options{AllowHostUsr: hostToolchain})
+	b := builder.New(st, builder.Options{
+		AllowHostUsr:     hostToolchain,
+		HostProvidedPkgs: parseHostPkgs(hostToolchain, "gcc,glibc"),
+	})
 	bres, err := b.BuildGraph(ctx, g)
 	if err != nil {
 		return nil, "", "", nil, nil, nil, err
@@ -686,6 +691,9 @@ func buildClosureHelper(
 	seenOut := make(map[string]bool)
 	for _, id := range bres.Order {
 		nr := bres.Nodes[id]
+		if nr.Status == builder.StatusHostProvided {
+			continue
+		}
 		outHash, ok := nr.Outputs["out"]
 		if !ok || seenOut[outHash] {
 			continue
@@ -1189,3 +1197,18 @@ func printJSON(v any) error {
 	fmt.Println(string(data))
 	return nil
 }
+
+func parseHostPkgs(allowHost bool, csv string) map[string]bool {
+	if !allowHost || strings.TrimSpace(csv) == "" {
+		return nil
+	}
+	out := make(map[string]bool)
+	for _, part := range strings.Split(csv, ",") {
+		p := strings.TrimSpace(part)
+		if p != "" {
+			out[p] = true
+		}
+	}
+	return out
+}
+

@@ -30,6 +30,7 @@ func cmdApply(ctx context.Context, args []string) error {
 	cacheURL := fs.String("cache", "", "optional remote binary cache URL")
 	keysFile := fs.String("keys", "", "path to keys.star trust policy (required with --cache)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr")
+	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	kernelPath := fs.String("kernel", "", "optional kernel image path to hash & copy to ESP")
 	initrdPath := fs.String("initrd", "", "optional initrd image path to hash & copy to ESP")
 	rootParam := fs.String("root-param", "LABEL=BOMTREE_ROOT", "kernel root= parameter for systemd-boot")
@@ -88,9 +89,10 @@ func cmdApply(ctx context.Context, args []string) error {
 
 	st := store.New(*storeDir)
 	b := builder.New(st, builder.Options{
-		AllowHostUsr: *hostToolchain,
-		RemoteCache:  remote,
-		TrustPolicy:  policy,
+		AllowHostUsr:     *hostToolchain,
+		HostProvidedPkgs: parseHostPkgs(*hostToolchain, *hostPkgs),
+		RemoteCache:      remote,
+		TrustPolicy:      policy,
 	})
 	bres, err := b.BuildGraph(ctx, g)
 	if err != nil {
@@ -103,6 +105,9 @@ func cmdApply(ctx context.Context, args []string) error {
 	seenOut := make(map[string]bool)
 	for _, id := range bres.Order {
 		nr := bres.Nodes[id]
+		if nr.Status == builder.StatusHostProvided {
+			continue
+		}
 		if nr.Kind == "source" {
 			if sh, ok := nr.Outputs["src"]; ok {
 				srcHashes = append(srcHashes, sh)

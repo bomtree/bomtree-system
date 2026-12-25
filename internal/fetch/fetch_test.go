@@ -210,3 +210,62 @@ func TestFetchGitStripsDotGitAndVerifiesTreeHash(t *testing.T) {
 		t.Fatalf("expected git hash mismatch error, got: %v", err)
 	}
 }
+
+func TestExtractTarHardlinks(t *testing.T) {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	body := []byte("hardlink-target-body\n")
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "pkg-1.0/a.txt",
+		Mode:     0o644,
+		Size:     int64(len(body)),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "pkg-1.0/b.txt",
+		Linkname: "pkg-1.0/a.txt",
+		Typeflag: tar.TypeLink,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+
+	dst := t.TempDir()
+	gz, err := gzip.NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	if err := extractTar(gz, dst, "pkg-1.0"); err != nil {
+		t.Fatalf("extractTar hardlink: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "b.txt"))
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("hardlink content mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// Traversal hardlink must be rejected.
+	var bad bytes.Buffer
+	bgw := gzip.NewWriter(&bad)
+	btw := tar.NewWriter(bgw)
+	_ = btw.WriteHeader(&tar.Header{
+		Name:     "pkg-1.0/evil.txt",
+		Linkname: "../outside.txt",
+		Typeflag: tar.TypeLink,
+	})
+	_ = btw.Close()
+	_ = bgw.Close()
+	bgz, _ := gzip.NewReader(&bad)
+	defer bgz.Close()
+	if err := extractTar(bgz, t.TempDir(), "pkg-1.0"); err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("expected unsafe hardlink error, got %v", err)
+	}
+}
+

@@ -20,25 +20,27 @@ import (
 
 // Options configures a Builder instance.
 type Options struct {
-	AllowHostUsr   bool
-	ExtraUsrDir    string // optional prebuilt /usr dir overlaid underneath dep outputs (e.g. bootstrap Stage N-1)
-	DisableSeccomp bool
-	BuilderID      string
-	KeyID          string
-	SigningKey     *store.Signer
-	RemoteCache    *cache.Client
-	TrustPolicy    *cache.TrustPolicy
+	AllowHostUsr     bool
+	HostProvidedPkgs map[string]bool // non-root packages satisfied by host /usr when AllowHostUsr is true
+	ExtraUsrDir      string          // optional prebuilt /usr dir overlaid underneath dep outputs (e.g. bootstrap Stage N-1)
+	DisableSeccomp   bool
+	BuilderID        string
+	KeyID            string
+	SigningKey       *store.Signer
+	RemoteCache      *cache.Client
+	TrustPolicy      *cache.TrustPolicy
 }
 
 // BuildStatus describes how a node was satisfied during BuildGraph.
 type BuildStatus string
 
 const (
-	StatusBuilt       BuildStatus = "built"
-	StatusCacheHit    BuildStatus = "cache_hit"
-	StatusSubstituted BuildStatus = "substituted"
-	StatusEarlyCutoff BuildStatus = "early_cutoff"
-	StatusFetched     BuildStatus = "fetched"
+	StatusBuilt        BuildStatus = "built"
+	StatusCacheHit     BuildStatus = "cache_hit"
+	StatusSubstituted  BuildStatus = "substituted"
+	StatusEarlyCutoff  BuildStatus = "early_cutoff"
+	StatusFetched      BuildStatus = "fetched"
+	StatusHostProvided BuildStatus = "host_provided"
 )
 
 // NodeResult records the build outcome and output hashes for a single Graph node.
@@ -87,11 +89,26 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 		Order: order,
 	}
 
+	rootSet := make(map[string]bool, len(g.Roots))
+	for _, r := range g.Roots {
+		rootSet[r] = true
+	}
+
 	for _, id := range order {
 		node := g.Nodes[id]
 		var nr *NodeResult
 		if node.Kind == "source" {
 			nr, err = b.buildSourceNode(ctx, node)
+		} else if b.Opts.AllowHostUsr && !rootSet[id] && b.Opts.HostProvidedPkgs[node.Package] {
+			nr = &NodeResult{
+				NodeID:    node.ID,
+				Package:   node.Package,
+				Version:   node.Version,
+				Kind:      node.Kind,
+				InputHash: node.InputHash,
+				Status:    StatusHostProvided,
+				Outputs:   map[string]string{},
+			}
 		} else {
 			nr, err = b.buildBinaryNode(ctx, g, node, res.Nodes)
 		}
@@ -229,6 +246,9 @@ func (b *Builder) buildBinaryNode(
 		depRes, ok := results[depID]
 		if !ok {
 			return fmt.Errorf("missing built dependency %q", depID)
+		}
+		if depRes.Status == StatusHostProvided {
+			return nil
 		}
 		for _, split := range []string{"out", "dev"} {
 			outHash, has := depRes.Outputs[split]

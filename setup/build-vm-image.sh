@@ -18,6 +18,7 @@ OUT_DIR="${REPO_ROOT}/dist/vm"
 KERNEL_PATH=""
 SIZE_MB=256
 BOMTREE_BIN=""
+BUSYBOX_BIN=""
 EXTRA_KARGS=""
 
 while [ $# -gt 0 ]; do
@@ -26,6 +27,7 @@ while [ $# -gt 0 ]; do
         --kernel) KERNEL_PATH="$2"; shift 2 ;;
         --size-mb) SIZE_MB="$2"; shift 2 ;;
         --bomtree-bin) BOMTREE_BIN="$2"; shift 2 ;;
+        --busybox-bin) BUSYBOX_BIN="$2"; shift 2 ;;
         --extra-kargs) EXTRA_KARGS="$2"; shift 2 ;;
         -h|--help)
             sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
@@ -55,9 +57,11 @@ for tool in mkfs.vfat sfdisk mmd mcopy cpio gzip; do
     fi
 done
 
-BUSYBOX_BIN="$(command -v busybox 2>/dev/null || true)"
 if [ -z "$BUSYBOX_BIN" ]; then
-    echo "ERROR: busybox not found (install busybox-static)" >&2
+    BUSYBOX_BIN="$(command -v busybox 2>/dev/null || true)"
+fi
+if [ -z "$BUSYBOX_BIN" ] || [ ! -x "$BUSYBOX_BIN" ]; then
+    echo "ERROR: busybox not found (install busybox-static or pass --busybox-bin PATH)" >&2
     exit 1
 fi
 

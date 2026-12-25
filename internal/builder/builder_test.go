@@ -298,3 +298,65 @@ func verifyRunpath(t *testing.T, st *store.Store, outHash, binRel, wantLibDir st
 	}
 	t.Fatalf("%s DT_RUNPATH %v missing %q", binRel, rps, wantLibDir)
 }
+
+func TestHostProvidedSkipsNonRootOnly(t *testing.T) {
+	tarData, tarHash := makeTarGz(t, map[string]string{"x.txt": "ok\n"})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
+
+	dep := &eval.Node{
+		ID:         "dep-glibc",
+		Kind:       "binary",
+		Package:    "glibc",
+		Version:    "2.40",
+		TargetArch: "x86_64",
+		Outputs:    []string{"out"},
+		Source:     eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/a.tar.gz", Hash: tarHash},
+		BuildCmd:   `mkdir -p "$OUT/out/usr/bin" && echo built > "$OUT/out/usr/bin/marker"`,
+		InputHash:  "sha256:" + strings.Repeat("1", 64),
+	}
+	app := &eval.Node{
+		ID:          "root-app",
+		Kind:        "binary",
+		Package:     "demo-app",
+		Version:     "1.0",
+		TargetArch:  "x86_64",
+		Outputs:     []string{"out"},
+		RuntimeDeps: []string{"dep-glibc"},
+		Source:      eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/a.tar.gz", Hash: tarHash},
+		BuildCmd:    `mkdir -p "$OUT/out/usr/bin" && cp /src/main/x.txt "$OUT/out/usr/bin/x.txt"`,
+		InputHash:   "sha256:" + strings.Repeat("2", 64),
+	}
+
+	b := New(store.New(t.TempDir()), Options{
+		AllowHostUsr:     true,
+		HostProvidedPkgs: map[string]bool{"glibc": true},
+	})
+
+	// Non-root glibc is skipped as host_provided.
+	res1, err := b.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"root-app"},
+		Nodes: map[string]*eval.Node{"dep-glibc": dep, "root-app": app},
+	})
+	if err != nil {
+		t.Fatalf("BuildGraph non-root host_provided: %v", err)
+	}
+	if res1.Nodes["dep-glibc"].Status != StatusHostProvided || res1.Nodes["root-app"].Status != StatusBuilt {
+		t.Fatalf("unexpected statuses: dep=%s app=%s", res1.Nodes["dep-glibc"].Status, res1.Nodes["root-app"].Status)
+	}
+
+	// Explicit root glibc MUST still build even when listed in HostProvidedPkgs.
+	res2, err := b.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"dep-glibc"},
+		Nodes: map[string]*eval.Node{"dep-glibc": dep},
+	})
+	if err != nil {
+		t.Fatalf("BuildGraph explicit root glibc: %v", err)
+	}
+	if res2.Nodes["dep-glibc"].Status != StatusBuilt {
+		t.Fatalf("expected explicit root glibc built, got %s", res2.Nodes["dep-glibc"].Status)
+	}
+}
+

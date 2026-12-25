@@ -490,6 +490,45 @@ func extractTar(r io.Reader, dst, stripPrefix string) error {
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
 				return err
 			}
+		case tar.TypeLink:
+			if strings.HasPrefix(hdr.Linkname, "/") {
+				return fmt.Errorf("unsafe absolute hardlink %q -> %q", hdr.Name, hdr.Linkname)
+			}
+			linkRaw := path.Clean(hdr.Linkname)
+			if linkRaw == ".." || strings.HasPrefix(linkRaw, "../") {
+				return fmt.Errorf("unsafe hardlink %q -> %q", hdr.Name, hdr.Linkname)
+			}
+			linkRel := linkRaw
+			if prefix != "" {
+				if linkRel == prefix || !strings.HasPrefix(linkRel, prefix+"/") {
+					return fmt.Errorf("hardlink target %q outside strip_prefix %q", hdr.Linkname, prefix)
+				}
+				linkRel = strings.TrimPrefix(linkRel, prefix+"/")
+			}
+			linkTarget := filepath.Join(cleanDst, filepath.FromSlash(linkRel))
+			lrel, err := filepath.Rel(cleanDst, linkTarget)
+			if err != nil || lrel == ".." || strings.HasPrefix(lrel, ".."+string(os.PathSeparator)) {
+				return fmt.Errorf("hardlink target escapes destination: %q", hdr.Linkname)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			if err := os.Link(linkTarget, target); err != nil {
+				// Fall back to regular file copy if hardlinking fails.
+				data, readErr := os.ReadFile(linkTarget)
+				if readErr != nil {
+					return fmt.Errorf("hardlink %q -> %q: %w (copy fallback: %v)", hdr.Name, hdr.Linkname, err, readErr)
+				}
+				info, statErr := os.Stat(linkTarget)
+				perm := os.FileMode(0o644)
+				if statErr == nil && info.Mode().Perm()&0o111 != 0 {
+					perm = 0o755
+				}
+				if writeErr := os.WriteFile(target, data, perm); writeErr != nil {
+					return writeErr
+				}
+			}
 		}
 	}
 }
