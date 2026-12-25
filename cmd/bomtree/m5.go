@@ -35,6 +35,8 @@ func cmdApply(ctx context.Context, args []string) error {
 	rootParam := fs.String("root-param", "LABEL=BOMTREE_ROOT", "kernel root= parameter for systemd-boot")
 	extraKargs := fs.String("extra-kargs", "", "extra kernel cmdline arguments")
 	materializeDir := fs.Bool("materialize-dir", false, "also materialize fallback .dir tree for non-EROFS boots")
+	enableVerity := fs.Bool("fs-verity", false, "enable fs-verity on closure blobs (automatic on server/sealed profiles)")
+	requireVerity := fs.Bool("require-fs-verity", false, "fail apply if fs-verity is unsupported on the store filesystem")
 	asJSON := fs.Bool("json", false, "print apply result as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -142,6 +144,8 @@ func cmdApply(ctx context.Context, args []string) error {
 		RootParam:              *rootParam,
 		ExtraKernelArgs:        *extraKargs,
 		MaterializeDirFallback: *materializeDir,
+		EnableFSVerity:         *enableVerity,
+		RequireFSVerity:        *requireVerity,
 	})
 	if err != nil {
 		return err
@@ -352,6 +356,9 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	maxStage := fs.Int("stage", 3, "maximum stage to execute (0..3)")
 	stagesFile := fs.String("stages-file", filepath.Join("bootstrap", "stages.star"), "path to stages.star manifest")
 	mini := fs.Bool("mini", false, "run self-contained static C mini-toolchain Stage 0->3 verification")
+	runFull := fs.Bool("run", false, "execute full-repository Stage 0->3 bootstrap against --repo / --rev")
+	repoURL := fs.String("repo", "", "package repository URL or local path (used with --run)")
+	repoRev := fs.String("rev", "", "package repository tag or commit SHA (used with --run)")
 	signKeyPath := fs.String("sign-key", "", "optional private key file to sign verified Stage 2/3 realisations")
 	builderID := fs.String("builder-id", "bootstrap-local", "builder ID recorded in signatures")
 	keyID := fs.String("key-id", "bootstrap", "key ID matching keys.star")
@@ -397,6 +404,31 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 				fmt.Printf("  %-22s %s out=%s\n", s.Name, pkg, po.Outputs["out"])
 			}
 		}
+		return nil
+	}
+
+	if *runFull {
+		rep, err := bootstrap.RunGraph(ctx, bootstrap.GraphOptions{
+			StoreDir:   *storeDir,
+			WorkDir:    *workDir,
+			RepoURL:    *repoURL,
+			RepoRev:    *repoRev,
+			Arch:       *arch,
+			MaxStage:   bootstrap.Stage(*maxStage),
+			StagesFile: *stagesFile,
+			SigningKey: signer,
+			BuilderID:  *builderID,
+			KeyID:      *keyID,
+		})
+		if *asJSON {
+			_ = printJSON(rep)
+			return err
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Bootstrap graph (%s) completed: stages=%d verified=%v signed=%v committed=%d duration=%dms\n",
+			rep.Arch, len(rep.Stages), rep.Verified, rep.Signed, len(rep.Committed), rep.DurationMs)
 		return nil
 	}
 

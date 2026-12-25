@@ -1,0 +1,157 @@
+//go:build linux
+
+package builder
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bomtree/bomtree-system/internal/eval"
+	"github.com/bomtree/bomtree-system/internal/store"
+)
+
+func TestCargoBridgeLayout(t *testing.T) {
+	srcDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(srcDir, "src"), 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, "Cargo.toml"), []byte("[package]\nname = \"demo\"\nversion = \"1.0.0\"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, "src", "lib.rs"), []byte("pub fn answer() -> u32 { 42 }\n"), 0o644)
+
+	bridgesDir := t.TempDir()
+	env, has, err := PrepareLanguageBridges(bridgesDir, map[string]string{
+		"cargo/demo@1.0.0": srcDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLanguageBridges: %v", err)
+	}
+	if !has || env["CARGO_NET_OFFLINE"] != "true" || env["CARGO_HOME"] != "/src/bridges/cargo-home" {
+		t.Fatalf("unexpected cargo bridge env: has=%v env=%+v", has, env)
+	}
+	cfg, err := os.ReadFile(filepath.Join(bridgesDir, "cargo-home", "config.toml"))
+	if err != nil || !strings.Contains(string(cfg), "/src/bridges/cargo-vendor") {
+		t.Fatalf("bad cargo config.toml: %q err=%v", string(cfg), err)
+	}
+	chkBytes, err := os.ReadFile(filepath.Join(bridgesDir, "cargo-vendor", "demo-1.0.0", ".cargo-checksum.json"))
+	if err != nil {
+		t.Fatalf("missing .cargo-checksum.json: %v", err)
+	}
+	var chk struct {
+		Files map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal(chkBytes, &chk); err != nil {
+		t.Fatal(err)
+	}
+	if chk.Files["Cargo.toml"] == "" || chk.Files["src/lib.rs"] == "" {
+		t.Fatalf("expected file checksums, got %+v", chk.Files)
+	}
+}
+
+func TestOfflineGoBridgeBuildInSandbox(t *testing.T) {
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go not installed on host")
+	}
+	// Resolve real go binary path (e.g. /usr/local/go/bin/go vs /usr/bin/go).
+	goDir := filepath.Dir(goBin)
+
+	// Serve a tiny Go module and main app tarballs via httptest for Phase 1 fetch.
+	depFiles := map[string]string{
+		"go.mod":   "module example.com/GreetMod\n\ngo 1.22\n",
+		"greet.go": "package greet\n\nfunc Hello() string { return \"hello-from-offline-goproxy\" }\n",
+	}
+	appFiles := map[string]string{
+		"go.mod":  "module example.com/app\n\ngo 1.22\n\nrequire example.com/GreetMod v1.0.0\n",
+		"main.go": "package main\n\nimport (\n\t\"fmt\"\n\tgreet \"example.com/GreetMod\"\n)\n\nfunc main() { fmt.Println(greet.Hello()) }\n",
+	}
+
+	depTar, depHash := makeTarGz(t, depFiles)
+	appTar, appHash := makeTarGz(t, appFiles)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dep.tar.gz":
+			_, _ = w.Write(depTar)
+		case "/app.tar.gz":
+			_, _ = w.Write(appTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	depNode := &eval.Node{
+		ID:         "dep-id",
+		Kind:       "source",
+		Package:    "go-mod/example.com/GreetMod",
+		Version:    "1.0.0",
+		License:    "MIT",
+		TargetArch: "x86_64",
+		Source: eval.SourceSpec{
+			Handler: "https_tarball",
+			URL:     srv.URL + "/dep.tar.gz",
+			Hash:    depHash,
+		},
+		InputHash: "sha256:" + strings.Repeat("a", 64),
+	}
+	appNode := &eval.Node{
+		ID:         "app-id",
+		Kind:       "binary",
+		Package:    "hello-app",
+		Version:    "1.0.0",
+		License:    "MIT",
+		TargetArch: "x86_64",
+		Outputs:    []string{"out"},
+		Source: eval.SourceSpec{
+			Handler: "https_tarball",
+			URL:     srv.URL + "/app.tar.gz",
+			Hash:    appHash,
+		},
+		SourceDeps: []string{"dep-id"},
+		Env: map[string]string{
+			"CGO_ENABLED":  "0",
+			"GOTOOLCHAIN":  "local",
+			"GOROOT":       "/usr/local/go",
+			"PATH":         goDir + ":/usr/local/go/bin:/usr/bin:/bin",
+		},
+		BuildCmd: `mkdir -p "$OUT/out/usr/bin" && /usr/local/go/bin/go build -o "$OUT/out/usr/bin/hello" .`,
+		InputHash: "sha256:" + strings.Repeat("b", 64),
+	}
+
+	g := &eval.Graph{
+		Roots: []string{"app-id"},
+		Nodes: map[string]*eval.Node{
+			"dep-id": depNode,
+			"app-id": appNode,
+		},
+	}
+
+	st := store.New(t.TempDir())
+	// AllowHostUsr=true provides host `go` toolchain while CLONE_NEWNET enforces zero network.
+	b := New(st, Options{AllowHostUsr: true})
+	res, err := b.BuildGraph(context.Background(), g)
+	if err != nil {
+		t.Fatalf("BuildGraph with offline go bridge: %v", err)
+	}
+	outHash := res.Nodes["app-id"].Outputs["out"]
+	m, err := st.ReadPkgManifestByHash(outHash, "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	matDir := t.TempDir()
+	if err := st.MaterializeManifest(m, matDir); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(filepath.Join(matDir, "usr", "bin", "hello")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running built hello binary: %v (%s)", err, string(out))
+	}
+	if strings.TrimSpace(string(out)) != "hello-from-offline-goproxy" {
+		t.Fatalf("unexpected output: %q", string(out))
+	}
+}

@@ -1,0 +1,284 @@
+package builder
+
+import (
+	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// PrepareLanguageBridges scans srcDeps (keyed "<name>@<ver>") and builds offline
+// toolchain registries under bridgesDir (mounted read-only at /src/bridges in Phase 2):
+//   - Go modules ("go-mod/<module>@<ver>") -> file:///src/bridges/goproxy (bomtree-go-proxy)
+//   - Rust crates ("cargo/<crate>@<ver>")  -> /src/bridges/cargo-vendor + cargo-home/config.toml (bomtree-cargo-vendor)
+//
+// Returns extra environment variables to merge underneath the package's explicit env.
+func PrepareLanguageBridges(bridgesDir string, srcDeps map[string]string) (extraEnv map[string]string, hasBridges bool, err error) {
+	extraEnv = make(map[string]string)
+	var goKeys, cargoKeys []string
+	for k := range srcDeps {
+		switch {
+		case strings.HasPrefix(k, "go-mod/"):
+			goKeys = append(goKeys, k)
+		case strings.HasPrefix(k, "cargo/"):
+			cargoKeys = append(cargoKeys, k)
+		}
+	}
+	sort.Strings(goKeys)
+	sort.Strings(cargoKeys)
+
+	if len(goKeys) > 0 {
+		proxyRoot := filepath.Join(bridgesDir, "goproxy")
+		for _, k := range goKeys {
+			mod, ver, ok := splitDepKey(strings.TrimPrefix(k, "go-mod/"))
+			if !ok {
+				continue
+			}
+			if err := addGoModuleToProxy(proxyRoot, mod, ver, srcDeps[k]); err != nil {
+				return nil, false, fmt.Errorf("go bridge for %s: %w", k, err)
+			}
+		}
+		extraEnv["GOPROXY"] = "file:///src/bridges/goproxy"
+		extraEnv["GOSUMDB"] = "off"
+		extraEnv["GOFLAGS"] = "-mod=mod"
+		extraEnv["GOCACHE"] = "/tmp/gocache"
+		extraEnv["GOMODCACHE"] = "/tmp/gomodcache"
+		hasBridges = true
+	}
+
+	if len(cargoKeys) > 0 {
+		vendorRoot := filepath.Join(bridgesDir, "cargo-vendor")
+		cargoHome := filepath.Join(bridgesDir, "cargo-home")
+		if err := os.MkdirAll(vendorRoot, 0o755); err != nil {
+			return nil, false, err
+		}
+		if err := os.MkdirAll(cargoHome, 0o755); err != nil {
+			return nil, false, err
+		}
+		for _, k := range cargoKeys {
+			crate, ver, ok := splitDepKey(strings.TrimPrefix(k, "cargo/"))
+			if !ok {
+				continue
+			}
+			if err := addCrateToVendor(vendorRoot, crate, ver, srcDeps[k]); err != nil {
+				return nil, false, fmt.Errorf("cargo bridge for %s: %w", k, err)
+			}
+		}
+		configTOML := `[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "/src/bridges/cargo-vendor"
+`
+		if err := os.WriteFile(filepath.Join(cargoHome, "config.toml"), []byte(configTOML), 0o644); err != nil {
+			return nil, false, err
+		}
+		extraEnv["CARGO_HOME"] = "/src/bridges/cargo-home"
+		extraEnv["CARGO_NET_OFFLINE"] = "true"
+		hasBridges = true
+	}
+
+	if !hasBridges {
+		return nil, false, nil
+	}
+	return extraEnv, true, nil
+}
+
+func splitDepKey(s string) (name, ver string, ok bool) {
+	idx := strings.LastIndex(s, "@")
+	if idx <= 0 || idx == len(s)-1 {
+		return "", "", false
+	}
+	return s[:idx], s[idx+1:], true
+}
+
+// escapeGoModulePath encodes uppercase ASCII letters as !<lowercase> per GOPROXY spec.
+func escapeGoModulePath(p string) string {
+	var sb strings.Builder
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c >= 'A' && c <= 'Z' {
+			sb.WriteByte('!')
+			sb.WriteByte(c + ('a' - 'A'))
+		} else {
+			sb.WriteByte(c)
+		}
+	}
+	return sb.String()
+}
+
+func addGoModuleToProxy(proxyRoot, modPath, rawVer, srcDir string) error {
+	ver := rawVer
+	if !strings.HasPrefix(ver, "v") {
+		ver = "v" + ver
+	}
+	escapedMod := escapeGoModulePath(modPath)
+	vDir := filepath.Join(proxyRoot, filepath.FromSlash(escapedMod), "@v")
+	if err := os.MkdirAll(vDir, 0o755); err != nil {
+		return err
+	}
+
+	// Update @v/list deterministically.
+	listPath := filepath.Join(vDir, "list")
+	var versions []string
+	if existing, err := os.ReadFile(listPath); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(existing)), "\n") {
+			if line != "" && line != ver {
+				versions = append(versions, line)
+			}
+		}
+	}
+	versions = append(versions, ver)
+	sort.Strings(versions)
+	if err := os.WriteFile(listPath, []byte(strings.Join(versions, "\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+
+	// Write <ver>.info.
+	infoBytes, _ := json.Marshal(struct {
+		Version string `json:"Version"`
+		Time    string `json:"Time"`
+	}{Version: ver, Time: "1970-01-01T00:00:00Z"})
+	if err := os.WriteFile(filepath.Join(vDir, ver+".info"), append(infoBytes, '\n'), 0o644); err != nil {
+		return err
+	}
+
+	// Write <ver>.mod (copy from source tree or synthesize minimal go.mod).
+	modFileSrc := filepath.Join(srcDir, "go.mod")
+	modBytes, err := os.ReadFile(modFileSrc)
+	if err != nil {
+		modBytes = []byte(fmt.Sprintf("module %s\n\ngo 1.22\n", modPath))
+	}
+	if err := os.WriteFile(filepath.Join(vDir, ver+".mod"), modBytes, 0o644); err != nil {
+		return err
+	}
+
+	// Write deterministic <ver>.zip with prefix "<mod>@<ver>/" and fixed epoch.
+	zipPath := filepath.Join(vDir, ver+".zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		return err
+	}
+	zw := zip.NewWriter(zf)
+	prefix := modPath + "@" + ver + "/"
+	var relFiles []string
+	err = filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		relFiles = append(relFiles, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		_ = zw.Close()
+		_ = zf.Close()
+		return err
+	}
+	sort.Strings(relFiles)
+
+	epoch := time.Unix(0, 0).UTC()
+	for _, rel := range relFiles {
+		srcPath := filepath.Join(srcDir, filepath.FromSlash(rel))
+		info, err := os.Stat(srcPath)
+		if err != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			return err
+		}
+		hdr := &zip.FileHeader{
+			Name:     prefix + rel,
+			Method:   zip.Deflate,
+			Modified: epoch,
+		}
+		hdr.SetMode(info.Mode().Perm())
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			return err
+		}
+		in, err := os.Open(srcPath)
+		if err != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			return err
+		}
+		_, copyErr := io.Copy(w, in)
+		_ = in.Close()
+		if copyErr != nil {
+			_ = zw.Close()
+			_ = zf.Close()
+			return copyErr
+		}
+	}
+	if err := zw.Close(); err != nil {
+		_ = zf.Close()
+		return err
+	}
+	return zf.Close()
+}
+
+func addCrateToVendor(vendorRoot, crateName, ver, srcDir string) error {
+	dstDir := filepath.Join(vendorRoot, fmt.Sprintf("%s-%s", crateName, ver))
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	fileHashes := make(map[string]string)
+	err := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(target, data, 0o644); err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		fileHashes[filepath.ToSlash(rel)] = hex.EncodeToString(sum[:])
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	checksumBytes, err := json.Marshal(struct {
+		Files map[string]string `json:"files"`
+	}{Files: fileHashes})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dstDir, ".cargo-checksum.json"), append(checksumBytes, '\n'), 0o644)
+}

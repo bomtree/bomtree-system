@@ -51,7 +51,7 @@ func FetchSource(ctx context.Context, st *store.Store, pkg, ver, license, purl s
 	case "git":
 		return fetchGit(ctx, st, pkg, ver, license, purl, spec, expectedHex)
 	case "oci":
-		return nil, fmt.Errorf("source %s:%s: oci fetcher not yet implemented", pkg, ver)
+		return fetchOCI(ctx, st, pkg, ver, license, purl, spec, expectedHex)
 	default:
 		return nil, fmt.Errorf("source %s:%s: unsupported fetch handler %q", pkg, ver, spec.Handler)
 	}

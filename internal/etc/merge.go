@@ -519,14 +519,10 @@ func ThreeWayMerge(base, ours, theirs, oursLabel, theirsLabel string) (merged st
 }
 
 func hunksDisjoint(a, b hunk) bool {
-	if a.baseEnd < b.baseStart {
-		return true
+	if a.baseStart == a.baseEnd && b.baseStart == b.baseEnd {
+		return a.baseStart != b.baseStart
 	}
-	if b.baseEnd < a.baseStart {
-		return true
-	}
-	// Pure insertions at different positions are disjoint; same-position insertions overlap.
-	return false
+	return a.baseEnd <= b.baseStart || b.baseEnd <= a.baseStart
 }
 
 func applyHunks(base []string, start, end int, hs []hunk) []string {

@@ -34,6 +34,7 @@ type Config struct {
 	AllowHostUsr   bool              `json:"allow_host_usr,omitempty"`
 	SrcMainDir     string            `json:"src_main_dir,omitempty"`
 	SrcDeps        map[string]string `json:"src_deps,omitempty"` // "<name>@<ver>" -> host dir
+	BridgesDir     string            `json:"bridges_dir,omitempty"`
 	OutDir         string            `json:"out_dir"`
 	BuildCmd       string            `json:"build_cmd"`
 	Env            map[string]string `json:"env,omitempty"`
@@ -206,6 +207,14 @@ func runInit(cfg Config) (int, error) {
 		dst := filepath.Join(newRoot, "src", "deps", cleanKey)
 		if err := bindMountRO(cfg.SrcDeps[k], dst); err != nil {
 			return 125, fmt.Errorf("mount /src/deps/%s: %w", k, err)
+		}
+	}
+
+	// /src/bridges (read-only offline Go/Rust registries).
+	if cfg.BridgesDir != "" {
+		dst := filepath.Join(newRoot, "src", "bridges")
+		if err := bindMountRO(cfg.BridgesDir, dst); err != nil {
+			return 125, fmt.Errorf("mount /src/bridges: %w", err)
 		}
 	}
 

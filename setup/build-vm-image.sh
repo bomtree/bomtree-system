@@ -18,6 +18,7 @@ OUT_DIR="${REPO_ROOT}/dist/vm"
 KERNEL_PATH=""
 SIZE_MB=256
 BOMTREE_BIN=""
+EXTRA_KARGS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -25,6 +26,7 @@ while [ $# -gt 0 ]; do
         --kernel) KERNEL_PATH="$2"; shift 2 ;;
         --size-mb) SIZE_MB="$2"; shift 2 ;;
         --bomtree-bin) BOMTREE_BIN="$2"; shift 2 ;;
+        --extra-kargs) EXTRA_KARGS="$2"; shift 2 ;;
         -h|--help)
             sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
@@ -231,6 +233,10 @@ cp "$KERNEL_PATH" "${OUT_DIR}/vmlinuz"
 echo "[build-vm] Staging Bomtree Generation 1..."
 ESP_STAGE="${WORK}/esp-stage"
 mkdir -p "$ESP_STAGE"
+KARGS="console=ttyS0,115200"
+if [ -n "$EXTRA_KARGS" ]; then
+    KARGS="${KARGS} ${EXTRA_KARGS}"
+fi
 "$BOMTREE_BIN" image stage \
     --store "${ROOTFS}/bomtree" \
     --etc "${ROOTFS}/etc" \
@@ -242,7 +248,7 @@ mkdir -p "$ESP_STAGE"
     --kernel "${OUT_DIR}/vmlinuz" \
     --initrd "$INITRD_IMG" \
     --root-param "LABEL=BOMTREE_ROOT" \
-    --extra-kargs "console=ttyS0,115200"
+    --extra-kargs "$KARGS"
 
 # 6. Build FAT32 ESP image (64 MiB) with systemd-boot (if installed).
 ESP_SIZE_MB=64

@@ -92,14 +92,19 @@ type ApplyOptions struct {
 	ExtraKernelArgs        string
 	SkipEtcSync            bool
 	MaterializeDirFallback bool
+	EnableFSVerity         bool
+	RequireFSVerity        bool
 }
 
 // ApplyResult summarizes a completed Apply operation.
 type ApplyResult struct {
-	Generation *Generation     `json:"generation"`
-	EtcReport  *etc.SyncReport `json:"etc_report,omitempty"`
-	CFSCacheHit bool           `json:"cfs_cache_hit"`
-	DirFallback string         `json:"dir_fallback,omitempty"`
+	Generation          *Generation     `json:"generation"`
+	EtcReport           *etc.SyncReport `json:"etc_report,omitempty"`
+	CFSCacheHit         bool            `json:"cfs_cache_hit"`
+	DirFallback         string          `json:"dir_fallback,omitempty"`
+	FSVerityEnabled     int             `json:"fs_verity_enabled,omitempty"`
+	FSVerityAlready     int             `json:"fs_verity_already,omitempty"`
+	FSVerityUnsupported int             `json:"fs_verity_unsupported,omitempty"`
 }
 
 // RollbackOptions configures switching back to a previous generation.
@@ -367,11 +372,27 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 		return nil, err
 	}
 
+	// Profile-based fs-verity (opt-in on server/sealed profiles or explicit flag).
+	var verityEnabled, verityAlready, verityUnsupported int
+	if opts.EnableFSVerity || profile == "server" || profile == "sealed" {
+		var vErr error
+		verityEnabled, verityAlready, verityUnsupported, vErr = store.EnableFSVerityForManifests(m.Store, opts.Manifests)
+		if vErr != nil {
+			return nil, fmt.Errorf("enabling fs-verity: %w", vErr)
+		}
+		if opts.RequireFSVerity && verityUnsupported > 0 {
+			return nil, fmt.Errorf("fs-verity required by profile %q but unsupported on %d object(s)", profile, verityUnsupported)
+		}
+	}
+
 	return &ApplyResult{
-		Generation:  gen,
-		EtcReport:   etcRep,
-		CFSCacheHit: hit,
-		DirFallback: dirFallback,
+		Generation:          gen,
+		EtcReport:           etcRep,
+		CFSCacheHit:         hit,
+		DirFallback:         dirFallback,
+		FSVerityEnabled:     verityEnabled,
+		FSVerityAlready:     verityAlready,
+		FSVerityUnsupported: verityUnsupported,
 	}, nil
 }
 

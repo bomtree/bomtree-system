@@ -270,3 +270,20 @@ func TestCollectFactoryFromTree(t *testing.T) {
 		t.Fatalf("unexpected factory files order: %+v", files)
 	}
 }
+
+func TestAdjacentLineThreeWayMerge(t *testing.T) {
+	merged, hasConflicts := ThreeWayMerge(
+		"a=1\nb=2\n",
+		"a=admin\nb=2\n",
+		"a=1\nb=3\n",
+		"local",
+		"factory",
+	)
+	if hasConflicts {
+		t.Fatalf("expected adjacent-line edits to auto-merge cleanly, got conflict:\n%s", merged)
+	}
+	if merged != "a=admin\nb=3\n" {
+		t.Fatalf("unexpected merged output: %q", merged)
+	}
+}
+

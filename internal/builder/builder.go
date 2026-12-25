@@ -21,6 +21,7 @@ import (
 // Options configures a Builder instance.
 type Options struct {
 	AllowHostUsr   bool
+	ExtraUsrDir    string // optional prebuilt /usr dir overlaid underneath dep outputs (e.g. bootstrap Stage N-1)
 	DisableSeccomp bool
 	BuilderID      string
 	KeyID          string
@@ -210,10 +211,15 @@ func (b *Builder) buildBinaryNode(
 	}
 	defer os.RemoveAll(stageDir)
 
-	// Stage /usr from build_deps and runtime_deps (out + dev splits).
+	// Stage /usr from optional ExtraUsrDir (bootstrap Stage N-1) plus build_deps and runtime_deps.
 	usrStage := filepath.Join(stageDir, "deps_usr")
 	if err := os.MkdirAll(usrStage, 0o755); err != nil {
 		return nil, err
+	}
+	if b.Opts.ExtraUsrDir != "" {
+		if err := mergeCopyDir(b.Opts.ExtraUsrDir, usrStage); err != nil {
+			return nil, fmt.Errorf("staging ExtraUsrDir %s: %w", b.Opts.ExtraUsrDir, err)
+		}
 	}
 	var libDirs []string
 	seenLibDirs := make(map[string]bool)
@@ -302,6 +308,24 @@ func (b *Builder) buildBinaryNode(
 		srcDepsMap[key] = dst
 	}
 
+	// Build offline Go/Rust language bridges when go-mod/* or cargo/* source_deps exist.
+	bridgesDir := ""
+	mergedEnv := make(map[string]string, len(node.Env)+6)
+	bridgeCandidate := filepath.Join(stageDir, "bridges")
+	bridgeEnv, hasBridges, err := PrepareLanguageBridges(bridgeCandidate, srcDepsMap)
+	if err != nil {
+		return nil, fmt.Errorf("preparing language bridges: %w", err)
+	}
+	if hasBridges {
+		bridgesDir = bridgeCandidate
+		for k, v := range bridgeEnv {
+			mergedEnv[k] = v
+		}
+	}
+	for k, v := range node.Env {
+		mergedEnv[k] = v
+	}
+
 	// Prepare writable split outputs directory.
 	outputs := node.Outputs
 	if len(outputs) == 0 {
@@ -323,9 +347,10 @@ func (b *Builder) buildBinaryNode(
 		DisableSeccomp: b.Opts.DisableSeccomp,
 		SrcMainDir:     srcMainDir,
 		SrcDeps:        srcDepsMap,
+		BridgesDir:     bridgesDir,
 		OutDir:         outRoot,
 		BuildCmd:       node.BuildCmd,
-		Env:            node.Env,
+		Env:            mergedEnv,
 		Package:        node.Package,
 		Version:        node.Version,
 	})

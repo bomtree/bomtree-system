@@ -95,6 +95,12 @@ func main() {
 		err = cmdImport(ctx, args)
 	case "apply":
 		err = cmdApply(ctx, args)
+	case "install":
+		err = cmdInstall(ctx, args)
+	case "remove":
+		err = cmdRemove(ctx, args)
+	case "upgrade":
+		err = cmdUpgrade(ctx, args)
 	case "rollback":
 		err = cmdRollback(args)
 	case "generations":
@@ -113,6 +119,8 @@ func main() {
 		err = cmdPin(ctx, args)
 	case "why":
 		err = cmdWhy(args)
+	case "audit":
+		err = cmdAudit(args)
 	case "help", "-h", "--help":
 		usage()
 		return
@@ -136,6 +144,9 @@ Commands:
   build [flags] <ref>...           Run 2-phase hermetic build for package closure
   shell [flags] [ref]...           Launch an isolated Bomtree shell
   run [flags] <ref> -- <cmd>...    Run a command in a package's isolated namespace
+  install [flags] <ref>...         Add package(s) to system.star, lock & apply
+  remove [flags] <pkg>...          Remove package(s) from system.star, lock & apply
+  upgrade [flags]                  Re-evaluate system.star, update lock & apply
   apply [flags]                    Evaluate system.star, build closure & activate new generation
   rollback [flags] [<gen-id>]      Switch active generation & systemd-boot default back
   generations [flags]              List OS generations in /bomtree/generations
@@ -145,12 +156,13 @@ Commands:
   gc [flags]                       Run mark-and-sweep garbage collection
   keygen [flags]                   Generate hybrid PQ (ed25519+ml-dsa-65) builder keypair
   cache push|pull [flags] <hash>   Push/pull signed artifacts to a static HTTP/S3/file cache
-  sbom [flags] <ref>...            Export exact SPDX 3.0 or CycloneDX 1.6 SBOM JSON
+  sbom [flags] [<ref>...|--system] Export exact SPDX 3.0 or CycloneDX 1.6 SBOM JSON
   import [flags] <lockfile>        Import go.sum or Cargo.lock into sources/ via AST merge
   store ls [--store DIR]           List cached src, pkg, and realisations in /bomtree
   lock [flags]                     Evaluate bomtree.star and write bomtree.lock
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>
-  why [flags] <pkg[:ver]>          Query reverse dependencies from a lockfile`)
+  why [flags] <pkg[:ver]>          Query reverse dependencies from a lockfile
+  audit [flags] [<pkg[:ver]>...]   Check advisories/packages & trace impacted roots`)
 }
 
 func cmdRef(args []string) error {
@@ -985,20 +997,55 @@ func cmdSBOM(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sbom", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file")
+	wsFile := fs.String("f", "", "optional workspace Starlark file (defaults to /etc/bomtree/system.star with --system)")
+	lockPath := fs.String("lock", "", "optional lockfile path (used with --system or when no refs given)")
+	systemMode := fs.Bool("system", false, "export SBOM for the declared system closure")
 	format := fs.String("format", "spdx", "output format (spdx or cyclonedx)")
 	outFile := fs.String("o", "", "optional output file path (defaults to stdout)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	refs := fs.Args()
-	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree sbom [--store DIR] [--target ARCH] [-f bomtree.star] [--format spdx|cyclonedx] [-o FILE] <ref>...")
-	}
 
-	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
-	if err != nil {
-		return err
+	var g *eval.Graph
+	var err error
+	if *systemMode || (*lockPath != "" && len(refs) == 0) {
+		effectiveLock := *lockPath
+		if effectiveLock == "" && *wsFile == "" {
+			effectiveLock = "/etc/bomtree/system.lock"
+		}
+		if effectiveLock != "" {
+			if lf, readErr := lockfile.Read(effectiveLock); readErr == nil {
+				g = lockfile.ToGraph(lf)
+			} else if *lockPath != "" {
+				return readErr
+			}
+		}
+		if g == nil {
+			effectiveWS := *wsFile
+			if effectiveWS == "" {
+				effectiveWS = "/etc/bomtree/system.star"
+			}
+			ws, evalErr := eval.EvalWorkspace(effectiveWS)
+			if evalErr != nil {
+				return evalErr
+			}
+			if ws.System == nil || len(ws.System.Packages) == 0 {
+				return fmt.Errorf("workspace %s defines no system packages", effectiveWS)
+			}
+			g, err = evalGraphHelper(ctx, *storeDir, *targetArch, effectiveWS, ws.System.Packages)
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		if len(refs) == 0 {
+			return fmt.Errorf("usage: bomtree sbom [--store DIR] [--target ARCH] [-f bomtree.star] [--system] [--lock FILE] [--format spdx|cyclonedx] [-o FILE] [<ref>...]")
+		}
+		g, err = evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
+		if err != nil {
+			return err
+		}
 	}
 	st := store.New(*storeDir)
 
