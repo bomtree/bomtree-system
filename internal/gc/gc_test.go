@@ -128,3 +128,63 @@ func TestGCMarkSweepActiveMountsAndGracePeriod(t *testing.T) {
 		t.Fatal("expected all unreferenced blobs reclaimed after active mount exited")
 	}
 }
+
+func TestGCGenerationDirectoryRoot(t *testing.T) {
+	storeDir := t.TempDir()
+	st := store.New(storeDir)
+	keptHash, _, err := st.PutBlob(bytes.NewReader([]byte("gen-kept-blob")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadHash, _, err := st.PutBlob(bytes.NewReader([]byte("gen-dead-blob")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m := &store.Manifest{
+		Kind:       "binary",
+		Package:    "base",
+		Version:    "1.0",
+		Output:     "out",
+		OutputHash: "sha256:" + keptHash,
+		Entries: []store.Entry{
+			{Path: "usr/bin/init", Type: "reg", Mode: 0o755, Size: 13, SHA256: keptHash},
+		},
+	}
+	if _, err := st.WritePkgManifest(m); err != nil {
+		t.Fatal(err)
+	}
+	cfsPath, tree, _, err := composefs.CompileOrGet(st, []*store.Manifest{m})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	genDir := filepath.Join(storeDir, "generations", "1")
+	if err := os.MkdirAll(genDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rec := RootRecord{
+		Name:      "gen-1",
+		Kind:      "generation",
+		Closures:  []string{tree.ClosureHash},
+		PkgHashes: []string{m.OutputHash},
+	}
+	if err := writeJSONAtomic(filepath.Join(genDir, "generation.json"), rec); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := Run(Options{StoreDir: storeDir, GracePeriod: 0})
+	if err != nil {
+		t.Fatalf("GC run: %v", err)
+	}
+	if rep.LiveRoots != 1 || rep.RemovedBlobs != 1 || rep.RemovedEnvs != 0 || rep.RemovedPkg != 0 {
+		t.Fatalf("unexpected GC report: %+v", rep)
+	}
+	if !st.HasBlob(keptHash) || st.HasBlob(deadHash) {
+		t.Fatalf("kept=%v dead=%v", st.HasBlob(keptHash), st.HasBlob(deadHash))
+	}
+	if _, err := os.Stat(cfsPath); err != nil {
+		t.Fatalf("expected generation .cfs kept: %v", err)
+	}
+}
+

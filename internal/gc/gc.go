@@ -494,10 +494,18 @@ func readRootDir(dir string, checkPID, dryRun bool) ([]RootRecord, int, error) {
 	var live []RootRecord
 	stale := 0
 	for _, de := range entries {
-		if !strings.HasSuffix(de.Name(), ".json") {
+		var p string
+		if de.IsDir() {
+			cand := filepath.Join(dir, de.Name(), "generation.json")
+			if _, err := os.Stat(cand); err != nil {
+				continue
+			}
+			p = cand
+		} else if strings.HasSuffix(de.Name(), ".json") {
+			p = filepath.Join(dir, de.Name())
+		} else {
 			continue
 		}
-		p := filepath.Join(dir, de.Name())
 		data, err := os.ReadFile(p)
 		if err != nil {
 			continue

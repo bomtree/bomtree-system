@@ -93,6 +93,18 @@ func main() {
 		err = cmdSBOM(ctx, args)
 	case "import":
 		err = cmdImport(ctx, args)
+	case "apply":
+		err = cmdApply(ctx, args)
+	case "rollback":
+		err = cmdRollback(args)
+	case "generations":
+		err = cmdGenerations(args)
+	case "etc":
+		err = cmdEtc(args)
+	case "bootstrap":
+		err = cmdBootstrap(ctx, args)
+	case "image":
+		err = cmdImage(args)
 	case "store":
 		err = cmdStore(args)
 	case "lock":
@@ -124,6 +136,12 @@ Commands:
   build [flags] <ref>...           Run 2-phase hermetic build for package closure
   shell [flags] [ref]...           Launch an isolated Bomtree shell
   run [flags] <ref> -- <cmd>...    Run a command in a package's isolated namespace
+  apply [flags]                    Evaluate system.star, build closure & activate new generation
+  rollback [flags] [<gen-id>]      Switch active generation & systemd-boot default back
+  generations [flags]              List OS generations in /bomtree/generations
+  etc <diff|merge|snapshots>       Inspect/3-way-merge /etc factory defaults & snapshots
+  bootstrap [flags]                Run Stage 0 -> Stage 3 self-hosting bootstrap verification
+  image stage [flags]              Ingest a staged /usr tree into a bootable generation
   gc [flags]                       Run mark-and-sweep garbage collection
   keygen [flags]                   Generate hybrid PQ (ed25519+ml-dsa-65) builder keypair
   cache push|pull [flags] <hash>   Push/pull signed artifacts to a static HTTP/S3/file cache
