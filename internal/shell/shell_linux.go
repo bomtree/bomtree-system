@@ -19,6 +19,7 @@ import (
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/gc"
+	"github.com/bomtree/bomtree-system/internal/sandbox"
 )
 
 const initEnvKey = "BOMTREE_SHELL_INIT"
@@ -162,6 +163,9 @@ func Launch(ctx context.Context, cfg LaunchConfig) (int, error) {
 	if err := cmd.Run(); err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return exitErr.ExitCode(), nil
+		}
+		if hint := sandbox.UsernsRestrictionHint(err); hint != "" {
+			return 125, fmt.Errorf("%w\n%s", err, hint)
 		}
 		return 125, err
 	}

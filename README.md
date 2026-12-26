@@ -60,6 +60,25 @@ sudo usermod -aG bomtree "$USER"
 
 Optional flags: `--prefix DIR`, `--store DIR`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
 
+### Ubuntu 24.04+ AppArmor
+
+Ubuntu 24.04+ restricts unprivileged user namespaces by default (`kernel.apparmor_restrict_unprivileged_userns = 1`), which causes `fork/exec /proc/self/exe: permission denied`. `install-daemon.sh` automatically installs a scoped profile at `/etc/apparmor.d/bomtree`; for manual or rootless installs, add it yourself:
+
+```bash
+BOMTREE_BIN="$(readlink -f "$(which bomtree)")"
+sudo tee /etc/apparmor.d/bomtree >/dev/null <<EOF
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bomtree ${BOMTREE_BIN} flags=(unconfined) {
+  userns,
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/bomtree
+```
+
+Alternatively, disable the restriction host-wide with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
+
 ### Uninstalling
 
 ```bash

@@ -84,6 +84,24 @@ done
 if command -v unshare >/dev/null 2>&1; then
   if ! unshare --user --map-root-user --mount true >/dev/null 2>&1; then
     echo "install-user: warning: unprivileged user namespaces appear restricted on this host" >&2
+    if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && \
+       [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+      cat >&2 <<EOF
+install-user: AppArmor is blocking unprivileged user namespaces on this host.
+To allow only ${BIN_DIR}/bomtree, run:
+  sudo tee /etc/apparmor.d/bomtree >/dev/null <<'APPEOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bomtree ${BIN_DIR}/bomtree flags=(unconfined) {
+  userns,
+}
+APPEOF
+  sudo apparmor_parser -r /etc/apparmor.d/bomtree
+Or disable the restriction host-wide:
+  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+EOF
+    fi
   fi
 fi
 if command -v erofsfuse >/dev/null 2>&1; then

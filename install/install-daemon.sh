@@ -98,6 +98,24 @@ install -d -m 0755 "${PREFIX}/bin"
 install -m 0755 "${src_dir}/bomtree" "${PREFIX}/bin/bomtree"
 install -m 0755 "${src_dir}/bomtreed" "${PREFIX}/bin/bomtreed"
 
+# On Ubuntu 24.04+ where AppArmor restricts unprivileged user namespaces,
+# install a scoped profile allowing userns for the bomtree binary.
+if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && \
+   [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ] && \
+   command -v apparmor_parser >/dev/null 2>&1 && \
+   [ -d /etc/apparmor.d ]; then
+  cat > /etc/apparmor.d/bomtree <<EOF
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bomtree ${PREFIX}/bin/bomtree flags=(unconfined) {
+  userns,
+}
+EOF
+  apparmor_parser -r /etc/apparmor.d/bomtree
+  echo "Installed AppArmor userns profile at /etc/apparmor.d/bomtree."
+fi
+
 # Create bomtree group for socket access.
 if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
   if command -v groupadd >/dev/null 2>&1; then

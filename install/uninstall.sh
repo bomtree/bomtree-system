@@ -49,6 +49,12 @@ if [ "$MODE" = "daemon" ]; then
     rm -f /etc/systemd/system/bomtreed.service /etc/systemd/system/bomtree-gc.service /etc/systemd/system/bomtree-gc.timer
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
+  if [ -f /etc/apparmor.d/bomtree ]; then
+    if command -v apparmor_parser >/dev/null 2>&1; then
+      apparmor_parser -R /etc/apparmor.d/bomtree >/dev/null 2>&1 || true
+    fi
+    rm -f /etc/apparmor.d/bomtree
+  fi
   rm -f "${PREFIX}/bin/bomtree" "${PREFIX}/bin/bomtreed" "${RUN_DIR}/bomtreed.sock"
   if [ "$PURGE_STORE" -eq 1 ]; then
     rm -rf "$STORE_DIR" "$RUN_DIR"

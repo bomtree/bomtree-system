@@ -136,8 +136,15 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	if err != nil {
 		msg := strings.TrimSpace(res.Stderr)
+		hint := UsernsRestrictionHint(err)
+		if msg != "" && hint != "" {
+			return res, fmt.Errorf("sandbox build %s:%s failed: %w\n%s\n%s", cfg.Package, cfg.Version, err, msg, hint)
+		}
 		if msg != "" {
 			return res, fmt.Errorf("sandbox build %s:%s failed: %w\n%s", cfg.Package, cfg.Version, err, msg)
+		}
+		if hint != "" {
+			return res, fmt.Errorf("sandbox build %s:%s failed: %w\n%s", cfg.Package, cfg.Version, err, hint)
 		}
 		return res, fmt.Errorf("sandbox build %s:%s failed: %w", cfg.Package, cfg.Version, err)
 	}

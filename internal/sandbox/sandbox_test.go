@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -410,5 +411,49 @@ gcc app.c -o app_bare -lfoo
 	if got := strings.TrimSpace(res.Stdout); got != "foo=2\nfoo=2" {
 		t.Fatalf("stdout = %q, want foo=2 twice", got)
 	}
+}
+
+func TestUsernsRestrictionHint(t *testing.T) {
+	t.Run("apparmor restricts userns", func(t *testing.T) {
+		read := func(p string) ([]byte, error) {
+			if p == appArmorRestrictUsernsPath {
+				return []byte("1\n"), nil
+			}
+			return nil, os.ErrNotExist
+		}
+		hint := usernsRestrictionHint(syscall.EACCES, "/home/alice/.local/bin/bomtree", read)
+		for _, want := range []string{"AppArmor", "/home/alice/.local/bin/bomtree", "userns,", "apparmor_parser"} {
+			if !strings.Contains(hint, want) {
+				t.Fatalf("expected hint to contain %q, got:\n%s", want, hint)
+			}
+		}
+	})
+
+	t.Run("unprivileged_userns_clone disabled", func(t *testing.T) {
+		read := func(p string) ([]byte, error) {
+			if p == unprivilegedUsernsClonePath {
+				return []byte("0\n"), nil
+			}
+			return nil, os.ErrNotExist
+		}
+		hint := usernsRestrictionHint(syscall.EPERM, "/usr/local/bin/bomtree", read)
+		if !strings.Contains(hint, "kernel.unprivileged_userns_clone=1") {
+			t.Fatalf("expected sysctl hint, got:\n%s", hint)
+		}
+	})
+
+	t.Run("unrelated error returns empty", func(t *testing.T) {
+		read := func(string) ([]byte, error) { return []byte("1\n"), nil }
+		if got := usernsRestrictionHint(syscall.ENOENT, "/usr/local/bin/bomtree", read); got != "" {
+			t.Fatalf("expected empty hint for ENOENT, got: %q", got)
+		}
+	})
+
+	t.Run("no restriction sysctl returns empty", func(t *testing.T) {
+		read := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+		if got := usernsRestrictionHint(syscall.EACCES, "/usr/local/bin/bomtree", read); got != "" {
+			t.Fatalf("expected empty hint when sysctls absent, got: %q", got)
+		}
+	})
 }
 
