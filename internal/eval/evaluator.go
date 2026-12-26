@@ -28,6 +28,7 @@ type PackageDef struct {
 	License      string
 	PURL         string
 	Homepage     string
+	Maintainer   string
 	Aliases      map[string]string
 	Default      bool
 	Source       SourceSpec
@@ -339,6 +340,7 @@ func (e *Evaluator) resolveTarget(
 		License:      def.License,
 		PURL:         def.PURL,
 		Homepage:     def.Homepage,
+		Maintainer:   def.Maintainer,
 		HostOS:       host.OS,
 		HostArch:     host.Arch,
 		TargetOS:     nodeTargetOS,
@@ -474,6 +476,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			isDefault                  = false
 			purl        string
 			homepage    string
+			maintainer  string
 			featuresV   starlark.Value = starlark.None
 			outputsV    starlark.Value = starlark.None
 			buildDepsV  starlark.Value = starlark.None
@@ -494,6 +497,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"default?", &isDefault,
 			"purl?", &purl,
 			"homepage?", &homepage,
+			"maintainer?", &maintainer,
 			"features?", &featuresV,
 			"outputs?", &outputsV,
 			"build_deps?", &buildDepsV,
@@ -549,6 +553,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			License:      license,
 			PURL:         purl,
 			Homepage:     homepage,
+			Maintainer:   maintainer,
 			Aliases:      aliases,
 			Default:      isDefault,
 			Source:       srcSpec,
