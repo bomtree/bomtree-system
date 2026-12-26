@@ -115,6 +115,6 @@ if command -v bootctl >/dev/null 2>&1; then
 fi
 
 echo "[install-os] Complete! Next steps:"
-echo "  1. Ensure /etc/bomtree/system.star is populated on ${ROOT_PART}."
+echo "  1. Ensure /etc/bomtree/system.bt is populated on ${ROOT_PART}."
 echo "  2. Run 'bomtree apply --store ${MNT}/bomtree --etc ${MNT}/etc --var-lib ${MNT}/var/lib/bomtree --boot ${MNT}/boot'."
 echo "  3. Reboot and select Bomtree Linux in systemd-boot."

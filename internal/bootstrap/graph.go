@@ -24,7 +24,7 @@ type GraphOptions struct {
 	RepoAlias      string // default: "bomtree"
 	Arch           string // "x86_64" or "aarch64"
 	MaxStage       Stage  // defaults to Stage3Verify
-	StagesFile     string // optional path to bootstrap/stages.star
+	StagesFile     string // optional path to bootstrap/stages.bt
 	StagePackages  [4][]string
 	SigningKey     *store.Signer
 	BuilderID      string

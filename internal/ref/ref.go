@@ -343,15 +343,15 @@ func (l Label) FilePath() (string, error) {
 }
 
 // PackageToFilePath maps a package identifier to its repository-relative Starlark file path.
-// Single-segment names map to pkgs/<lowercase-first-char>/<pkg>/BUILD.star;
-// names containing '/' map to sources/<pkg>.star.
+// Single-segment names map to pkgs/<lowercase-first-char>/<pkg>/BUILD.bt;
+// names containing '/' map to sources/<pkg>.bt.
 func PackageToFilePath(pkg string) (string, error) {
 	if err := ValidatePackageName(pkg); err != nil {
 		return "", err
 	}
 	if strings.Contains(pkg, "/") {
-		return "sources/" + pkg + ".star", nil
+		return "sources/" + pkg + ".bt", nil
 	}
 	shard := strings.ToLower(pkg[:1])
-	return "pkgs/" + shard + "/" + pkg + "/BUILD.star", nil
+	return "pkgs/" + shard + "/" + pkg + "/BUILD.bt", nil
 }

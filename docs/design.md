@@ -14,7 +14,7 @@
 ### Goals
 1. **Debian-familiar operations:** Standard merged-`/usr` FHS layout, mutable `/etc` and `/var`, native `systemd` unit management, and familiar service configuration patterns (`/etc/nginx/sites-available/`, drop-in `.d/` directories, `systemctl`).
 2. **Nix-like reproducible environments:** Developers and services can launch isolated, lockfile-pinned shells (`bomtree shell`) referencing exact package revisions, versions, and feature flags from a unified package repository without mutating the host system.
-3. **Hermetic Starlark configuration:** Package definitions, reusable build helpers, dev environments (`bomtree.star`), and system manifests use **Starlark** (`starlark-go`)—combining Pythonic readability, multi-arch parameterization, and strict determinism.
+3. **Hermetic Starlark configuration:** Package definitions, reusable build helpers, dev environments (`bomtree.bt`), and system manifests use **Starlark** (`starlark-go`)—combining Pythonic readability, multi-arch parameterization, and strict determinism.
 4. **Strict 2-phase hermetic, from-scratch builds:** Every build separates network fetching (via audited, hash-verified handlers) from offline, sandboxed compilation—with zero prebuilt `.deb` ingestion for maximum SBOM purity.
 5. **First-class source dependencies & complete SBOMs:** Upstream language dependencies (Go modules, Rust crates, Python/JS packages) are modeled as reusable `source` packages in the same dependency graph and single repository—eliminating duplicate vendored downloads and enabling exact, zero-heuristic SPDX/CycloneDX SBOMs.
 6. **Atomic updates, rollbacks & fast binary caching:** Hybrid input/output addressing enables instant remote cache hits, early cutoff on rebuilds, and atomic system generations with bootloader rollbacks.
@@ -79,9 +79,9 @@ flowchart TD
 
 /etc/                                          # Mutable, Debian-style configuration
   bomtree/
-    repos.star                                 # Registered repo aliases & private repos
-    keys.star                                  # Trusted binary cache builder public keys & quorum rules
-    system.star                                # Declared host packages, overrides & pinned repo revisions
+    repos.bt                                 # Registered repo aliases & private repos
+    keys.bt                                  # Trusted binary cache builder public keys & quorum rules
+    system.bt                                # Declared host packages, overrides & pinned repo revisions
     system.lock                                # Resolved commit SHAs & build closure
 /var/                                          # Mutable state, logs, databases
   lib/bomtree/
@@ -120,33 +120,33 @@ Bomtree separates **package metadata** from **system tooling & bootstrapping** a
 | **`bomtree/bomtree`** | Single unified package repository (default `bomtree` alias) | All official Starlark package definitions (`pkgs/`), first-class source dependencies (`sources/`), and shared Starlark build helpers (`lib/`). |
 | **`bomtree/bomtree-system`** | Core implementation, bootstrapping & OS setup | Go source for `bomtree` CLI, `bomtreed` daemon, `starlark-go` evaluator, Phase 1/2 sandbox & `composefs` engine, Stage 0 → Stage 3 bootstrap pipeline, OS installer, and disk/VM image builders. |
 
-Organizations and users may also register additional private package repos alongside `bomtree/bomtree` in `/etc/bomtree/repos.star` or `bomtree.star`.
+Organizations and users may also register additional private package repos alongside `bomtree/bomtree` in `/etc/bomtree/repos.bt` or `bomtree.bt`.
 
 #### Layout of `bomtree/bomtree` (Unified Package Repository)
 ```text
 bomtree/bomtree/
-  REPO.star                             # Repo metadata, schema version, supported platforms (x86_64, aarch64)
+  REPO.bt                             # Repo metadata, schema version, supported platforms (x86_64, aarch64)
   lib/                                  # Reusable Starlark build helpers & macros
-    fetch.star                          # Audited Phase 1 fetcher constructors
-    go.star                             # go_binary(), go_module_versions() helpers
-    rust.star                           # cargo_binary(), crate_versions() helpers
-    c.star                              # autotools_package(), cmake_package(), meson_package()
-    systemd.star                        # systemd unit & factory config helpers
+    fetch.bt                          # Audited Phase 1 fetcher constructors
+    go.bt                             # go_binary(), go_module_versions() helpers
+    rust.bt                           # cargo_binary(), crate_versions() helpers
+    c.bt                              # autotools_package(), cmake_package(), meson_package()
+    systemd.bt                        # systemd unit & factory config helpers
   pkgs/                                 # Curated binary & library packages (sharded by 1st char)
-    c/caddy/BUILD.star
-    g/glibc/BUILD.star
-    g/go/BUILD.star                     # Multi-version package with aliases
-    n/nginx/BUILD.star                  # Package with feature flags (http3, geoip, lua)
-    p/python/BUILD.star                 # e.g. 3.12.7 and 3.13.0 with :3.12 / :3.13 aliases
+    c/caddy/BUILD.bt
+    g/glibc/BUILD.bt
+    g/go/BUILD.bt                     # Multi-version package with aliases
+    n/nginx/BUILD.bt                  # Package with feature flags (http3, geoip, lua)
+    p/python/BUILD.bt                 # e.g. 3.12.7 and 3.13.0 with :3.12 / :3.13 aliases
   sources/                              # First-class source packages (auto-maintained by importers)
-    go-mod/golang.org/x/crypto.star     # All versions of this Go module in one compact .star file
-    cargo/serde.star                    # All versions of serde in one file
-    pypi/requests.star
+    go-mod/golang.org/x/crypto.bt     # All versions of this Go module in one compact .bt file
+    cargo/serde.bt                    # All versions of serde in one file
+    pypi/requests.bt
 ```
 
 #### How a Single Package Repo Scales
-1. **Multi-version `.star` files:** All versions of a library (e.g., `sources/cargo/serde.star` or `pkgs/p/python/BUILD.star`) live in one `.star` file, reducing file count by 5–10× and keeping Git trees compact.
-2. **Lazy evaluation:** `starlark-go` evaluates only the `.star` files reachable from the requested target closure—never loading the entire repository.
+1. **Multi-version `.bt` files:** All versions of a library (e.g., `sources/cargo/serde.bt` or `pkgs/p/python/BUILD.bt`) live in one `.bt` file, reducing file count by 5–10× and keeping Git trees compact.
+2. **Lazy evaluation:** `starlark-go` evaluates only the `.bt` files reachable from the requested target closure—never loading the entire repository.
 3. **Partial clone & sparse materialization:** `bomtree` fetches repo revisions using Git blobless partial clones (`--filter=blob:none`) and caches only materialized commit trees in `/bomtree/repos/`.
 
 ### 3.2 Nix-Like Package Reference Syntax
@@ -163,7 +163,7 @@ Packages are addressed by five components: **repository**, **commit hash or tag*
 | `@<rev>[@<commit-prefix>]` | Git commit SHA, Git tag, or **tag + inline commit-hash prefix pin** (`@v2026.12@9f86d08`). Optional only when pinned in a lockfile. | `@a1b2c3d4`, `@v2026.12`, `@v2026.12@9f86d08`, `@release/26.04@9f86d08` |
 | `#<package>` | Package identifier within the repo (supports `/` for namespaced source packages) | `#caddy`, `#nginx`, `#go-mod/golang.org/x/crypto` |
 | `:<version>` | *(Optional)* Exact version or package-defined version alias (`:3.12` → `3.12.7`). Omitting selects the `default` version at `<rev>`. | `:3.12`, `:1.23.2`, `:0.28.0` |
-| `[feat,...]` | *(Optional)* Arbitrary per-package feature flags declared in `BUILD.star`. Prefix with `-` to disable a default-on feature. | `[http3,geoip]`, `[-lua,brotli]` |
+| `[feat,...]` | *(Optional)* Arbitrary per-package feature flags declared in `BUILD.bt`. Prefix with `-` to disable a default-on feature. | `[http3,geoip]`, `[-lua,brotli]` |
 
 #### Usage Examples
 ```bash
@@ -184,16 +184,16 @@ bomtree shell bomtree@v2026.12@9f86d08#go:1.23 github:acme/bomtree-pkgs@e4f5a6b#
 ```
 
 #### Pinning & Intra-Repo Resolution
-* **Inline Tag + Hash Pinning (`@<tag>@<commit-prefix>`):** Users can embed both a human-readable tag and a commit-hash prefix directly in the reference (e.g., `bomtree@v2026.12@9f86d08#caddy`). Bomtree checks out the exact commit matching `9f86d08` and verifies that tag `v2026.12` points to a commit with that prefix—failing loudly if a remote tag was force-pushed or tampered with. This gives ad-hoc CLI commands and `bomtree.star` files self-verifying pins even before lockfile generation.
-* **Lockfiles:** `bomtree lock` resolves any bare tags (`@v2026.12`) or short prefixes (`@v2026.12@9f86d08`) in `bomtree.star` / `/etc/bomtree/system.star` to full 40-char Git commit SHAs in `bomtree.lock` / `/etc/bomtree/system.lock` (and `bomtree pin` can optionally rewrite bare `@v2026.12` references to `@v2026.12@<prefix>` inline).
-* **Intra-repo labels:** Inside a repo’s `.star` files, dependencies use repo-local labels (`//pkgs/g/go:1.23`, `//sources/go-mod/golang.org/x/crypto:0.28.0`), inheriting the exact `<repo>@<rev>` being evaluated.
+* **Inline Tag + Hash Pinning (`@<tag>@<commit-prefix>`):** Users can embed both a human-readable tag and a commit-hash prefix directly in the reference (e.g., `bomtree@v2026.12@9f86d08#caddy`). Bomtree checks out the exact commit matching `9f86d08` and verifies that tag `v2026.12` points to a commit with that prefix—failing loudly if a remote tag was force-pushed or tampered with. This gives ad-hoc CLI commands and `bomtree.bt` files self-verifying pins even before lockfile generation.
+* **Lockfiles:** `bomtree lock` resolves any bare tags (`@v2026.12`) or short prefixes (`@v2026.12@9f86d08`) in `bomtree.bt` / `/etc/bomtree/system.bt` to full 40-char Git commit SHAs in `bomtree.lock` / `/etc/bomtree/system.lock` (and `bomtree pin` can optionally rewrite bare `@v2026.12` references to `@v2026.12@<prefix>` inline).
+* **Intra-repo labels:** Inside a repo’s `.bt` files, dependencies use repo-local labels (`//pkgs/g/go:1.23`, `//sources/go-mod/golang.org/x/crypto:0.28.0`), inheriting the exact `<repo>@<rev>` being evaluated.
 
 ### 3.3 Starlark Configuration Examples
 
-#### Example A: Multi-Version Source Package (`sources/go-mod/golang.org/x/crypto.star`)
+#### Example A: Multi-Version Source Package (`sources/go-mod/golang.org/x/crypto.bt`)
 ```python
-load("//lib/fetch.star", "git")
-load("//lib/go.star", "go_module_versions")
+load("//lib/fetch.bt", "git")
+load("//lib/go.bt", "go_module_versions")
 
 go_module_versions(
     name = "go-mod/golang.org/x/crypto",
@@ -213,10 +213,10 @@ go_module_versions(
 )
 ```
 
-#### Example B: Package with Feature Flags, Multi-Output & Cross-Compilation (`pkgs/n/nginx/BUILD.star`)
+#### Example B: Package with Feature Flags, Multi-Output & Cross-Compilation (`pkgs/n/nginx/BUILD.bt`)
 ```python
-load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "c_package")
+load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "c_package")
 
 def _nginx_configure(ctx):
     flags = [
@@ -258,10 +258,10 @@ c_package(
 )
 ```
 
-#### Example C: Multi-Version Package with Aliases (`pkgs/p/python/BUILD.star`)
+#### Example C: Multi-Version Package with Aliases (`pkgs/p/python/BUILD.bt`)
 ```python
-load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "autotools_package")
+load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "autotools_package")
 
 def _python(version, alias, hash, default = False):
     autotools_package(
@@ -284,7 +284,7 @@ _python("3.12.7", "3.12", "sha256:...", default = False)
 _python("3.13.0", "3.13", "sha256:...", default = True)
 ```
 
-#### Example D: Project Environment with Private Repo & Graph Overrides (`bomtree.star`)
+#### Example D: Project Environment with Private Repo & Graph Overrides (`bomtree.bt`)
 ```python
 repos = {
     "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "v2026.12@9f86d08"),
@@ -349,7 +349,7 @@ When a system generation is activated:
 ### 5.2 `systemd` Integration & Atomic Generations
 * Package unit files live in `/usr/lib/systemd/system/`; local overrides and admin units live in `/etc/systemd/system/`.
 * **System updates (`bomtree apply` / `bomtree upgrade` / `bomtree install <ref>`):**
-  1. Evaluates `/etc/bomtree/system.star` against pinned commits in `/etc/bomtree/system.lock`.
+  1. Evaluates `/etc/bomtree/system.bt` against pinned commits in `/etc/bomtree/system.lock`.
   2. Resolves the closure, fetches/builds missing outputs, and compiles a new `.cfs` EROFS image in `/bomtree/env/`.
   3. Creates `/bomtree/generations/<N>` and updates the `systemd-boot` entry (including kernel/initrd if changed).
   4. Uses **`systemd-soft-reboot`** when only userspace changed (fast atomic `/usr` switch without firmware/kernel reboot) and full reboot when kernel/initrd changed.
@@ -364,10 +364,10 @@ When a system generation is activated:
 # Ad-hoc reproducible shell
 bomtree shell bomtree@v2026.12#go:1.23 bomtree@v2026.12#ripgrep bomtree@v2026.12#jq
 
-# Project environment from bomtree.star + bomtree.lock (strictly hermetic /usr)
+# Project environment from bomtree.bt + bomtree.lock (strictly hermetic /usr)
 bomtree shell
 
-# Project environment layered with personal user CLI tools (~/.config/bomtree/shell.star)
+# Project environment layered with personal user CLI tools (~/.config/bomtree/shell.bt)
 bomtree shell --with-user-tools
 ```
 
@@ -379,8 +379,8 @@ Execution flow:
 3. **Mount & enter namespace:** `bomtreed` creates a mount namespace with `/usr` mounted to the `.cfs` image, registers an ephemeral GC root tied to the shell’s lifecycle, and execs the user’s shell with `$PWD`, `/home`, `/tmp`, and `/etc/resolv.conf` accessible.
 
 ### 6.2 Strict Hermeticity + Opt-In User Tools Overlay
-* **Default (`bomtree shell`):** `/usr` is 100% hermetic—host OS tools are invisible unless declared in `bomtree.star` or passed on the CLI.
-* **Opt-in convenience (`--with-user-tools`):** Users can declare personal interactive tools (`vim`, `git`, `tmux`, `fzf`) in `~/.config/bomtree/shell.star`. When `--with-user-tools` is enabled (or opted in per-user for interactive shells), Bomtree merges those packages into the shell’s `.cfs` view **without touching `bomtree.lock`**, keeping CI and teammate environments strictly reproducible.
+* **Default (`bomtree shell`):** `/usr` is 100% hermetic—host OS tools are invisible unless declared in `bomtree.bt` or passed on the CLI.
+* **Opt-in convenience (`--with-user-tools`):** Users can declare personal interactive tools (`vim`, `git`, `tmux`, `fzf`) in `~/.config/bomtree/shell.bt`. When `--with-user-tools` is enabled (or opted in per-user for interactive shells), Bomtree merges those packages into the shell’s `.cfs` view **without touching `bomtree.lock`**, keeping CI and teammate environments strictly reproducible.
 * **`bomtree run <ref> -- <args>`:** Enters a package’s `.cfs` mount namespace for a single command—ideal for running isolated CLI tools or pinning `systemd` services to exact dependency closures.
 
 ### 6.3 Standalone / Foreign-Distro Mode (Root Daemon & Unprivileged Fallback)
@@ -408,7 +408,7 @@ Every package build is strictly split into Starlark evaluation + two execution p
 
 ```mermaid
 flowchart LR
-    R["Single Package Repo (.star)"] --> E["Phase 0: starlark-go Eval (Pure, Offline)"]
+    R["Single Package Repo (.bt)"] --> E["Phase 0: starlark-go Eval (Pure, Offline)"]
     E --> CACHE{"Hybrid Cache Lookup\n(input_hash -> signed output_hash)"}
     CACHE -- "Cache Hit" --> P["Commit to /bomtree/pkg/ + /bomtree/objects/"]
     CACHE -- "Cache Miss" --> P1
@@ -430,7 +430,7 @@ flowchart LR
 ```
 
 ### 7.1 Phase 0: Starlark Evaluation & Multi-Arch Context
-* Evaluates `BUILD.star` and transitive dependencies in a pure, offline `starlark-go` interpreter with zero filesystem or network access.
+* Evaluates `BUILD.bt` and transitive dependencies in a pure, offline `starlark-go` interpreter with zero filesystem or network access.
 * First-class **multi-arch (`x86_64`, `aarch64`) and cross-compilation** support:
   * Every evaluation receives explicit `ctx.host` (build machine platform) and `ctx.target` (target platform) descriptors.
   * `build_deps` resolve for `ctx.host`; `runtime_deps` resolve for `ctx.target`.
@@ -475,7 +475,7 @@ https://cache.bomtree.org/
 ### 8.2 Cryptographic Verification & Multi-Builder Quorum
 * **Signed realisations (post-quantum hybrid by default):** Every `realisations/<input-hash>.json` carries **hybrid `ed25519+ml-dsa-65` signatures** over `(input_hash, outputs_map, builder_id, timestamp)`—combining classical Ed25519 with NIST FIPS 204 **ML-DSA-65**. Both halves must verify, protecting against either classical or quantum forgery (and strictly rejecting algorithm downgrades). Because Bomtree signs one small JSON realisation per package build (not per file), the ~3.3 KB ML-DSA-65 signature overhead is negligible.
 * **Algorithm-agile key prefixes:** Trust entries identify their algorithm explicitly (`ed25519+ml-dsa-65:...` default, `ml-dsa-65:...`, `ed25519:...`, and optional hash-based `slh-dsa:...` for offline root keys).
-* **Configured trust policy (`/etc/bomtree/keys.star`):**
+* **Configured trust policy (`/etc/bomtree/keys.bt`):**
   ```python
   trust_policy(
       keys = {
@@ -495,7 +495,7 @@ https://cache.bomtree.org/
 ### 9.1 Solving the "Opaque Vendor Tarball" Problem
 In Bomtree, every upstream language library is a `source` target in the same repository:
 * **Downloaded once, cached once:** If 30 packages depend on `//sources/go-mod/golang.org/x/crypto:0.28.0`, it is fetched once and stored once in `/bomtree/objects/`.
-* **Thin language bridges:** Tiny, reusable `build` helper packages (automatically wired in by `lib/go.star`, `lib/rust.star`, etc.) assemble offline toolchain registries inside the Phase 2 sandbox using symlinks (zero file copying):
+* **Thin language bridges:** Tiny, reusable `build` helper packages (automatically wired in by `lib/go.bt`, `lib/rust.bt`, etc.) assemble offline toolchain registries inside the Phase 2 sandbox using symlinks (zero file copying):
   * **Go (`bomtree-go-proxy`):** Generates a `file://` `GOPROXY` layout + `.mod`/`.zip` index from `/src/deps/go-mod/*` and sets `GOSUMDB=off`.
   * **Rust (`bomtree-cargo-vendor`):** Generates `.cargo/config.toml` pointing `[source.crates-io]` to a symlinked vendor directory and builds with `--offline`.
   * **Python / Node:** Builds an offline `--find-links` wheel/sdist directory or offline `npm` cache.
@@ -503,10 +503,10 @@ In Bomtree, every upstream language library is a `source` target in the same rep
 ### 9.2 Automated Source Package Importers
 AST-aware lockfile importers keep `sources/` up to date automatically:
 ```bash
-bomtree import go.sum         # Updates/appends version entries in sources/go-mod/<module>.star
-bomtree import Cargo.lock     # Updates/appends version entries in sources/cargo/<crate>.star
+bomtree import go.sum         # Updates/appends version entries in sources/go-mod/<module>.bt
+bomtree import Cargo.lock     # Updates/appends version entries in sources/cargo/<crate>.bt
 ```
-Importers deduplicate by `(ecosystem, name, version)`, fetch and verify hashes in Phase 1, populate `license` and `purl` metadata automatically, and format `.star` files deterministically.
+Importers deduplicate by `(ecosystem, name, version)`, fetch and verify hashes in Phase 1, populate `license` and `purl` metadata automatically, and format `.bt` files deterministically.
 
 ### 9.3 Exact SBOMs & Vulnerability Tracking
 Because compilers, C shared libraries, and every statically linked Go/Rust/JS source dependency live in **one unified DAG**:

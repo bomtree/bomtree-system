@@ -240,7 +240,7 @@ func TestCollectFactoryFromTree(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(srcDir, "usr", "share", "factory", "etc", "os-release"), []byte("ID=bomtree\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "usr", "share", "factory", "etc", "bomtree", "system.star"), []byte("system()\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "usr", "share", "factory", "etc", "bomtree", "system.bt"), []byte("system()\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	entries, outHash, err := st.IngestDir(srcDir)
@@ -266,7 +266,7 @@ func TestCollectFactoryFromTree(t *testing.T) {
 	if len(files) != 2 {
 		t.Fatalf("expected 2 factory files, got %d: %+v", len(files), files)
 	}
-	if files[0].RelPath != "bomtree/system.star" || files[1].RelPath != "os-release" {
+	if files[0].RelPath != "bomtree/system.bt" || files[1].RelPath != "os-release" {
 		t.Fatalf("unexpected factory files order: %+v", files)
 	}
 }

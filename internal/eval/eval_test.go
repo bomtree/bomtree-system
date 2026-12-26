@@ -50,15 +50,15 @@ func commitRepo(t *testing.T, files map[string]string, tag string) (dir string, 
 
 func testMainRepoFiles() map[string]string {
 	return map[string]string{
-		"REPO.star": `name = "bomtree"
+		"REPO.bt": `name = "bomtree"
 `,
-		"lib/fetch.star": `def https_tarball(url, hash, strip_prefix = ""):
+		"lib/fetch.bt": `def https_tarball(url, hash, strip_prefix = ""):
     return source_spec(handler = "https_tarball", url = url, hash = hash, strip_prefix = strip_prefix)
 
 def git(url, rev, hash):
     return source_spec(handler = "git", url = url, rev = rev, hash = hash)
 `,
-		"lib/c.star": `def c_package(name, version, src, license, aliases = None, default = False, features = None, outputs = None, build_deps = None, runtime_deps = None, configure_flags = None, build_cmd = None):
+		"lib/c.bt": `def c_package(name, version, src, license, aliases = None, default = False, features = None, outputs = None, build_deps = None, runtime_deps = None, configure_flags = None, build_cmd = None):
     def _cmd(ctx):
         flags = configure_flags(ctx) if type(configure_flags) == "function" else (configure_flags or [])
         return "./configure " + " ".join(flags) + "\nmake -j$(nproc)\nmake install DESTDIR=$OUT/out"
@@ -77,7 +77,7 @@ def git(url, rev, hash):
         build_cmd = build_cmd if build_cmd != None else _cmd,
     )
 `,
-		"lib/go.star": `def go_module_versions(name, license, versions):
+		"lib/go.bt": `def go_module_versions(name, license, versions):
     mod = name.removeprefix("go-mod/")
     for ver, src in versions.items():
         package(
@@ -103,24 +103,24 @@ def go_binary(name, version, license, src, go, runtime_deps = None, go_deps = No
         build_cmd = build_cmd,
     )
 `,
-		"pkgs/g/glibc/BUILD.star": `load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "c_package")
+		"pkgs/g/glibc/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "c_package")
 c_package(name = "glibc", version = "2.40", license = "LGPL-2.1-or-later", src = https_tarball("https://example.invalid/glibc-2.40.tar.xz", "sha256:0000000000000001"))
 `,
-		"pkgs/g/gcc/BUILD.star": `load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "c_package")
+		"pkgs/g/gcc/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "c_package")
 c_package(name = "gcc", version = "14.2.0", license = "GPL-3.0-or-later", src = https_tarball("https://example.invalid/gcc-14.2.0.tar.xz", "sha256:0000000000000002"))
 `,
-		"pkgs/o/openssl/BUILD.star": `load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "c_package")
+		"pkgs/o/openssl/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "c_package")
 c_package(name = "openssl", version = "3.3.2", aliases = {"3": "3.3.2"}, default = True, license = "Apache-2.0", src = https_tarball("https://example.invalid/openssl-3.3.2.tar.gz", "sha256:0000000000000003"), runtime_deps = ["//pkgs/g/glibc"])
 `,
-		"pkgs/l/libmaxminddb/BUILD.star": `load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "c_package")
+		"pkgs/l/libmaxminddb/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "c_package")
 c_package(name = "libmaxminddb", version = "1.11.0", license = "Apache-2.0", src = https_tarball("https://example.invalid/libmaxminddb-1.11.0.tar.gz", "sha256:0000000000000004"), runtime_deps = ["//pkgs/g/glibc"])
 `,
-		"pkgs/n/nginx/BUILD.star": `load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "c_package")
+		"pkgs/n/nginx/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "c_package")
 
 def _cfg(ctx):
     flags = ["--prefix=/usr"]
@@ -149,16 +149,16 @@ c_package(
     configure_flags = _cfg,
 )
 `,
-		"pkgs/p/python/BUILD.star": `load("//lib/fetch.star", "https_tarball")
-load("//lib/c.star", "c_package")
+		"pkgs/p/python/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+load("//lib/c.bt", "c_package")
 c_package(name = "python", version = "3.12.7", aliases = {"3.12": "3.12.7"}, default = False, license = "PSF-2.0", src = https_tarball("https://example.invalid/py-3.12.7.tar.xz", "sha256:0000000000000006"))
 c_package(name = "python", version = "3.13.0", aliases = {"3.13": "3.13.0"}, default = True, license = "PSF-2.0", src = https_tarball("https://example.invalid/py-3.13.0.tar.xz", "sha256:0000000000000007"))
 `,
-		"pkgs/g/go/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+		"pkgs/g/go/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
 package(name = "go", version = "1.23.2", aliases = {"1.23": "1.23.2"}, default = True, license = "BSD-3-Clause", src = https_tarball("https://example.invalid/go-1.23.2.tar.gz", "sha256:0000000000000008"))
 `,
-		"pkgs/c/caddy/BUILD.star": `load("//lib/fetch.star", "https_tarball")
-load("//lib/go.star", "go_binary")
+		"pkgs/c/caddy/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+load("//lib/go.bt", "go_binary")
 go_binary(
     name = "caddy",
     version = "2.8.4",
@@ -170,8 +170,8 @@ go_binary(
     build_cmd = "go build ./cmd/caddy",
 )
 `,
-		"sources/go-mod/golang.org/x/crypto.star": `load("//lib/fetch.star", "git")
-load("//lib/go.star", "go_module_versions")
+		"sources/go-mod/golang.org/x/crypto.bt": `load("//lib/fetch.bt", "git")
+load("//lib/go.bt", "go_module_versions")
 go_module_versions(
     name = "go-mod/golang.org/x/crypto",
     license = "BSD-3-Clause",
@@ -182,13 +182,13 @@ go_module_versions(
 )
 `,
 		// Broken package that must never be loaded unless requested (lazy evaluation check).
-		"pkgs/b/broken/BUILD.star": `this is invalid starlark syntax (((
+		"pkgs/b/broken/BUILD.bt": `this is invalid starlark syntax (((
 `,
 		// Cycle test packages.
-		"pkgs/c/cyc-a/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+		"pkgs/c/cyc-a/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
 package(name = "cyc-a", version = "1.0", license = "MIT", src = https_tarball("https://example.invalid/a", "sha256:000000000000000c"), runtime_deps = ["//pkgs/c/cyc-b"])
 `,
-		"pkgs/c/cyc-b/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+		"pkgs/c/cyc-b/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
 package(name = "cyc-b", version = "1.0", license = "MIT", src = https_tarball("https://example.invalid/b", "sha256:000000000000000d"), runtime_deps = ["//pkgs/c/cyc-a"])
 `,
 	}
@@ -204,7 +204,7 @@ func TestEvaluatorFeaturesAliasesCrossAndDeterminism(t *testing.T) {
 	host, _ := ParseArch("x86_64")
 	aarch64, _ := ParseArch("aarch64")
 
-	// 1. Caddy + source_deps + lazy evaluation (broken/BUILD.star never touched)
+	// 1. Caddy + source_deps + lazy evaluation (broken/BUILD.bt never touched)
 	e1 := NewEvaluator(mgr, host, host, nil, nil)
 	g1, err := e1.EvalRefs(ctx, []string{"bomtree@v0.1.0@" + mainSHA[:7] + "#caddy"})
 	if err != nil {
@@ -295,7 +295,7 @@ func TestOverrideAcrossRepos(t *testing.T) {
 	ctx := context.Background()
 	mainDir, _ := commitRepo(t, testMainRepoFiles(), "v0.1.0")
 	acmeFiles := map[string]string{
-		"pkgs/o/openssl-fips/BUILD.star": `package(
+		"pkgs/o/openssl-fips/BUILD.bt": `package(
     name = "openssl-fips",
     version = "3.3.2-fips",
     aliases = {"3": "3.3.2-fips"},
@@ -381,7 +381,7 @@ shell(
     env = {"CGO_ENABLED": "0"},
 )
 `)
-	cfg, err := EvalWorkspaceSource("bomtree.star", src)
+	cfg, err := EvalWorkspaceSource("bomtree.bt", src)
 	if err != nil {
 		t.Fatalf("EvalWorkspaceSource error: %v", err)
 	}

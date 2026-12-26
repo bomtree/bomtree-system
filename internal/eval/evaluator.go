@@ -575,10 +575,10 @@ func (e *Evaluator) loadModule(rr repo.ResolvedRepo, module string, loading map[
 		},
 	}
 
-	// Provide package() in loaded .star helper modules? No: macros receive/call package
-	// via module globals passed from BUILD.star, OR Starlark resolves builtins in the
+	// Provide package() in loaded .bt helper modules? No: macros receive/call package
+	// via module globals passed from BUILD.bt, OR Starlark resolves builtins in the
 	// module where the function is defined. Expose package? Wait: in starlark-go, a
-	// macro defined in //lib/go.star calling package(...) sees //lib/go.star's predeclared
+	// macro defined in //lib/go.bt calling package(...) sees //lib/go.bt's predeclared
 	// globals — NOT the caller's. So we must pass a thread-local package hook via Load?
 	// Even cleaner: store the active recorder on the calling thread via thread.Local().
 	predeclared := baseBuiltins()

@@ -22,4 +22,4 @@ if [ -z "$BOMTREE_BIN" ]; then
     fi
 fi
 
-exec "$BOMTREE_BIN" bootstrap --stages-file "$SCRIPT_DIR/stages.star" "$@"
+exec "$BOMTREE_BIN" bootstrap --stages-file "$SCRIPT_DIR/stages.bt" "$@"

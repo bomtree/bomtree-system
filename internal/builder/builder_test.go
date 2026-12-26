@@ -114,7 +114,7 @@ func TestEndToEndBuildCacheEarlyCutoffAndRpathCoexistence(t *testing.T) {
 
 	makeRepo := func(comment string) string {
 		files := map[string]string{
-			"sources/data/banner.star": `package(
+			"sources/data/banner.bt": `package(
     name = "data/banner",
     version = "1.0.0",
     kind = "source",
@@ -122,7 +122,7 @@ func TestEndToEndBuildCacheEarlyCutoffAndRpathCoexistence(t *testing.T) {
     src = source_spec(handler = "https", url = "` + srv.URL + `/banner.txt", hash = "` + bannerHash + `"),
 )
 `,
-			"pkgs/l/libmath/BUILD.star": `def _cmd(ctx):
+			"pkgs/l/libmath/BUILD.bt": `def _cmd(ctx):
     flag = "-DUSE_V2" if ctx.features.v2 else ""
     return "\n".join([
         "` + comment + `",
@@ -145,7 +145,7 @@ package(
     build_cmd = _cmd,
 )
 `,
-			"pkgs/c/calc-a/BUILD.star": `package(
+			"pkgs/c/calc-a/BUILD.bt": `package(
     name = "calc-a",
     version = "1.0.0",
     license = "MIT",
@@ -161,7 +161,7 @@ gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/calc-a" -lmath
 """,
 )
 `,
-			"pkgs/c/calc-b/BUILD.star": `package(
+			"pkgs/c/calc-b/BUILD.bt": `package(
     name = "calc-b",
     version = "1.0.0",
     license = "MIT",

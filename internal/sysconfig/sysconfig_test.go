@@ -11,7 +11,7 @@ import (
 
 func TestAddAndRemovePackagesPreservesConfig(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "system.star")
+	path := filepath.Join(dir, "system.bt")
 	orig := `repos = {
     "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "v0.1.0@abcdef0"),
     "acme": repo(url = "https://git.acme.internal/pkgs", rev = "1234567"),
@@ -79,7 +79,7 @@ system(
 }
 
 func TestAddPackagesInitializesMissingFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "etc", "bomtree", "system.star")
+	path := filepath.Join(t.TempDir(), "etc", "bomtree", "system.bt")
 	added, updated, err := AddPackages(path, []string{"bomtree#go:1.23"})
 	if err != nil {
 		t.Fatalf("AddPackages on missing file: %v", err)

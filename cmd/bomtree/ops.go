@@ -19,8 +19,8 @@ func siblingLockPath(wsFile, explicitLock string) string {
 		return explicitLock
 	}
 	ext := filepath.Ext(wsFile)
-	if ext == ".star" {
-		return strings.TrimSuffix(wsFile, ".star") + ".lock"
+	if ext == ".bt" {
+		return strings.TrimSuffix(wsFile, ".bt") + ".lock"
 	}
 	return wsFile + ".lock"
 }
@@ -81,15 +81,15 @@ func lockWorkspaceSystem(ctx context.Context, storeDir, wsFile, lockOut, targetA
 
 func cmdInstall(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
-	wsFile := fs.String("f", "/etc/bomtree/system.star", "path to system.star manifest")
+	wsFile := fs.String("f", "/etc/bomtree/system.bt", "path to system.bt manifest")
 	lockPath := fs.String("lock", "", "path to system.lock output (defaults to sibling of -f)")
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	etcDir := fs.String("etc", "/etc", "path to mutable /etc directory")
 	varLibDir := fs.String("var-lib", "/var/lib/bomtree", "path to /var/lib/bomtree directory")
 	bootDir := fs.String("boot", "/boot", "path to ESP/systemd-boot directory (empty to skip)")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	dryRun := fs.Bool("dry-run", false, "print updated system.star without writing or applying")
-	skipApply := fs.Bool("no-apply", false, "update system.star and lockfile without activating a new generation")
+	dryRun := fs.Bool("dry-run", false, "print updated system.bt without writing or applying")
+	skipApply := fs.Bool("no-apply", false, "update system.bt and lockfile without activating a new generation")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -135,15 +135,15 @@ func cmdInstall(ctx context.Context, args []string) error {
 
 func cmdRemove(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("remove", flag.ContinueOnError)
-	wsFile := fs.String("f", "/etc/bomtree/system.star", "path to system.star manifest")
+	wsFile := fs.String("f", "/etc/bomtree/system.bt", "path to system.bt manifest")
 	lockPath := fs.String("lock", "", "path to system.lock output (defaults to sibling of -f)")
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	etcDir := fs.String("etc", "/etc", "path to mutable /etc directory")
 	varLibDir := fs.String("var-lib", "/var/lib/bomtree", "path to /var/lib/bomtree directory")
 	bootDir := fs.String("boot", "/boot", "path to ESP/systemd-boot directory (empty to skip)")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	dryRun := fs.Bool("dry-run", false, "print updated system.star without writing or applying")
-	skipApply := fs.Bool("no-apply", false, "update system.star and lockfile without activating a new generation")
+	dryRun := fs.Bool("dry-run", false, "print updated system.bt without writing or applying")
+	skipApply := fs.Bool("no-apply", false, "update system.bt and lockfile without activating a new generation")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -179,7 +179,7 @@ func cmdRemove(ctx context.Context, args []string) error {
 	// If no packages remain, skip apply cleanly (previous generation remains active for rollback).
 	ws, err := eval.EvalWorkspace(*wsFile)
 	if err == nil && (ws.System == nil || len(ws.System.Packages) == 0) {
-		fmt.Println("No system packages remain in system.star; skipped activation (previous generation kept).")
+		fmt.Println("No system packages remain in system.bt; skipped activation (previous generation kept).")
 		return nil
 	}
 	return cmdApply(ctx, []string{
@@ -194,7 +194,7 @@ func cmdRemove(ctx context.Context, args []string) error {
 
 func cmdUpgrade(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
-	wsFile := fs.String("f", "/etc/bomtree/system.star", "path to system.star manifest")
+	wsFile := fs.String("f", "/etc/bomtree/system.bt", "path to system.bt manifest")
 	lockPath := fs.String("lock", "", "path to system.lock output (defaults to sibling of -f)")
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	etcDir := fs.String("etc", "/etc", "path to mutable /etc directory")

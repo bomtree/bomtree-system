@@ -59,7 +59,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestLoadStagesConfig(t *testing.T) {
-	stagesPath := filepath.Join("..", "..", "bootstrap", "stages.star")
+	stagesPath := filepath.Join("..", "..", "bootstrap", "stages.bt")
 	cfg, err := LoadStagesConfig(stagesPath)
 	if err != nil {
 		t.Fatalf("LoadStagesConfig(%s): %v", stagesPath, err)
@@ -67,7 +67,7 @@ func TestLoadStagesConfig(t *testing.T) {
 	for _, arch := range []string{"x86_64", "aarch64"} {
 		ac, ok := cfg.Architectures[arch]
 		if !ok {
-			t.Fatalf("missing arch %q in stages.star", arch)
+			t.Fatalf("missing arch %q in stages.bt", arch)
 		}
 		if len(ac.Stage0Packages) == 0 || len(ac.Stage2Packages) == 0 || len(ac.Stage3Packages) == 0 {
 			t.Fatalf("empty stage packages for %q: %+v", arch, ac)
@@ -162,11 +162,11 @@ func TestRunGraphEndToEnd(t *testing.T) {
 	// Create a tiny local Git Starlark package repo with a deterministic tool package.
 	repoDir := t.TempDir()
 	files := map[string]string{
-		"REPO.star": `repo_meta(name = "mini", schema_version = 1, platforms = ["x86_64", "aarch64"])` + "\n",
-		"lib/fetch.star": `def https_tarball(url, hash):
+		"REPO.bt": `repo_meta(name = "mini", schema_version = 1, platforms = ["x86_64", "aarch64"])` + "\n",
+		"lib/fetch.bt": `def https_tarball(url, hash):
     return source_spec(handler = "https_tarball", url = url, hash = hash)
 `,
-		"pkgs/m/minitool/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+		"pkgs/m/minitool/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
 
 package(
     name = "minitool",
@@ -211,7 +211,7 @@ EOF
 """,
 )
 `,
-		"pkgs/m/minitool-s1/BUILD.star": `load("//lib/fetch.star", "https_tarball")
+		"pkgs/m/minitool-s1/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
 
 package(
     name = "minitool-s1",

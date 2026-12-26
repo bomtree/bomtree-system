@@ -146,20 +146,20 @@ func TestParseLabelAndFilePath(t *testing.T) {
 			label:    "//pkgs/g/go:1.23",
 			wantPkg:  "go",
 			wantVer:  "1.23",
-			wantFile: "pkgs/g/go/BUILD.star",
+			wantFile: "pkgs/g/go/BUILD.bt",
 		},
 		{
 			label:    "//pkgs/n/nginx:1.27[http3,-geoip]",
 			wantPkg:  "nginx",
 			wantVer:  "1.27",
-			wantFile: "pkgs/n/nginx/BUILD.star",
+			wantFile: "pkgs/n/nginx/BUILD.bt",
 			wantFeat: []FeatureMod{{Name: "http3", Enabled: true}, {Name: "geoip", Enabled: false}},
 		},
 		{
 			label:    "//sources/go-mod/golang.org/x/crypto:0.28.0",
 			wantPkg:  "go-mod/golang.org/x/crypto",
 			wantVer:  "0.28.0",
-			wantFile: "sources/go-mod/golang.org/x/crypto.star",
+			wantFile: "sources/go-mod/golang.org/x/crypto.bt",
 		},
 	}
 

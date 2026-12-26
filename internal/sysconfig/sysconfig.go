@@ -15,7 +15,7 @@ import (
 )
 
 const defaultSystemStar = `repos = {
-    "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "v0.1.0"),
+    "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "main"),
 }
 
 system(
@@ -31,7 +31,7 @@ var fileOpts = &syntax.FileOptions{
 	TopLevelControl: true,
 }
 
-// AddPackages parses system.star at path (initializing a default template if missing),
+// AddPackages parses system.bt at path (initializing a default template if missing),
 // appends any new refs not already present in system(packages = [...]), validates the
 // updated Starlark file with eval.EvalWorkspaceSource, and returns the new bytes.
 func AddPackages(path string, refs []string) (added []string, updated []byte, err error) {
@@ -86,7 +86,7 @@ func RemovePackages(path string, queries []string) (removed []string, updated []
 	})
 }
 
-// WriteAtomic writes updated system.star bytes atomically.
+// WriteAtomic writes updated system.bt bytes atomically.
 func WriteAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

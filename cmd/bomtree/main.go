@@ -144,10 +144,10 @@ Commands:
   build [flags] <ref>...           Run 2-phase hermetic build for package closure
   shell [flags] [ref]...           Launch an isolated Bomtree shell
   run [flags] <ref> -- <cmd>...    Run a command in a package's isolated namespace
-  install [flags] <ref>...         Add package(s) to system.star, lock & apply
-  remove [flags] <pkg>...          Remove package(s) from system.star, lock & apply
-  upgrade [flags]                  Re-evaluate system.star, update lock & apply
-  apply [flags]                    Evaluate system.star, build closure & activate new generation
+  install [flags] <ref>...         Add package(s) to system.bt, lock & apply
+  remove [flags] <pkg>...          Remove package(s) from system.bt, lock & apply
+  upgrade [flags]                  Re-evaluate system.bt, update lock & apply
+  apply [flags]                    Evaluate system.bt, build closure & activate new generation
   rollback [flags] [<gen-id>]      Switch active generation & systemd-boot default back
   generations [flags]              List OS generations in /bomtree/generations
   etc <diff|merge|snapshots>       Inspect/3-way-merge /etc factory defaults & snapshots
@@ -159,7 +159,7 @@ Commands:
   sbom [flags] [<ref>...|--system] Export exact SPDX 3.0 or CycloneDX 1.6 SBOM JSON
   import [flags] <lockfile>        Import go.sum or Cargo.lock into sources/ via AST merge
   store ls [--store DIR]           List cached src, pkg, and realisations in /bomtree
-  lock [flags]                     Evaluate bomtree.star and write bomtree.lock
+  lock [flags]                     Evaluate bomtree.bt and write bomtree.lock
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>
   why [flags] <pkg[:ver]>          Query reverse dependencies from a lockfile
   audit [flags] [<pkg[:ver]>...]   Check advisories/packages & trace impacted roots`)
@@ -180,14 +180,14 @@ func cmdEval(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.star)")
+	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.bt)")
 	tree := fs.Bool("tree", false, "print human-readable dependency DAG instead of JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	refs := fs.Args()
 	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree eval [--store DIR] [--target ARCH] [-f bomtree.star] [--tree] <ref>...")
+		return fmt.Errorf("usage: bomtree eval [--store DIR] [--target ARCH] [-f bomtree.bt] [--tree] <ref>...")
 	}
 
 	host := eval.HostPlatform()
@@ -238,7 +238,7 @@ func cmdLock(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("lock", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "bomtree.star", "path to workspace Starlark file")
+	wsFile := fs.String("f", "bomtree.bt", "path to workspace Starlark file")
 	outFile := fs.String("o", "bomtree.lock", "path to output lockfile")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -310,7 +310,7 @@ func cmdLock(ctx context.Context, args []string) error {
 func cmdPin(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("pin", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
-	wsFile := fs.String("f", "bomtree.star", "path to workspace Starlark file")
+	wsFile := fs.String("f", "bomtree.bt", "path to workspace Starlark file")
 	write := fs.Bool("write", false, "rewrite the workspace file in place")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -439,13 +439,13 @@ func cmdFetch(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.star)")
+	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.bt)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	refs := fs.Args()
 	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree fetch [--store DIR] [--target ARCH] [-f bomtree.star] <ref>...")
+		return fmt.Errorf("usage: bomtree fetch [--store DIR] [--target ARCH] [-f bomtree.bt] <ref>...")
 	}
 
 	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
@@ -479,9 +479,9 @@ func cmdBuild(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.star)")
+	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.bt)")
 	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://)")
-	keysFile := fs.String("keys", "", "path to keys.star trust policy (required with --cache)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	extraUsr := fs.String("extra-usr", "", "optional prebuilt /usr dir overlaid underneath dep outputs (pure native builds)")
@@ -491,14 +491,14 @@ func cmdBuild(ctx context.Context, args []string) error {
 	}
 	refs := fs.Args()
 	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--cache URL --keys keys.star] [--host-toolchain] [--host-pkgs LIST] [--extra-usr DIR] [--json] <ref>...")
+		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.bt] [--cache URL --keys keys.bt] [--host-toolchain] [--host-pkgs LIST] [--extra-usr DIR] [--json] <ref>...")
 	}
 
 	var remote *cache.Client
 	var policy *cache.TrustPolicy
 	if *cacheURL != "" {
 		if *keysFile == "" {
-			return fmt.Errorf("--keys <keys.star> is required when --cache is specified")
+			return fmt.Errorf("--keys <keys.bt> is required when --cache is specified")
 		}
 		var err error
 		remote, err = cache.NewClient(*cacheURL)
@@ -639,7 +639,7 @@ func buildClosureHelper(
 		}
 	}
 
-	// Optional personal user-tools overlay (~/.config/bomtree/shell.star) — never touches bomtree.lock.
+	// Optional personal user-tools overlay (~/.config/bomtree/shell.bt) — never touches bomtree.lock.
 	if withUserTools {
 		ut, utErr := shell.LoadUserTools(userToolsFile)
 		if utErr != nil {
@@ -762,9 +762,9 @@ func cmdShell(ctx context.Context, args []string) error {
 	runDir := fs.String("run-dir", defaultRunDir(), "path to Bomtree runtime directory")
 	socketPath := fs.String("socket", daemon.DefaultSocketPath, "path to bomtreed Unix socket")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.star if no refs given)")
-	shellName := fs.String("name", "dev", "shell name in bomtree.star")
-	withUserTools := fs.Bool("with-user-tools", false, "layer personal CLI tools from ~/.config/bomtree/shell.star")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if no refs given)")
+	shellName := fs.String("name", "dev", "shell name in bomtree.bt")
+	withUserTools := fs.Bool("with-user-tools", false, "layer personal CLI tools from ~/.config/bomtree/shell.bt")
 	userToolsFile := fs.String("user-tools", "", "explicit path to user tools Starlark file")
 	pinName := fs.String("pin", "", "persist closure as a GC root pin under this name")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox/shell /usr")
@@ -774,8 +774,8 @@ func cmdShell(ctx context.Context, args []string) error {
 	refs := fs.Args()
 	effectiveWS := *wsFile
 	if effectiveWS == "" && len(refs) == 0 {
-		if _, err := os.Stat("bomtree.star"); err == nil {
-			effectiveWS = "bomtree.star"
+		if _, err := os.Stat("bomtree.bt"); err == nil {
+			effectiveWS = "bomtree.bt"
 		}
 	}
 
@@ -941,7 +941,7 @@ func cmdCache(ctx context.Context, args []string) error {
 		storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 		signKeyPath := fs.String("sign-key", "", "optional path to private signing key file")
 		builderID := fs.String("builder-id", "local", "builder identifier recorded in signature")
-		keyID := fs.String("key-id", "local", "key identifier matching keys.star")
+		keyID := fs.String("key-id", "local", "key identifier matching keys.bt")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -973,13 +973,13 @@ func cmdCache(ctx context.Context, args []string) error {
 	case "pull":
 		fs := flag.NewFlagSet("cache pull", flag.ContinueOnError)
 		cacheURL := fs.String("cache", "", "remote cache URL (file://, http(s)://, s3://)")
-		keysFile := fs.String("keys", "", "path to keys.star trust policy")
+		keysFile := fs.String("keys", "", "path to keys.bt trust policy")
 		storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if *cacheURL == "" || *keysFile == "" || fs.NArg() != 1 {
-			return fmt.Errorf("usage: bomtree cache pull --cache <url> --keys <keys.star> [--store DIR] <input-hash>")
+			return fmt.Errorf("usage: bomtree cache pull --cache <url> --keys <keys.bt> [--store DIR] <input-hash>")
 		}
 		client, err := cache.NewClient(*cacheURL)
 		if err != nil {
@@ -1007,7 +1007,7 @@ func cmdSBOM(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sbom", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (defaults to /etc/bomtree/system.star with --system)")
+	wsFile := fs.String("f", "", "optional workspace Starlark file (defaults to /etc/bomtree/system.bt with --system)")
 	lockPath := fs.String("lock", "", "optional lockfile path (used with --system or when no refs given)")
 	systemMode := fs.Bool("system", false, "export SBOM for the declared system closure")
 	format := fs.String("format", "spdx", "output format (spdx or cyclonedx)")
@@ -1034,7 +1034,7 @@ func cmdSBOM(ctx context.Context, args []string) error {
 		if g == nil {
 			effectiveWS := *wsFile
 			if effectiveWS == "" {
-				effectiveWS = "/etc/bomtree/system.star"
+				effectiveWS = "/etc/bomtree/system.bt"
 			}
 			ws, evalErr := eval.EvalWorkspace(effectiveWS)
 			if evalErr != nil {
@@ -1050,7 +1050,7 @@ func cmdSBOM(ctx context.Context, args []string) error {
 		}
 	} else {
 		if len(refs) == 0 {
-			return fmt.Errorf("usage: bomtree sbom [--store DIR] [--target ARCH] [-f bomtree.star] [--system] [--lock FILE] [--format spdx|cyclonedx] [-o FILE] [<ref>...]")
+			return fmt.Errorf("usage: bomtree sbom [--store DIR] [--target ARCH] [-f bomtree.bt] [--system] [--lock FILE] [--format spdx|cyclonedx] [-o FILE] [<ref>...]")
 		}
 		g, err = evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
 		if err != nil {

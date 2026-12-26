@@ -11,7 +11,7 @@ import (
 )
 
 // TrustPolicy defines the trusted builder public keys and required signature quorum
-// loaded from /etc/bomtree/keys.star (or an explicit --keys file).
+// loaded from /etc/bomtree/keys.bt (or an explicit --keys file).
 type TrustPolicy struct {
 	Keys   map[string]*store.Verifier
 	Quorum int
@@ -24,7 +24,7 @@ var pureFileOptions = &syntax.FileOptions{
 	TopLevelControl: true,
 }
 
-// EvalTrustPolicy reads and evaluates a keys.star trust policy file.
+// EvalTrustPolicy reads and evaluates a keys.bt trust policy file.
 func EvalTrustPolicy(path string) (*TrustPolicy, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -33,7 +33,7 @@ func EvalTrustPolicy(path string) (*TrustPolicy, error) {
 	return EvalTrustPolicySource(path, data)
 }
 
-// EvalTrustPolicySource evaluates keys.star Starlark source bytes via pure starlark-go.
+// EvalTrustPolicySource evaluates keys.bt Starlark source bytes via pure starlark-go.
 func EvalTrustPolicySource(filename string, src []byte) (*TrustPolicy, error) {
 	var policy *TrustPolicy
 

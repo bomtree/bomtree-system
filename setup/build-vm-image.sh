@@ -159,9 +159,9 @@ passwd: files
 group:  files
 hosts:  files
 EOF
-cat > "${USR_SRC}/usr/share/factory/etc/bomtree/system.star" <<'EOF'
+cat > "${USR_SRC}/usr/share/factory/etc/bomtree/system.bt" <<'EOF'
 repos = {
-    "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "v0.1.0"),
+    "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "main"),
 }
 
 system(

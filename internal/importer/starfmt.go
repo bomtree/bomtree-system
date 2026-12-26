@@ -11,7 +11,7 @@ import (
 	"go.starlark.net/syntax"
 )
 
-// VersionSpec represents a single source version entry inside a .star file.
+// VersionSpec represents a single source version entry inside a .bt file.
 type VersionSpec struct {
 	Handler     string
 	URL         string
@@ -20,9 +20,9 @@ type VersionSpec struct {
 	StripPrefix string
 }
 
-// SourceFile represents the canonical AST-parsed content of a multi-version source .star file.
+// SourceFile represents the canonical AST-parsed content of a multi-version source .bt file.
 type SourceFile struct {
-	HelperModule string // e.g. "//lib/go.star" or "//lib/rust.star"
+	HelperModule string // e.g. "//lib/go.bt" or "//lib/rust.bt"
 	HelperFunc   string // e.g. "go_module_versions" or "crate_versions"
 	Name         string
 	License      string
@@ -36,7 +36,7 @@ var starOpts = &syntax.FileOptions{
 	TopLevelControl: true,
 }
 
-// MergeAndWriteSourceFile parses any existing .star file at dst using go.starlark.net/syntax
+// MergeAndWriteSourceFile parses any existing .bt file at dst using go.starlark.net/syntax
 // so manually curated licenses and existing versions are preserved, merges incoming versions,
 // validates the formatted Starlark output parses cleanly, and writes it atomically.
 func MergeAndWriteSourceFile(dst string, incoming SourceFile) (added, preserved int, err error) {
@@ -208,7 +208,7 @@ func parseVersionCall(expr syntax.Expr) (VersionSpec, error) {
 			posArgs = append(posArgs, s)
 		}
 	}
-	// Map positional args matching lib/fetch.star signatures.
+	// Map positional args matching lib/fetch.bt signatures.
 	switch spec.Handler {
 	case "https", "oci":
 		if spec.URL == "" && len(posArgs) >= 1 {
@@ -271,7 +271,7 @@ func formatSourceFile(sf SourceFile) string {
 
 	var b strings.Builder
 	if len(handlers) > 0 {
-		fmt.Fprintf(&b, "load(\"//lib/fetch.star\", %s)\n", strings.Join(handlers, ", "))
+		fmt.Fprintf(&b, "load(\"//lib/fetch.bt\", %s)\n", strings.Join(handlers, ", "))
 	}
 	fmt.Fprintf(&b, "load(%s, %s)\n\n", strconv.Quote(sf.HelperModule), strconv.Quote(sf.HelperFunc))
 	fmt.Fprintf(&b, "%s(\n", sf.HelperFunc)

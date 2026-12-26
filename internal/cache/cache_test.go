@@ -71,14 +71,14 @@ func TestEvalTrustPolicySource(t *testing.T) {
     quorum = 2,
 )
 `)
-	pol, err := EvalTrustPolicySource("keys.star", src)
+	pol, err := EvalTrustPolicySource("keys.bt", src)
 	if err != nil {
 		t.Fatalf("EvalTrustPolicySource: %v", err)
 	}
 	if pol.Quorum != 2 || len(pol.Keys) != 2 {
 		t.Fatalf("unexpected trust policy: %+v", pol)
 	}
-	if _, err := EvalTrustPolicySource("bad.star", []byte(`trust_policy(keys = {"a": "bogus:123"}, quorum = 1)`)); err == nil {
+	if _, err := EvalTrustPolicySource("bad.bt", []byte(`trust_policy(keys = {"a": "bogus:123"}, quorum = 1)`)); err == nil {
 		t.Fatal("expected error for invalid key prefix")
 	}
 }

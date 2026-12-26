@@ -12,7 +12,7 @@ import (
 	"github.com/bomtree/bomtree-system/internal/ref"
 )
 
-// RepoDecl represents a repository declaration from repos = { ... } in bomtree.star.
+// RepoDecl represents a repository declaration from repos = { ... } in bomtree.bt.
 type RepoDecl struct {
 	Alias        string `json:"alias"`
 	URL          string `json:"url"`
@@ -20,21 +20,21 @@ type RepoDecl struct {
 	CommitPrefix string `json:"commit_prefix,omitempty"`
 }
 
-// ShellDecl represents a shell(...) declaration in bomtree.star.
+// ShellDecl represents a shell(...) declaration in bomtree.bt.
 type ShellDecl struct {
 	Name     string            `json:"name"`
 	Packages []string          `json:"packages"`
 	Env      map[string]string `json:"env,omitempty"`
 }
 
-// SystemDecl represents a system(...) declaration in system.star.
+// SystemDecl represents a system(...) declaration in system.bt.
 type SystemDecl struct {
 	Packages []string          `json:"packages"`
 	Profile  string            `json:"profile,omitempty"`
 	Env      map[string]string `json:"env,omitempty"`
 }
 
-// WorkspaceConfig holds the evaluated contents of bomtree.star or system.star.
+// WorkspaceConfig holds the evaluated contents of bomtree.bt or system.bt.
 type WorkspaceConfig struct {
 	Repos     map[string]RepoDecl
 	Overrides []OverrideRule
@@ -49,7 +49,7 @@ var pureFileOptions = &syntax.FileOptions{
 	TopLevelControl: true,
 }
 
-// EvalWorkspace evaluates a bomtree.star / system.star / repos.star file using pure starlark-go.
+// EvalWorkspace evaluates a bomtree.bt / system.bt / repos.bt file using pure starlark-go.
 func EvalWorkspace(path string) (*WorkspaceConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

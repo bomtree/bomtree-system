@@ -20,7 +20,7 @@ func evalLocalCaddy(t *testing.T) *eval.Graph {
 	})
 	host, _ := eval.ParseArch("x86_64")
 	ev := eval.NewEvaluator(mgr, host, host, nil, nil)
-	g, err := ev.EvalRefs(ctx, []string{"bomtree@v0.1.0#caddy"})
+	g, err := ev.EvalRefs(ctx, []string{"bomtree@main#caddy"})
 	if err != nil {
 		t.Fatalf("EvalRefs caddy: %v", err)
 	}

@@ -28,9 +28,9 @@ func seedHelperRepo(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	copyFile("/home/antigravity/bomtree/bomtree/lib/fetch.star", "lib/fetch.star")
-	copyFile("/home/antigravity/bomtree/bomtree/lib/go.star", "lib/go.star")
-	copyFile("/home/antigravity/bomtree/bomtree/lib/rust.star", "lib/rust.star")
+	copyFile("/home/antigravity/bomtree/bomtree/lib/fetch.bt", "lib/fetch.bt")
+	copyFile("/home/antigravity/bomtree/bomtree/lib/go.bt", "lib/go.bt")
+	copyFile("/home/antigravity/bomtree/bomtree/lib/rust.bt", "lib/rust.bt")
 	return dir
 }
 
@@ -92,8 +92,8 @@ github.com/Azure/demo v1.0.0/go.mod h1:def=
 		t.Fatalf("unexpected report 1: %+v", rep1)
 	}
 
-	// Curate license manually in the generated .star file.
-	starPath := filepath.Join(repoDir, "sources/go-mod/github.com/Azure/demo.star")
+	// Curate license manually in the generated .bt file.
+	starPath := filepath.Join(repoDir, "sources/go-mod/github.com/Azure/demo.bt")
 	raw, err := os.ReadFile(starPath)
 	if err != nil {
 		t.Fatal(err)

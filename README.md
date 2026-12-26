@@ -10,7 +10,7 @@ Package recipes live in the companion repository [`bomtree/bomtree`](https://git
 - `cmd/bomtreed/` — privileged `bomtreed` daemon (Unix socket `/run/bomtree/bomtreed.sock`, shared `/bomtree` store, composefs `.cfs` mounting)
 - `install/` — installers and uninstaller for running Bomtree on existing Linux distros (root daemon or rootless user mode)
 - `setup/` — unprivileged VM disk image builder (`build-vm-image.sh`), QEMU runner (`run-qemu.sh`), and bare-metal disk installer (`install-os.sh`)
-- `bootstrap/` — Stage 0 → Stage 3 native self-hosting bootstrap configuration (`stages.star`, `bootstrap.sh`)
+- `bootstrap/` — Stage 0 → Stage 3 native self-hosting bootstrap configuration (`stages.bt`, `bootstrap.sh`)
 - `internal/` — Starlark evaluator, Phase 1 fetchers (`https`, `https_tarball`, `git`, `oci`), Phase 2 Linux namespace + seccomp + RPATH sandbox, offline Go/Cargo bridges, EROFS/composefs compiler, `/etc` factory merge, generations, binary cache with hybrid PQ signatures (`ed25519+ml-dsa-65`), and SBOM/lockfile tooling
 
 ## Building from Source
@@ -84,7 +84,7 @@ bomtree shell --host-toolchain bomtree#bash bomtree#gcc
 # Persist the shell closure as a GC root pin so `bomtree gc` keeps it
 bomtree shell --pin my-dev bomtree#bash bomtree#python:3.13
 
-# Layer personal CLI tools from ~/.config/bomtree/shell.star
+# Layer personal CLI tools from ~/.config/bomtree/shell.bt
 bomtree shell --with-user-tools
 
 # Run a single command inside a package's isolated namespace
@@ -93,9 +93,9 @@ bomtree run bomtree#nginx -- nginx -V
 
 Key flags on `shell` / `run`: `--store DIR` (defaults to `$BOMTREE_STORE`, `/bomtree` if present, else `~/.local/share/bomtree`), `--run-dir DIR`, `--socket PATH`, `--target ARCH`, `-f FILE`, `--host-toolchain`.
 
-### Project Workspace (`bomtree.star` + `bomtree.lock`)
+### Project Workspace (`bomtree.bt` + `bomtree.lock`)
 
-Create a `bomtree.star` in your project root:
+Create a `bomtree.bt` in your project root:
 
 ```starlark
 repos = {
@@ -122,12 +122,12 @@ Optional top-level `override(target = ..., replacement = ...)` rules can also be
 
 ```bash
 # Pin bare tags in repos = {...} to <tag>@<7-char-sha>
-bomtree pin -f bomtree.star
+bomtree pin -f bomtree.bt
 
 # Resolve repos and write bomtree.lock
-bomtree lock -f bomtree.star -o bomtree.lock
+bomtree lock -f bomtree.bt -o bomtree.lock
 
-# Enter the declared shell (defaults to ./bomtree.star and -name dev)
+# Enter the declared shell (defaults to ./bomtree.bt and -name dev)
 bomtree shell
 bomtree shell -name dev
 
@@ -138,14 +138,14 @@ bomtree sbom --format spdx bomtree#nginx
 bomtree gc --dry-run
 ```
 
-## System / OS Management (`/etc/bomtree/system.star`)
+## System / OS Management (`/etc/bomtree/system.bt`)
 
-On a Bomtree Linux system (or against custom `--store` / `--etc` / `--var-lib` / `--boot` paths), declare the OS closure in `/etc/bomtree/system.star` using `system(packages = [...], profile = "workstation", env = {...})`:
+On a Bomtree Linux system (or against custom `--store` / `--etc` / `--var-lib` / `--boot` paths), declare the OS closure in `/etc/bomtree/system.bt` using `system(packages = [...], profile = "workstation", env = {...})`:
 
 ```bash
-bomtree install bomtree#nginx              # Add package(s) to system.star, lock & apply
-bomtree remove nginx                       # Remove package(s) from system.star, lock & apply
-bomtree upgrade                            # Re-evaluate system.star, update lock & apply
+bomtree install bomtree#nginx              # Add package(s) to system.bt, lock & apply
+bomtree remove nginx                       # Remove package(s) from system.bt, lock & apply
+bomtree upgrade                            # Re-evaluate system.bt, update lock & apply
 bomtree apply                              # Build closure & activate a new generation
 bomtree generations                        # List OS generations in /bomtree/generations
 bomtree rollback --with-etc <gen-id>       # Roll back active generation (and /etc snapshot)
@@ -215,7 +215,7 @@ Pass `--yes` to skip the interactive confirmation prompt.
 `bomtree bootstrap` drives a 4-stage from-scratch build (`stage0-host-seed` with host `/usr`, then `stage1-initial-native`, `stage2-self-hosted`, and `stage3-verify` with **zero host `/usr`**), asserts bit-identical `Stage 2 == Stage 3` output hashes, and signs verified realisations with hybrid post-quantum signatures (`ed25519+ml-dsa-65`):
 
 ```bash
-# Print the bootstrap plan from bootstrap/stages.star
+# Print the bootstrap plan from bootstrap/stages.bt
 bomtree bootstrap --arch x86_64
 
 # Run the fast self-contained static C mini-toolchain verification

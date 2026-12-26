@@ -326,18 +326,18 @@ func runShellInit(cfg LaunchConfig) (int, error) {
 	return 0, nil
 }
 
-// DefaultUserToolsPath returns ~/.config/bomtree/shell.star.
+// DefaultUserToolsPath returns ~/.config/bomtree/shell.bt.
 func DefaultUserToolsPath() string {
 	if cfgDir, err := os.UserConfigDir(); err == nil {
-		return filepath.Join(cfgDir, "bomtree", "shell.star")
+		return filepath.Join(cfgDir, "bomtree", "shell.bt")
 	}
 	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".config", "bomtree", "shell.star")
+		return filepath.Join(home, ".config", "bomtree", "shell.bt")
 	}
 	return ""
 }
 
-// LoadUserTools evaluates a personal user-tools overlay Starlark file (e.g. ~/.config/bomtree/shell.star).
+// LoadUserTools evaluates a personal user-tools overlay Starlark file (e.g. ~/.config/bomtree/shell.bt).
 func LoadUserTools(path string) (*eval.WorkspaceConfig, error) {
 	if path == "" {
 		path = DefaultUserToolsPath()

@@ -34,7 +34,7 @@ type ImportReport struct {
 
 // ImportGoSum parses a go.sum file, downloads each deduplicated module zip from
 // GoProxyURL (escaping uppercase module letters as !lower), hashes it with SHA-256,
-// and AST-merges entries into <RepoDir>/sources/go-mod/<module>.star.
+// and AST-merges entries into <RepoDir>/sources/go-mod/<module>.bt.
 func ImportGoSum(ctx context.Context, path string, opts GoSumOptions) (*ImportReport, error) {
 	if opts.RepoDir == "" {
 		return nil, fmt.Errorf("RepoDir is required")
@@ -109,9 +109,9 @@ func ImportGoSum(ctx context.Context, path string, opts GoSumOptions) (*ImportRe
 
 	rep := &ImportReport{}
 	for _, mod := range mods {
-		dst := filepath.Join(opts.RepoDir, "sources", "go-mod", filepath.FromSlash(mod)+".star")
+		dst := filepath.Join(opts.RepoDir, "sources", "go-mod", filepath.FromSlash(mod)+".bt")
 		added, preserved, err := MergeAndWriteSourceFile(dst, SourceFile{
-			HelperModule: "//lib/go.star",
+			HelperModule: "//lib/go.bt",
 			HelperFunc:   "go_module_versions",
 			Name:         "go-mod/" + mod,
 			License:      "NOASSERTION",

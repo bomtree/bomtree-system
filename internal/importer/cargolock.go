@@ -34,7 +34,7 @@ type cargoPkg struct {
 
 // ImportCargoLock parses a Cargo.lock file, skips local workspace / non-crates.io packages,
 // optionally verifies downloads against checksums when opts.Verify is true, and AST-merges
-// entries into <RepoDir>/sources/cargo/<crate>.star.
+// entries into <RepoDir>/sources/cargo/<crate>.bt.
 func ImportCargoLock(ctx context.Context, path string, opts CargoLockOptions) (*ImportReport, error) {
 	if opts.RepoDir == "" {
 		return nil, fmt.Errorf("RepoDir is required")
@@ -98,9 +98,9 @@ func ImportCargoLock(ctx context.Context, path string, opts CargoLockOptions) (*
 	sort.Strings(crates)
 
 	for _, crate := range crates {
-		dst := filepath.Join(opts.RepoDir, "sources", "cargo", crate+".star")
+		dst := filepath.Join(opts.RepoDir, "sources", "cargo", crate+".bt")
 		added, preserved, err := MergeAndWriteSourceFile(dst, SourceFile{
-			HelperModule: "//lib/rust.star",
+			HelperModule: "//lib/rust.bt",
 			HelperFunc:   "crate_versions",
 			Name:         "cargo/" + crate,
 			License:      "NOASSERTION",

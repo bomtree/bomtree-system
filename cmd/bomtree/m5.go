@@ -26,10 +26,10 @@ func cmdApply(ctx context.Context, args []string) error {
 	etcDir := fs.String("etc", "/etc", "path to mutable /etc directory")
 	varLibDir := fs.String("var-lib", "/var/lib/bomtree", "path to /var/lib/bomtree directory")
 	bootDir := fs.String("boot", "/boot", "path to ESP/systemd-boot directory (empty to skip)")
-	wsFile := fs.String("f", "/etc/bomtree/system.star", "path to system.star manifest")
+	wsFile := fs.String("f", "/etc/bomtree/system.bt", "path to system.bt manifest")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	cacheURL := fs.String("cache", "", "optional remote binary cache URL")
-	keysFile := fs.String("keys", "", "path to keys.star trust policy (required with --cache)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	kernelPath := fs.String("kernel", "", "optional kernel image path to hash & copy to ESP")
@@ -65,7 +65,7 @@ func cmdApply(ctx context.Context, args []string) error {
 	var policy *cache.TrustPolicy
 	if *cacheURL != "" {
 		if *keysFile == "" {
-			return fmt.Errorf("--keys <keys.star> is required when --cache is specified")
+			return fmt.Errorf("--keys <keys.bt> is required when --cache is specified")
 		}
 		remote, err = cache.NewClient(*cacheURL)
 		if err != nil {
@@ -360,14 +360,14 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	workDir := fs.String("work-dir", "", "optional scratch directory for stage stores")
 	arch := fs.String("arch", "x86_64", "target architecture (x86_64 or aarch64)")
 	maxStage := fs.Int("stage", 3, "maximum stage to execute (0..3)")
-	stagesFile := fs.String("stages-file", filepath.Join("bootstrap", "stages.star"), "path to stages.star manifest")
+	stagesFile := fs.String("stages-file", filepath.Join("bootstrap", "stages.bt"), "path to stages.bt manifest")
 	mini := fs.Bool("mini", false, "run self-contained static C mini-toolchain Stage 0->3 verification")
 	runFull := fs.Bool("run", false, "execute full-repository Stage 0->3 bootstrap against --repo / --rev")
 	repoURL := fs.String("repo", "", "package repository URL or local path (used with --run)")
 	repoRev := fs.String("rev", "", "package repository tag or commit SHA (used with --run)")
 	signKeyPath := fs.String("sign-key", "", "optional private key file to sign verified Stage 2/3 realisations")
 	builderID := fs.String("builder-id", "bootstrap-local", "builder ID recorded in signatures")
-	keyID := fs.String("key-id", "bootstrap", "key ID matching keys.star")
+	keyID := fs.String("key-id", "bootstrap", "key ID matching keys.bt")
 	asJSON := fs.Bool("json", false, "print bootstrap report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err

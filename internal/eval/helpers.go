@@ -250,7 +250,7 @@ func evalStringDict(thread *starlark.Thread, evalCtx *starlarkstruct.Struct, v s
 func unpackSourceSpec(v starlark.Value) (SourceSpec, error) {
 	st, ok := v.(*starlarkstruct.Struct)
 	if !ok || st.Constructor() != starlark.String("source_spec") {
-		return SourceSpec{}, fmt.Errorf("src must be created with source_spec() (via //lib/fetch.star)")
+		return SourceSpec{}, fmt.Errorf("src must be created with source_spec() (via //lib/fetch.bt)")
 	}
 	handler, err := structStringField(st, "handler")
 	if err != nil {

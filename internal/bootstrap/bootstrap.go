@@ -54,7 +54,7 @@ type ArchConfig struct {
 	Stage3Packages []string `json:"stage3_packages"`
 }
 
-// StagesConfig holds parsed data from bootstrap/stages.star.
+// StagesConfig holds parsed data from bootstrap/stages.bt.
 type StagesConfig struct {
 	Architectures map[string]ArchConfig `json:"architectures"`
 }
@@ -116,7 +116,7 @@ var pureFileOptions = &syntax.FileOptions{
 	TopLevelControl: true,
 }
 
-// LoadStagesConfig parses bootstrap/stages.star via pure starlark-go.
+// LoadStagesConfig parses bootstrap/stages.bt via pure starlark-go.
 func LoadStagesConfig(path string) (*StagesConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -175,7 +175,7 @@ func LoadStagesConfig(path string) (*StagesConfig, error) {
 	thread := &starlark.Thread{
 		Name: "bootstrap:" + path,
 		Load: func(_ *starlark.Thread, module string) (starlark.StringDict, error) {
-			return nil, fmt.Errorf("load(%q) is not permitted in stages.star", module)
+			return nil, fmt.Errorf("load(%q) is not permitted in stages.bt", module)
 		},
 	}
 	_, err = starlark.ExecFileOptions(pureFileOptions, thread, path, data, starlark.StringDict{

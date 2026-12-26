@@ -30,10 +30,10 @@ func initTestRepo(t *testing.T) (repoDir, c1, c2 string) {
 	}
 
 	run("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(repoDir, "REPO.star"), []byte("name = 'test'\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "REPO.bt"), []byte("name = 'test'\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run("add", "REPO.star")
+	run("add", "REPO.bt")
 	run("commit", "-m", "initial commit")
 	c1 = run("rev-parse", "HEAD")
 	run("tag", "v0.1.0") // lightweight tag
@@ -119,7 +119,7 @@ func TestResolveAndFetch(t *testing.T) {
 	if string(data) != "v2\n" {
 		t.Fatalf("got %q, want %q", string(data), "v2\n")
 	}
-	for _, bad := range []string{"../REPO.star", "/etc/passwd", "a/../../etc/passwd"} {
+	for _, bad := range []string{"../REPO.bt", "/etc/passwd", "a/../../etc/passwd"} {
 		if _, err := fs.ReadFile(bad); err == nil {
 			t.Fatalf("ReadFile(%q) expected traversal error, got nil", bad)
 		}

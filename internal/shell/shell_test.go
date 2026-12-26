@@ -126,7 +126,7 @@ func TestEndToEndMergedRpathCoexistenceInShell(t *testing.T) {
 
 	repoDir := t.TempDir()
 	files := map[string]string{
-		"pkgs/l/libgreet/BUILD.star": `package(
+		"pkgs/l/libgreet/BUILD.bt": `package(
     name = "libgreet",
     version = "1.0.0",
     license = "MIT",
@@ -140,7 +140,7 @@ install -m 0644 greet.h "$OUT/out/usr/include/greet.h"
 """,
 )
 `,
-		"pkgs/l/libmath/BUILD.star": `def _cmd(ctx):
+		"pkgs/l/libmath/BUILD.bt": `def _cmd(ctx):
     flag = "-DUSE_V2" if ctx.features.v2 else ""
     return "\n".join([
         'mkdir -p "$OUT/out/usr/lib" "$OUT/out/usr/include"',
@@ -159,7 +159,7 @@ package(
     build_cmd = _cmd,
 )
 `,
-		"pkgs/c/calc-a/BUILD.star": `package(
+		"pkgs/c/calc-a/BUILD.bt": `package(
     name = "calc-a",
     version = "1.0.0",
     license = "MIT",
@@ -173,7 +173,7 @@ gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/calc-a" -lmath
 """,
 )
 `,
-		"pkgs/c/calc-b/BUILD.star": `package(
+		"pkgs/c/calc-b/BUILD.bt": `package(
     name = "calc-b",
     version = "1.0.0",
     license = "MIT",
