@@ -1,0 +1,233 @@
+# bomtree-system
+
+Tooling, daemon, bootstrap pipeline, and OS image scripts for **Bomtree Linux** — a reproducible, merged-`/usr`, `systemd`-based Linux distribution and package/environment manager configured in Starlark.
+
+Package recipes live in the companion repository [`bomtree/bomtree`](https://github.com/bomtree/bomtree). Full architecture details are in [docs/design.md](docs/design.md).
+
+## What's Inside
+
+- `cmd/bomtree/` — `bomtree` CLI (`ref`, `eval`, `fetch`, `build`, `shell`, `run`, `install`, `remove`, `upgrade`, `apply`, `rollback`, `generations`, `etc`, `bootstrap`, `image stage`, `gc`, `keygen`, `cache`, `sbom`, `import`, `store ls`, `lock`, `pin`, `why`, `audit`)
+- `cmd/bomtreed/` — privileged `bomtreed` daemon (Unix socket `/run/bomtree/bomtreed.sock`, shared `/bomtree` store, composefs `.cfs` mounting)
+- `install/` — installers and uninstaller for running Bomtree on existing Linux distros (root daemon or rootless user mode)
+- `setup/` — unprivileged VM disk image builder (`build-vm-image.sh`), QEMU runner (`run-qemu.sh`), and bare-metal disk installer (`install-os.sh`)
+- `bootstrap/` — Stage 0 → Stage 3 native self-hosting bootstrap configuration (`stages.star`, `bootstrap.sh`)
+- `internal/` — Starlark evaluator, Phase 1 fetchers (`https`, `https_tarball`, `git`, `oci`), Phase 2 Linux namespace + seccomp + RPATH sandbox, offline Go/Cargo bridges, EROFS/composefs compiler, `/etc` factory merge, generations, binary cache with hybrid PQ signatures (`ed25519+ml-dsa-65`), and SBOM/lockfile tooling
+
+## Building from Source
+
+Requires Go and Linux (for namespace/seccomp/sandbox tests and execution):
+
+```bash
+go build -o ./dist/bomtree ./cmd/bomtree
+go build -o ./dist/bomtreed ./cmd/bomtreed
+go test -race ./...
+```
+
+## Installing on an Existing Linux Distro
+
+Bomtree can be used as an isolated shell/package manager on any modern Linux distribution, either unprivileged (per user) or with a shared root daemon.
+
+### As a User (Rootless / Unprivileged)
+
+Installs `bomtree` to `~/.local/bin/bomtree` and initializes `~/.local/share/bomtree`:
+
+```bash
+# From a local build directory (e.g. ./dist containing bomtree)
+./install/install-user.sh --from-dir ./dist
+
+# Or from a GitHub release
+./install/install-user.sh --version latest
+```
+
+Optional flags: `--bin-dir DIR`, `--store DIR`.
+
+Rootless mode uses unprivileged Linux user+mount namespaces. If `erofsfuse` is installed, `.cfs` images are mounted via FUSE; otherwise Bomtree automatically falls back to a materialized symlink/hardlink `/usr` tree.
+
+### For the System (Root Daemon `bomtreed`)
+
+Installs `bomtree` and `bomtreed` to `/usr/local/bin`, creates the `bomtree` system group, initializes `/bomtree` and `/run/bomtree`, and installs/enables systemd units (`bomtreed.service`, `bomtree-gc.service`, `bomtree-gc.timer`) when systemd is active:
+
+```bash
+# From a local build directory (./dist containing bomtree and bomtreed)
+sudo ./install/install-daemon.sh --from-dir ./dist
+
+# Or from a GitHub release
+sudo ./install/install-daemon.sh --version latest
+
+# Allow your user to talk to /run/bomtree/bomtreed.sock
+sudo usermod -aG bomtree "$USER"
+```
+
+Optional flags: `--prefix DIR`, `--store DIR`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
+
+### Uninstalling
+
+```bash
+# Rootless install (add --purge-store to also delete ~/.local/share/bomtree)
+./install/uninstall.sh --user
+
+# System daemon install (add --purge-store to also delete /bomtree)
+sudo ./install/uninstall.sh --daemon
+```
+
+## Using a Bomtree Shell & Running Packages
+
+### Ad-hoc Shell and One-Shot Run
+
+```bash
+# Launch an isolated shell with specific packages
+bomtree shell bomtree#bash bomtree#python:3.13
+
+# Pass -host-toolchain to layer the host /usr underneath (useful during dev/Stage-0)
+bomtree shell --host-toolchain bomtree#bash bomtree#gcc
+
+# Persist the shell closure as a GC root pin so `bomtree gc` keeps it
+bomtree shell --pin my-dev bomtree#bash bomtree#python:3.13
+
+# Layer personal CLI tools from ~/.config/bomtree/shell.star
+bomtree shell --with-user-tools
+
+# Run a single command inside a package's isolated namespace
+bomtree run bomtree#nginx -- nginx -V
+```
+
+Key flags on `shell` / `run`: `--store DIR` (defaults to `$BOMTREE_STORE`, `/bomtree` if present, else `~/.local/share/bomtree`), `--run-dir DIR`, `--socket PATH`, `--target ARCH`, `-f FILE`, `--host-toolchain`.
+
+### Project Workspace (`bomtree.star` + `bomtree.lock`)
+
+Create a `bomtree.star` in your project root:
+
+```starlark
+repos = {
+    "bomtree": repo(
+        url = "https://github.com/bomtree/bomtree.git",
+        rev = "v2026.12@abc1234",
+    ),
+}
+
+shell(
+    name = "dev",
+    packages = [
+        "bomtree#bash",
+        "bomtree#make",
+        "bomtree#python:3.13",
+    ],
+    env = {
+        "PROJECT_ENV": "dev",
+    },
+)
+```
+
+Optional top-level `override(target = ..., replacement = ...)` rules can also be declared.
+
+```bash
+# Pin bare tags in repos = {...} to <tag>@<7-char-sha>
+bomtree pin -f bomtree.star
+
+# Resolve repos and write bomtree.lock
+bomtree lock -f bomtree.star -o bomtree.lock
+
+# Enter the declared shell (defaults to ./bomtree.star and -name dev)
+bomtree shell
+bomtree shell -name dev
+
+# Inspect reverse dependencies, advisories, SBOMs, and garbage collection
+bomtree why bomtree#openssl:3
+bomtree audit
+bomtree sbom --format spdx bomtree#nginx
+bomtree gc --dry-run
+```
+
+## System / OS Management (`/etc/bomtree/system.star`)
+
+On a Bomtree Linux system (or against custom `--store` / `--etc` / `--var-lib` / `--boot` paths), declare the OS closure in `/etc/bomtree/system.star` using `system(packages = [...], profile = "workstation", env = {...})`:
+
+```bash
+bomtree install bomtree#nginx              # Add package(s) to system.star, lock & apply
+bomtree remove nginx                       # Remove package(s) from system.star, lock & apply
+bomtree upgrade                            # Re-evaluate system.star, update lock & apply
+bomtree apply                              # Build closure & activate a new generation
+bomtree generations                        # List OS generations in /bomtree/generations
+bomtree rollback --with-etc <gen-id>       # Roll back active generation (and /etc snapshot)
+bomtree etc diff                           # Inspect local /etc edits & pending factory updates
+bomtree etc merge --strategy 3way          # 3-way merge factory config updates into /etc
+bomtree etc snapshots                      # List per-generation /etc snapshots
+```
+
+## Building & Running a Bomtree Linux VM Image (QEMU)
+
+### Build a Bootable Image (Unprivileged — No `sudo` Required)
+
+Host dependencies: `e2fsprogs` (`mkfs.ext4`), `dosfstools` (`mkfs.vfat`), `fdisk` (`sfdisk`), `mtools` (`mmd`, `mcopy`), `cpio`, `gzip`, `busybox-static` (or `--busybox-bin`), a readable Linux kernel (`vmlinuz`), and optionally `systemd-boot-efi` for UEFI boot.
+
+```bash
+./setup/build-vm-image.sh \
+  --out ./dist/vm \
+  --kernel /path/to/vmlinuz \
+  --size-mb 256
+```
+
+Optional flags: `--bomtree-bin PATH`, `--busybox-bin PATH`, `--extra-kargs STR`.
+
+This writes:
+
+- `./dist/vm/bomtree-vm.img` — GPT disk image (64 MiB FAT32 ESP + ext4 `BOMTREE_ROOT`)
+- `./dist/vm/vmlinuz` — kernel image for direct QEMU boot
+- `./dist/vm/initrd.img` — Bomtree initramfs (mounts root + `composefs` image)
+
+### Run the Image in QEMU
+
+Requires `qemu-system-x86` (and `ovmf` for `--uefi`). Uses KVM automatically when `/dev/kvm` is writable, falling back to TCG.
+
+```bash
+# Direct kernel + initrd boot (interactive console)
+./setup/run-qemu.sh ./dist/vm
+
+# UEFI boot via OVMF + systemd-boot
+./setup/run-qemu.sh --uefi ./dist/vm
+
+# Automated composefs boot smoke test (exits 0 iff BOMTREE_SMOKE_PASS is printed)
+./setup/run-qemu.sh --smoke-test ./dist/vm
+./setup/run-qemu.sh --uefi --smoke-test ./dist/vm
+
+# Custom resources and SSH forwarding
+./setup/run-qemu.sh --memory 1024 --cpus 4 --ssh-port 2222 ./dist/vm
+```
+
+Additional flags: `--timeout SEC` (default `120` for `--smoke-test`), `--extra-kargs STR`.
+
+### Install to Bare Metal / Disk
+
+Partitions a target block device with GPT (`BOMTREE_ESP` + `BOMTREE_ROOT`), copies `/bomtree`, initializes merged-`/usr` symlinks and `/etc` from factory defaults, and installs `systemd-boot`:
+
+```bash
+# Preview actions without modifying the disk
+./setup/install-os.sh --disk /dev/sdX --dry-run
+
+# Perform the installation (WARNING: erases target disk)
+sudo ./setup/install-os.sh --disk /dev/sdX --store /bomtree --esp-size-mb 512
+```
+
+Pass `--yes` to skip the interactive confirmation prompt.
+
+## Self-Hosting Bootstrap (`Stage 0 → Stage 3`)
+
+`bomtree bootstrap` drives a 4-stage from-scratch build (`stage0-host-seed` with host `/usr`, then `stage1-initial-native`, `stage2-self-hosted`, and `stage3-verify` with **zero host `/usr`**), asserts bit-identical `Stage 2 == Stage 3` output hashes, and signs verified realisations with hybrid post-quantum signatures (`ed25519+ml-dsa-65`):
+
+```bash
+# Print the bootstrap plan from bootstrap/stages.star
+bomtree bootstrap --arch x86_64
+
+# Run the fast self-contained static C mini-toolchain verification
+bomtree bootstrap --mini --store /tmp/bt-mini
+
+# Generate a hybrid PQ keypair and run the full repository Stage 0 -> Stage 3 pass
+bomtree keygen --out-priv builder.key --out-pub builder.pub
+bomtree bootstrap --run \
+  --repo file:///path/to/bomtree \
+  --rev <commit-sha> \
+  --stage 3 \
+  --store /tmp/bt-store \
+  --work-dir /tmp/bt-work \
+  --sign-key builder.key
+```
