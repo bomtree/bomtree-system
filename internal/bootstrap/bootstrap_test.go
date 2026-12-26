@@ -613,7 +613,7 @@ package(
 	if err != nil {
 		t.Fatalf("consumer RunGraph pull: %v", err)
 	}
-	if !pullRep.FromCache || !pullRep.Signed || len(pullRep.Committed) != 1 {
+	if !pullRep.FromCache || !pullRep.Signed || len(pullRep.Committed) != 1 || len(pullRep.Built) != 0 {
 		t.Fatalf("unexpected pull report: %+v", pullRep)
 	}
 	consumerStore := store.New(consumerStoreDir)
@@ -688,4 +688,231 @@ package(
 		t.Fatalf("expected store.ErrBrokenSignature, got: %v", err)
 	}
 }
+
+func TestRunGraphPartialCacheSubstitution(t *testing.T) {
+	ctx := context.Background()
+	tarData, tarHash := buildTestTarGz(t, map[string]string{
+		"tool.c": "int main(void){return 0;}\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
+
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"REPO.bt": `repo_meta(name = "mini", schema_version = 1, platforms = ["x86_64", "aarch64"])` + "\n",
+		"lib/fetch.bt": `def https_tarball(url, hash):
+    return source_spec(handler = "https_tarball", url = url, hash = hash)
+`,
+		"pkgs/m/minitool/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "minitool",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+gcc -static -O2 -fno-ident -Wl,--build-id=none -x c - -o "$OUT/out/usr/bin/sh" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+static void write_file(const char *path, const char *body, mode_t mode) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) exit(1);
+    fputs(body, fp);
+    fclose(fp);
+    chmod(path, mode);
+}
+int main(int argc, char **argv) {
+    const char *out = getenv("OUT");
+    if (!out) return 0;
+    const char *pkg = "unknown";
+    for (int i = 1; i < argc; i++) {
+        if (strstr(argv[i], "pkg-a-marker") != NULL) pkg = "pkg-a";
+        else if (strstr(argv[i], "pkg-b-marker") != NULL) pkg = "pkg-b";
+    }
+    char p[512];
+    snprintf(p, sizeof(p), "%s", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/out", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/out/usr", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/out/usr/bin", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/out/usr/bin/%s", out, pkg); write_file(p, pkg, 0755);
+
+    snprintf(p, sizeof(p), "%s/dev", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/dev/usr", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/dev/usr/include", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/dev/usr/include/%s.h", out, pkg); write_file(p, pkg, 0644);
+
+    snprintf(p, sizeof(p), "%s/doc", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/doc/usr", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/doc/usr/share", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/doc/usr/share/doc", out); mkdir(p, 0755);
+    snprintf(p, sizeof(p), "%s/doc/usr/share/doc/%s.txt", out, pkg); write_file(p, pkg, 0644);
+    return 0;
+}
+EOF
+""",
+)
+`,
+		"pkgs/p/pkg-a/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "pkg-a",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out", "dev", "doc"],
+    build_cmd = "pkg-a-marker",
+)
+`,
+		"pkgs/p/pkg-b/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "pkg-b",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out", "dev", "doc"],
+    build_cmd = "pkg-b-marker",
+)
+`,
+	}
+	for rel, body := range files {
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "config", "user.email", "test@bomtree.local")
+	runGit(t, repoDir, "config", "user.name", "Test")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "seed")
+	runGit(t, repoDir, "tag", "v1.0.0")
+
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStoreDir := t.TempDir()
+	seedRep, err := RunGraph(ctx, GraphOptions{
+		StoreDir:   seedStoreDir,
+		RepoURL:    repoDir,
+		RepoRev:    "v1.0.0",
+		RepoAlias:  "bomtree",
+		Arch:       "x86_64",
+		MaxStage:   Stage1InitialNative,
+		SigningKey: priv,
+		BuilderID:  "seed-builder",
+		KeyID:      "bootstrap",
+		StagePackages: [4][]string{
+			{"bomtree#minitool"},
+			{"bomtree#pkg-a"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed RunGraph: %v", err)
+	}
+	if len(seedRep.Committed) != 1 || len(seedRep.Built) != 1 {
+		t.Fatalf("expected 1 committed and 1 built in seed, got %+v", seedRep)
+	}
+
+	cacheDir := t.TempDir()
+	remote, err := cache.NewClient("file://" + cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore := store.New(seedStoreDir)
+	for _, h := range seedRep.Built {
+		if _, err := remote.PushRealisation(ctx, seedStore, h, nil, "", ""); err != nil {
+			t.Fatalf("seed PushRealisation(%s): %v", h, err)
+		}
+	}
+
+	// Build Stage 1 with both pkg-a (already cached with out/dev/doc) and pkg-b (new).
+	// pkg-a must be substituted with only out/dev pulled (no failure on missing doc),
+	// preserve its original signature, and be omitted from rep.Built.
+	consumerStoreDir := t.TempDir()
+	policy := &cache.TrustPolicy{
+		Keys:   map[string]*store.Verifier{"bootstrap": pub},
+		Quorum: 1,
+	}
+	rep, err := RunGraph(ctx, GraphOptions{
+		StoreDir:    consumerStoreDir,
+		RepoURL:     repoDir,
+		RepoRev:     "v1.0.0",
+		RepoAlias:   "bomtree",
+		Arch:        "x86_64",
+		MaxStage:    Stage1InitialNative,
+		SigningKey:  priv,
+		BuilderID:   "incremental-builder",
+		KeyID:       "bootstrap",
+		RemoteCache: remote,
+		TrustPolicy: policy,
+		StagePackages: [4][]string{
+			{"bomtree#minitool"},
+			{"bomtree#pkg-a", "bomtree#pkg-b"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("incremental RunGraph: %v", err)
+	}
+	if rep.FromCache {
+		t.Fatalf("expected FromCache=false for partial cache hit, got: %+v", rep)
+	}
+	s1 := rep.Stages[1]
+	pkgA, ok := s1.Packages["pkg-a"]
+	if !ok || !pkgA.Substituted {
+		t.Fatalf("expected pkg-a to be substituted, got: %+v", pkgA)
+	}
+	pkgB, ok := s1.Packages["pkg-b"]
+	if !ok || pkgB.Substituted {
+		t.Fatalf("expected pkg-b to be newly built, got: %+v", pkgB)
+	}
+	if len(rep.Committed) != 2 {
+		t.Fatalf("expected 2 committed realisations, got %d: %v", len(rep.Committed), rep.Committed)
+	}
+	if len(rep.Built) != 1 || rep.Built[0] != pkgB.InputHash {
+		t.Fatalf("expected Built=[%s], got %v", pkgB.InputHash, rep.Built)
+	}
+
+	consumerStore := store.New(consumerStoreDir)
+	realA, err := consumerStore.ReadRealisation(pkgA.InputHash)
+	if err != nil {
+		t.Fatalf("ReadRealisation(pkg-a): %v", err)
+	}
+	if len(realA.Signatures) != 1 || realA.Signatures[0].BuilderID != "seed-builder" {
+		t.Fatalf("expected pkg-a to preserve original seed-builder signature, got: %+v", realA.Signatures)
+	}
+	if err := store.VerifyRealisation(realA, map[string]*store.Verifier{"bootstrap": pub}, 1); err != nil {
+		t.Fatalf("pkg-a signature failed verification: %v", err)
+	}
+
+	// Pushing rep.Built must succeed without hitting the "partial pull" guard.
+	for _, h := range rep.Built {
+		if _, err := remote.PushRealisation(ctx, consumerStore, h, nil, "", ""); err != nil {
+			t.Fatalf("PushRealisation(built=%s) failed: %v", h, err)
+		}
+	}
+}
+
 

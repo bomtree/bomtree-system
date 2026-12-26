@@ -460,26 +460,32 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 			TrustPolicy: policy,
 			Progress:    prog,
 		})
-		if err == nil && *pushCacheURL != "" && len(rep.Committed) > 0 {
-			pushClient, pushErr := cache.NewClient(*pushCacheURL)
-			if pushErr != nil {
-				err = pushErr
-			} else {
-				st := store.New(*storeDir)
-				// Avoid double-signing if RunGraph already signed committed realisations.
-				var pushSigner *store.Signer
-				if !rep.Signed {
-					pushSigner = signer
+		if err == nil && *pushCacheURL != "" {
+			if rep.FromCache || len(rep.Built) == 0 {
+				if !*asJSON {
+					fmt.Fprintln(os.Stderr, "[bootstrap] all packages already present in remote cache; skipping push")
 				}
-				for _, inHash := range rep.Committed {
-					stats, perr := pushClient.PushRealisation(ctx, st, inHash, pushSigner, *builderID, *keyID)
-					if perr != nil {
-						err = fmt.Errorf("pushing %s to %s: %w", inHash, *pushCacheURL, perr)
-						break
+			} else {
+				pushClient, pushErr := cache.NewClient(*pushCacheURL)
+				if pushErr != nil {
+					err = pushErr
+				} else {
+					st := store.New(*storeDir)
+					// Avoid double-signing if RunGraph already signed committed realisations.
+					var pushSigner *store.Signer
+					if !rep.Signed {
+						pushSigner = signer
 					}
-					if !*asJSON {
-						fmt.Fprintf(os.Stderr, "[bootstrap] pushed %s (blobs=%d skipped=%d manifests=%d)\n",
-							inHash, stats.UploadedBlobs, stats.SkippedBlobs, stats.UploadedManifests)
+					for _, inHash := range rep.Built {
+						stats, perr := pushClient.PushRealisation(ctx, st, inHash, pushSigner, *builderID, *keyID)
+						if perr != nil {
+							err = fmt.Errorf("pushing %s to %s: %w", inHash, *pushCacheURL, perr)
+							break
+						}
+						if !*asJSON {
+							fmt.Fprintf(os.Stderr, "[bootstrap] pushed %s (blobs=%d skipped=%d manifests=%d)\n",
+								inHash, stats.UploadedBlobs, stats.SkippedBlobs, stats.UploadedManifests)
+						}
 					}
 				}
 			}
