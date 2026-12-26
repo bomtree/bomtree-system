@@ -95,7 +95,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err := os.MkdirAll(filepath.Dir(s.SocketPath), 0o755); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(s.RunDir, "active-mounts"), 0o755); err != nil {
+	activeMountsDir := filepath.Join(s.RunDir, "active-mounts")
+	if err := os.MkdirAll(activeMountsDir, 0o755); err != nil {
 		return err
 	}
 	_ = os.Remove(s.SocketPath)
@@ -112,6 +113,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		if grp, err := user.LookupGroup(s.GroupName); err == nil {
 			if gid, err := strconv.Atoi(grp.Gid); err == nil {
 				_ = os.Chown(s.SocketPath, 0, gid)
+				_ = os.Chown(activeMountsDir, 0, gid)
+				_ = os.Chmod(activeMountsDir, os.ModeSetgid|0o775)
 			}
 		}
 	}

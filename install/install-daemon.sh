@@ -270,6 +270,14 @@ fi
 
 # Initialize /bomtree store layout and /run/bomtree.
 install -d -m 0755 "$STORE_DIR" "${STORE_DIR}/generations" "$RUN_DIR"
+if getent group "$GROUP_NAME" >/dev/null 2>&1; then
+  install -d -m 2775 -g "$GROUP_NAME" "${RUN_DIR}/active-mounts"
+  touch "${STORE_DIR}/gc.lock"
+  chgrp "$GROUP_NAME" "${STORE_DIR}/gc.lock"
+  chmod 0664 "${STORE_DIR}/gc.lock"
+else
+  install -d -m 0755 "${RUN_DIR}/active-mounts"
+fi
 for sub in objects repos src pkg realisations env gc-roots tmp bootstrap; do
   if getent group "$GROUP_NAME" >/dev/null 2>&1; then
     install -d -m 2775 -g "$GROUP_NAME" "${STORE_DIR}/${sub}"
@@ -349,7 +357,13 @@ if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
     if getent group "$GROUP_NAME" >/dev/null 2>&1; then
       for sub in objects repos src pkg realisations env gc-roots tmp bootstrap; do
         chgrp -R "$GROUP_NAME" "${STORE_DIR}/${sub}" 2>/dev/null || true
+        find "${STORE_DIR}/${sub}" -type d -exec chmod g+rws {} + 2>/dev/null || true
       done
+      chmod -R g+rwX "${STORE_DIR}/repos" 2>/dev/null || true
+      if [ -f "${STORE_DIR}/gc.lock" ]; then
+        chgrp "$GROUP_NAME" "${STORE_DIR}/gc.lock" 2>/dev/null || true
+        chmod 0664 "${STORE_DIR}/gc.lock" 2>/dev/null || true
+      fi
     fi
   fi
 else

@@ -61,7 +61,7 @@ func lockFile(storeDir string, exclusive bool) (func(), error) {
 		return nil, err
 	}
 	lockPath := filepath.Join(storeDir, "gc.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o664)
 	if err != nil {
 		return nil, err
 	}

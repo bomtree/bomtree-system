@@ -1,0 +1,90 @@
+name: Presubmit User Install
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  user-install:
+    timeout-minutes: 90
+    concurrency:
+      group: presubmit-user-install-${{ github.event.pull_request.number || github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Configure host AppArmor profile and Stage 0 fallback tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison gawk m4 perl texinfo flex python3 patch rsync ca-certificates
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && \
+             [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+            sudo tee /etc/apparmor.d/bomtree >/dev/null <<EOF
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bomtree ${HOME}/.local/bin/bomtree flags=(unconfined) {
+            userns,
+          }
+          EOF
+            sudo apparmor_parser -r /etc/apparmor.d/bomtree
+          fi
+
+      - name: Run local user install (rootless)
+        env:
+          ARCH: ${{ matrix.arch }}
+          CACHE_URL: ${{ vars.BOMTREE_CACHE_URL || 'https://cache.bomtree.org' }}
+          CUSTOM_CACHE_URL: ${{ vars.BOMTREE_CACHE_URL || '' }}
+        run: |
+          set -euo pipefail
+          HTTP_CODE="$(curl -sS -o /dev/null --connect-timeout 5 --max-time 10 -w '%{http_code}' "${CACHE_URL%/}/realisations/__probe__.json" || true)"
+          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "404" ]; then
+            echo "Remote binary cache reachable (HTTP ${HTTP_CODE}): ${CACHE_URL}"
+            if [ -n "$CUSTOM_CACHE_URL" ]; then
+              BOMTREE_CACHE="$CUSTOM_CACHE_URL" sh install/install-user.sh --from-source
+            else
+              sh install/install-user.sh --from-source
+            fi
+          else
+            echo "::warning::Remote binary cache ${CACHE_URL} returned HTTP ${HTTP_CODE:-error}; falling back to --no-cache"
+            sh install/install-user.sh --from-source --no-cache
+          fi
+          test -x "${HOME}/.local/bin/bomtree"
+          test -f "${HOME}/.local/share/bomtree/bootstrap/${ARCH}/base.json"
+
+      - name: Run bomtree shell with curl
+        run: |
+          set -euo pipefail
+          export PATH="${HOME}/.local/bin:${PATH}"
+          OUTPUT="$(bomtree shell bomtree#curl <<'EOF'
+          set -eu
+          test "${BOMTREE_SHELL:-}" = "1"
+          command -v curl
+          curl --version
+          curl -fsSI https://github.com
+          EOF
+          )"
+          printf '%s\n' "$OUTPUT"
+          printf '%s\n' "$OUTPUT" | grep -q '/usr/bin/curl'
+          printf '%s\n' "$OUTPUT" | grep -q '^curl '
+          printf '%s\n' "$OUTPUT" | grep -qi '^HTTP/'
