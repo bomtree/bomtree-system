@@ -6,7 +6,10 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"hash/crc32"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/store"
+	"github.com/ulikunitz/xz/lzma"
 )
 
 func buildTarGz(t *testing.T, entries []struct {
@@ -268,4 +272,212 @@ func TestExtractTarHardlinks(t *testing.T) {
 		t.Fatalf("expected unsafe hardlink error, got %v", err)
 	}
 }
+
+func writeLzipMember(t *testing.T, dst io.Writer, raw []byte) {
+	t.Helper()
+	var comp bytes.Buffer
+	lw, err := lzma.WriterConfig{
+		Properties: &lzma.Properties{LC: 3, LP: 0, PB: 2},
+		DictCap:    1 << 16,
+		EOSMarker:  true,
+	}.NewWriter(&comp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := lw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	payload := comp.Bytes()[lzma.HeaderLen:]
+	hdr := [lzipHeaderSize]byte{'L', 'Z', 'I', 'P', 1, 16} // dictSize = 1<<16
+	if _, err := dst.Write(hdr[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	var tr [lzipTrailerSize]byte
+	binary.LittleEndian.PutUint32(tr[0:4], crc32.ChecksumIEEE(raw))
+	binary.LittleEndian.PutUint64(tr[4:12], uint64(len(raw)))
+	binary.LittleEndian.PutUint64(tr[12:20], uint64(lzipHeaderSize+len(payload)+lzipTrailerSize))
+	if _, err := dst.Write(tr[:]); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func buildTarLz(t *testing.T, entries []struct {
+	name string
+	body string
+	mode int64
+}) ([]byte, string) {
+	t.Helper()
+	var raw bytes.Buffer
+	tw := tar.NewWriter(&raw)
+	for _, e := range entries {
+		mode := e.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     e.name,
+			Mode:     mode,
+			Size:     int64(len(e.body)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(e.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	writeLzipMember(t, &buf, raw.Bytes())
+	sum := sha256.Sum256(buf.Bytes())
+	return buf.Bytes(), "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func TestFetchHTTPSTarballLzip(t *testing.T) {
+	ctx := context.Background()
+	archive, hash := buildTarLz(t, []struct {
+		name string
+		body string
+		mode int64
+	}{
+		{name: "pkg-1.0/README.md", body: "hello lzip\n"},
+		{name: "pkg-1.0/run.sh", body: "#!/bin/sh\necho ok\n", mode: 0o755},
+	})
+	badArchive, badHash := buildTarLz(t, []struct {
+		name string
+		body string
+		mode int64
+	}{
+		{name: "../escape.txt", body: "evil"},
+	})
+	// Truncate the last 8 bytes to corrupt the lzip trailer (data size / member size / CRC).
+	truncArchive := archive[:len(archive)-8]
+	truncSum := sha256.Sum256(truncArchive)
+	truncHash := "sha256:" + hex.EncodeToString(truncSum[:])
+
+	// Also build a multi-member concatenated .tar.lz archive to ensure full decoding.
+	// Concatenate two valid lzip streams that together form a valid tar stream with two entries.
+	var member1Tar, member2Tar bytes.Buffer
+	for _, m := range []struct {
+		buf  *bytes.Buffer
+		name string
+		body string
+	}{
+		{&member1Tar, "pkg-2.0/a.txt", "first\n"},
+		{&member2Tar, "pkg-2.0/b.txt", "second\n"},
+	} {
+		tw := tar.NewWriter(m.buf)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     m.name,
+			Mode:     0o644,
+			Size:     int64(len(m.body)),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(m.body)); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// End-of-archive blocks belong only on the second member.
+	member2Tar.Write(make([]byte, 1024))
+	var multiBuf bytes.Buffer
+	writeLzipMember(t, &multiBuf, member1Tar.Bytes())
+	writeLzipMember(t, &multiBuf, member2Tar.Bytes())
+	multiSum := sha256.Sum256(multiBuf.Bytes())
+	multiHash := "sha256:" + hex.EncodeToString(multiSum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad.tar.lz":
+			_, _ = w.Write(badArchive)
+		case "/trunc.tar.lz":
+			_, _ = w.Write(truncArchive)
+		case "/multi.tar.lz":
+			_, _ = w.Write(multiBuf.Bytes())
+		default:
+			_, _ = w.Write(archive)
+		}
+	}))
+	defer srv.Close()
+
+	st := store.New(t.TempDir())
+
+	// 1. Standard .tar.lz fetch with strip_prefix and executable bit.
+	spec := eval.SourceSpec{
+		Handler:     "https_tarball",
+		URL:         srv.URL + "/pkg-1.0.tar.lz",
+		Hash:        hash,
+		StripPrefix: "pkg-1.0",
+	}
+	m, err := FetchSource(ctx, st, "pkg-lz", "1.0", "MIT", "", spec)
+	if err != nil {
+		t.Fatalf("FetchSource tar.lz: %v", err)
+	}
+	if len(m.Entries) != 2 || m.Entries[0].Path != "README.md" || m.Entries[1].Path != "run.sh" {
+		t.Fatalf("unexpected stripped entries: %+v", m.Entries)
+	}
+	if m.Entries[1].Mode != 0o755 {
+		t.Fatalf("run.sh mode = %o, want 0755", m.Entries[1].Mode)
+	}
+
+	// 2. Magic-byte detection without .tar.lz extension.
+	magicSpec := eval.SourceSpec{
+		Handler:     "https_tarball",
+		URL:         srv.URL + "/pkg-1.0.archive",
+		Hash:        hash,
+		StripPrefix: "pkg-1.0",
+	}
+	if _, err := FetchSource(ctx, st, "pkg-lz-magic", "1.0", "MIT", "", magicSpec); err != nil {
+		t.Fatalf("FetchSource lzip magic detection failed: %v", err)
+	}
+
+	// 3. Multi-member concatenated .tar.lz stream.
+	multiSpec := eval.SourceSpec{
+		Handler:     "https_tarball",
+		URL:         srv.URL + "/multi.tar.lz",
+		Hash:        multiHash,
+		StripPrefix: "pkg-2.0",
+	}
+	mm, err := FetchSource(ctx, st, "pkg-lz-multi", "2.0", "MIT", "", multiSpec)
+	if err != nil {
+		t.Fatalf("FetchSource multi-member tar.lz failed: %v", err)
+	}
+	if len(mm.Entries) != 2 || mm.Entries[0].Path != "a.txt" || mm.Entries[1].Path != "b.txt" {
+		t.Fatalf("unexpected multi-member entries: %+v", mm.Entries)
+	}
+
+	// 4. Truncated/corrupt trailer must fail loudly.
+	truncSpec := eval.SourceSpec{
+		Handler:     "https_tarball",
+		URL:         srv.URL + "/trunc.tar.lz",
+		Hash:        truncHash,
+		StripPrefix: "pkg-1.0",
+	}
+	if _, err := FetchSource(ctx, st, "pkg-lz-trunc", "1.0", "MIT", "", truncSpec); err == nil {
+		t.Fatalf("expected error for truncated lzip archive, got nil")
+	}
+
+	// 5. Path traversal must be rejected.
+	badSpec := eval.SourceSpec{
+		Handler: "https_tarball",
+		URL:     srv.URL + "/bad.tar.lz",
+		Hash:    badHash,
+	}
+	if _, err := FetchSource(ctx, st, "pkg-lz-bad", "1.0", "MIT", "", badSpec); err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("expected unsafe tar path error, got: %v", err)
+	}
+}
+
 
