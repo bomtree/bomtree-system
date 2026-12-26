@@ -15,6 +15,8 @@ BOOTSTRAP_STAGE=1
 SKIP_BOOTSTRAP=0
 BOOTSTRAP_REPO=""
 BOOTSTRAP_REV="main"
+CACHE_URL="${BOMTREE_CACHE:-}"
+KEYS_FILE="${BOMTREE_KEYS:-}"
 REPO="bomtree/bomtree-system"
 
 find_go() {
@@ -70,8 +72,16 @@ while [ "$#" -gt 0 ]; do
       BOOTSTRAP_REV="$2"
       shift 2
       ;;
+    --cache)
+      CACHE_URL="$2"
+      shift 2
+      ;;
+    --keys)
+      KEYS_FILE="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: install-user.sh [--from-source | --from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV]"
+      echo "Usage: install-user.sh [--from-source | --from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV] [--cache URL --keys FILE]"
       exit 0
       ;;
     *)
@@ -154,9 +164,13 @@ fi
 # unless skipped or already bootstrapped at the requested level.
 base_meta="${STORE_DIR}/bootstrap/${boot_arch}/base.json"
 if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
+  if [ -n "$CACHE_URL" ] && [ -z "$KEYS_FILE" ]; then
+    echo "install-user: --keys <keys.bt> (or BOMTREE_KEYS) is required when --cache is specified" >&2
+    exit 1
+  fi
   already_done=0
   if [ -f "$base_meta" ]; then
-    if [ "$BOOTSTRAP_STAGE" -eq 1 ] || grep -q '"verified":[[:space:]]*true' "$base_meta"; then
+    if [ "$BOOTSTRAP_STAGE" -eq 1 ] || grep -q '"verified":[[:space:]]*true' "$base_meta" || grep -q '"from_cache":[[:space:]]*true' "$base_meta"; then
       already_done=1
     fi
   fi
@@ -179,23 +193,36 @@ profile bomtree ${resolved_bin} flags=(unconfined) {
 }
 APPEOF
   sudo apparmor_parser -r /etc/apparmor.d/bomtree
-Then re-run ./install/install-user.sh (or pass --skip-bootstrap to skip bootstrapping).
 EOF
-        exit 1
+        if [ -z "$CACHE_URL" ]; then
+          echo "Then re-run ./install/install-user.sh (or pass --skip-bootstrap or --cache URL --keys FILE)." >&2
+          exit 1
+        fi
+        echo "Note: proceeding with --cache pull; apply the profile above before running 'bomtree shell'." >&2
       fi
     elif command -v unshare >/dev/null 2>&1; then
       if ! unshare --user --map-root-user --mount true >/dev/null 2>&1; then
-        echo "install-user: unprivileged user namespaces appear restricted on this host; enable them or pass --skip-bootstrap" >&2
-        exit 1
+        if [ -z "$CACHE_URL" ]; then
+          echo "install-user: unprivileged user namespaces appear restricted on this host; enable them or pass --skip-bootstrap" >&2
+          exit 1
+        fi
+        echo "install-user: warning: unprivileged user namespaces appear restricted; bomtree shell will need them later" >&2
       fi
     fi
 
     if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
-      echo "install-user: gcc and make are required for Stage 0 bootstrap (e.g. sudo apt-get install build-essential bison gawk m4 perl), or pass --skip-bootstrap" >&2
-      exit 1
+      if [ -z "$CACHE_URL" ]; then
+        echo "install-user: gcc and make are required for Stage 0 bootstrap (e.g. sudo apt-get install build-essential bison gawk m4 perl), or pass --skip-bootstrap" >&2
+        exit 1
+      fi
+      echo "install-user: note: gcc/make not found; relying on remote binary cache (${CACHE_URL})." >&2
     fi
 
-    echo "Running Stage 0 -> Stage ${BOOTSTRAP_STAGE} bootstrap (${boot_arch}) into ${STORE_DIR}..."
+    if [ -n "$CACHE_URL" ]; then
+      echo "Fetching signed bootstrap base (${boot_arch}) from ${CACHE_URL} into ${STORE_DIR}..."
+    else
+      echo "Running Stage 0 -> Stage ${BOOTSTRAP_STAGE} bootstrap (${boot_arch}) into ${STORE_DIR}..."
+    fi
     (
       set -- "${BIN_DIR}/bomtree" bootstrap --run \
         --store "$STORE_DIR" \
@@ -207,6 +234,9 @@ EOF
       fi
       if [ -n "$BOOTSTRAP_REPO" ]; then
         set -- "$@" --repo "$BOOTSTRAP_REPO"
+      fi
+      if [ -n "$CACHE_URL" ]; then
+        set -- "$@" --cache "$CACHE_URL" --keys "$KEYS_FILE"
       fi
       "$@"
     )

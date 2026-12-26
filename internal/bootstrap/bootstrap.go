@@ -90,6 +90,7 @@ type Report struct {
 	Arch       string         `json:"arch"`
 	Verified   bool           `json:"verified"`
 	Signed     bool           `json:"signed"`
+	FromCache  bool           `json:"from_cache,omitempty"`
 	Stages     []*StageResult `json:"stages"`
 	Mismatches []Mismatch     `json:"mismatches,omitempty"`
 	Committed  []string       `json:"committed_realisations,omitempty"`

@@ -17,6 +17,8 @@ BOOTSTRAP_STAGE=1
 SKIP_BOOTSTRAP=0
 BOOTSTRAP_REPO=""
 BOOTSTRAP_REV="main"
+CACHE_URL="${BOMTREE_CACHE:-}"
+KEYS_FILE="${BOMTREE_KEYS:-}"
 REPO="bomtree/bomtree-system"
 
 find_go() {
@@ -76,8 +78,16 @@ while [ "$#" -gt 0 ]; do
       BOOTSTRAP_REV="$2"
       shift 2
       ;;
+    --cache)
+      CACHE_URL="$2"
+      shift 2
+      ;;
+    --keys)
+      KEYS_FILE="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: install-daemon.sh [--from-source | --from-dir DIR | --version VER] [--prefix DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV]"
+      echo "Usage: install-daemon.sh [--from-source | --from-dir DIR | --version VER] [--prefix DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV] [--cache URL --keys FILE]"
       exit 0
       ;;
     *)
@@ -219,9 +229,13 @@ done
 # unless skipped or already bootstrapped at the requested level.
 base_meta="${STORE_DIR}/bootstrap/${boot_arch}/base.json"
 if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
+  if [ -n "$CACHE_URL" ] && [ -z "$KEYS_FILE" ]; then
+    echo "install-daemon: --keys <keys.bt> (or BOMTREE_KEYS) is required when --cache is specified" >&2
+    exit 1
+  fi
   already_done=0
   if [ -f "$base_meta" ]; then
-    if [ "$BOOTSTRAP_STAGE" -eq 1 ] || grep -q '"verified":[[:space:]]*true' "$base_meta"; then
+    if [ "$BOOTSTRAP_STAGE" -eq 1 ] || grep -q '"verified":[[:space:]]*true' "$base_meta" || grep -q '"from_cache":[[:space:]]*true' "$base_meta"; then
       already_done=1
     fi
   fi
@@ -229,10 +243,17 @@ if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
     echo "Native bootstrap base already present at ${base_meta}; skipping bootstrap."
   else
     if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
-      echo "install-daemon: gcc and make are required for Stage 0 bootstrap (e.g. apt-get install build-essential bison gawk m4 perl), or pass --skip-bootstrap" >&2
-      exit 1
+      if [ -z "$CACHE_URL" ]; then
+        echo "install-daemon: gcc and make are required for Stage 0 bootstrap (e.g. apt-get install build-essential bison gawk m4 perl), or pass --skip-bootstrap" >&2
+        exit 1
+      fi
+      echo "install-daemon: note: gcc/make not found; relying on remote binary cache (${CACHE_URL})." >&2
     fi
-    echo "Running Stage 0 -> Stage ${BOOTSTRAP_STAGE} bootstrap (${boot_arch}) into ${STORE_DIR}..."
+    if [ -n "$CACHE_URL" ]; then
+      echo "Fetching signed bootstrap base (${boot_arch}) from ${CACHE_URL} into ${STORE_DIR}..."
+    else
+      echo "Running Stage 0 -> Stage ${BOOTSTRAP_STAGE} bootstrap (${boot_arch}) into ${STORE_DIR}..."
+    fi
     (
       umask 0002
       set -- "${PREFIX}/bin/bomtree" bootstrap --run \
@@ -245,6 +266,9 @@ if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
       fi
       if [ -n "$BOOTSTRAP_REPO" ]; then
         set -- "$@" --repo "$BOOTSTRAP_REPO"
+      fi
+      if [ -n "$CACHE_URL" ]; then
+        set -- "$@" --cache "$CACHE_URL" --keys "$KEYS_FILE"
       fi
       "$@"
     )

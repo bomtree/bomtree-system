@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/bomtree/bomtree-system/internal/builder"
-	"github.com/bomtree/bomtree-system/internal/cache"
 	"github.com/bomtree/bomtree-system/internal/composefs"
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/gc"
@@ -96,8 +95,8 @@ func cmdOCI(ctx context.Context, args []string) error {
 	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	declName := fs.String("name", "", "image (or fallback shell) name in bomtree.bt")
 	outputsFlag := fs.String("outputs", "", "comma-separated package output splits (default: out)")
-	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://)")
-	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache)")
+	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE)")
+	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
 	pinName := fs.String("pin", "", "persist closure(s) as a GC root pin under this name")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr during builds")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
@@ -303,20 +302,9 @@ func cmdOCI(ctx context.Context, args []string) error {
 	}
 
 	// Optional remote binary cache.
-	var remote *cache.Client
-	var policy *cache.TrustPolicy
-	if *cacheURL != "" {
-		if *keysFile == "" {
-			return fmt.Errorf("--keys <keys.bt> is required when --cache is specified")
-		}
-		remote, err = cache.NewClient(*cacheURL)
-		if err != nil {
-			return err
-		}
-		policy, err = cache.EvalTrustPolicy(*keysFile)
-		if err != nil {
-			return err
-		}
+	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	if err != nil {
+		return err
 	}
 
 	mgr := repo.NewManager(*storeDir, aliases)

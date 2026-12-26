@@ -503,13 +503,31 @@ func cmdFetch(ctx context.Context, args []string) error {
 	return nil
 }
 
+func openRemoteCache(cacheURL, keysFile string) (*cache.Client, *cache.TrustPolicy, error) {
+	if cacheURL == "" {
+		return nil, nil, nil
+	}
+	if keysFile == "" {
+		return nil, nil, fmt.Errorf("--keys <keys.bt> (or BOMTREE_KEYS) is required when --cache is specified")
+	}
+	remote, err := cache.NewClient(cacheURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	policy, err := cache.EvalTrustPolicy(keysFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return remote, policy, nil
+}
+
 func cmdBuild(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
-	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://)")
-	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache)")
+	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE)")
+	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	extraUsr := fs.String("extra-usr", "", "optional prebuilt /usr dir overlaid underneath dep outputs (pure native builds)")
@@ -522,21 +540,9 @@ func cmdBuild(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.bt] [--cache URL --keys keys.bt] [--host-toolchain] [--host-pkgs LIST] [--extra-usr DIR] [--json] <ref>...")
 	}
 
-	var remote *cache.Client
-	var policy *cache.TrustPolicy
-	if *cacheURL != "" {
-		if *keysFile == "" {
-			return fmt.Errorf("--keys <keys.bt> is required when --cache is specified")
-		}
-		var err error
-		remote, err = cache.NewClient(*cacheURL)
-		if err != nil {
-			return err
-		}
-		policy, err = cache.EvalTrustPolicy(*keysFile)
-		if err != nil {
-			return err
-		}
+	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	if err != nil {
+		return err
 	}
 
 	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), refs)
@@ -621,6 +627,8 @@ func buildClosureHelper(
 	withUserTools bool,
 	userToolsFile string,
 	ensureInteractiveShell bool,
+	remote *cache.Client,
+	policy *cache.TrustPolicy,
 	cliRefs []string,
 ) (st *store.Store, cfsPath, usrDir string, tree *composefs.MergedTree, pkgHashes []string, env map[string]string, err error) {
 	refs := append([]string(nil), cliRefs...)
@@ -712,6 +720,8 @@ func buildClosureHelper(
 	b := builder.New(st, builder.Options{
 		AllowHostUsr:     hostToolchain,
 		HostProvidedPkgs: parseHostPkgs(hostToolchain, "gcc,glibc"),
+		RemoteCache:      remote,
+		TrustPolicy:      policy,
 	})
 	bres, err := b.BuildGraph(ctx, g)
 	if err != nil {
@@ -882,6 +892,8 @@ func cmdShell(ctx context.Context, args []string) error {
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	shellName := fs.String("name", "dev", "shell name in bomtree.bt")
+	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE)")
+	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
 	withUserTools := fs.Bool("with-user-tools", false, "layer personal CLI tools from ~/.config/bomtree/shell.bt")
 	userToolsFile := fs.String("user-tools", "", "explicit path to user tools Starlark file")
 	pinName := fs.String("pin", "", "persist closure as a GC root pin under this name")
@@ -889,11 +901,15 @@ func cmdShell(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	if err != nil {
+		return err
+	}
 	refs := fs.Args()
 	effectiveWS := defaultWorkspaceFile(*wsFile)
 
 	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
-		ctx, *storeDir, *targetArch, effectiveWS, *shellName, *hostToolchain, *withUserTools, *userToolsFile, true, refs,
+		ctx, *storeDir, *targetArch, effectiveWS, *shellName, *hostToolchain, *withUserTools, *userToolsFile, true, remote, policy, refs,
 	)
 	if err != nil {
 		return err
@@ -936,8 +952,14 @@ func cmdRun(ctx context.Context, args []string) error {
 	socketPath := fs.String("socket", daemon.DefaultSocketPath, "path to bomtreed Unix socket")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
+	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE)")
+	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox/shell /usr")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	if err != nil {
 		return err
 	}
 
@@ -955,7 +977,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 
 	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
-		ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), "", *hostToolchain, false, "", false, []string{pkgRef},
+		ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), "", *hostToolchain, false, "", false, remote, policy, []string{pkgRef},
 	)
 	if err != nil {
 		return err

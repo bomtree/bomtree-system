@@ -14,9 +14,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bomtree/bomtree-system/internal/builder"
+	"github.com/bomtree/bomtree-system/internal/cache"
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/repo"
 	"github.com/bomtree/bomtree-system/internal/sandbox"
@@ -460,6 +462,200 @@ package(
 	}
 	if len(bres.Order) != 1 || bres.Nodes[bres.Order[0]].Status != builder.StatusBuilt {
 		t.Fatalf("unexpected downstream build result: %+v", bres)
+	}
+}
+
+func TestRunGraphPullsFromSignedCache(t *testing.T) {
+	ctx := context.Background()
+	tarData, tarHash := buildTestTarGz(t, map[string]string{
+		"tool.c": "int main(void){return 0;}\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
+
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"REPO.bt": `repo_meta(name = "mini", schema_version = 1, platforms = ["x86_64", "aarch64"])` + "\n",
+		"lib/fetch.bt": `def https_tarball(url, hash):
+    return source_spec(handler = "https_tarball", url = url, hash = hash)
+`,
+		"pkgs/m/minitool/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "minitool",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+gcc -static -O2 -fno-ident -Wl,--build-id=none -x c - -o "$OUT/out/usr/bin/sh" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+int main(void) {
+    const char *out = getenv("OUT");
+    if (!out) return 0;
+    char o1[256], o2[256], dstdir[256], dst[300];
+    snprintf(o1, sizeof(o1), "%s/out", out);
+    snprintf(o2, sizeof(o2), "%s/out/usr", out);
+    snprintf(dstdir, sizeof(dstdir), "%s/out/usr/bin", out);
+    mkdir(out, 0755); mkdir(o1, 0755); mkdir(o2, 0755); mkdir(dstdir, 0755);
+    snprintf(dst, sizeof(dst), "%s/sh", dstdir);
+    FILE *in = fopen("/bin/sh", "rb");
+    if (!in) return 1;
+    FILE *fp = fopen(dst, "wb");
+    if (!fp) { fclose(in); return 1; }
+    char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, fp);
+    fclose(in); fclose(fp);
+    chmod(dst, 0755);
+    return 0;
+}
+EOF
+""",
+)
+`,
+		"pkgs/m/minitool-s1/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "minitool-s1",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = "self-copy",
+)
+`,
+	}
+	for rel, body := range files {
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "config", "user.email", "test@bomtree.local")
+	runGit(t, repoDir, "config", "user.name", "Test")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "seed")
+	runGit(t, repoDir, "tag", "v1.0.0")
+
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builderStoreDir := t.TempDir()
+	buildRep, err := RunGraph(ctx, GraphOptions{
+		StoreDir:   builderStoreDir,
+		RepoURL:    repoDir,
+		RepoRev:    "v1.0.0",
+		RepoAlias:  "bomtree",
+		Arch:       "x86_64",
+		MaxStage:   Stage1InitialNative,
+		SigningKey: priv,
+		BuilderID:  "cache-builder",
+		KeyID:      "bootstrap",
+		StagePackages: [4][]string{
+			{"bomtree#minitool"},
+			{"bomtree#minitool-s1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("builder RunGraph: %v", err)
+	}
+
+	cacheDir := t.TempDir()
+	remote, err := cache.NewClient("file://" + cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	builderStore := store.New(builderStoreDir)
+	for _, h := range buildRep.Committed {
+		if _, err := remote.PushRealisation(ctx, builderStore, h, nil, "", ""); err != nil {
+			t.Fatalf("PushRealisation(%s): %v", h, err)
+		}
+	}
+
+	// 1. Trusted key pulls signed base straight from cache without rebuilding.
+	consumerStoreDir := t.TempDir()
+	policy := &cache.TrustPolicy{
+		Keys:   map[string]*store.Verifier{"bootstrap": pub},
+		Quorum: 1,
+	}
+	pullRep, err := RunGraph(ctx, GraphOptions{
+		StoreDir:    consumerStoreDir,
+		RepoURL:     repoDir,
+		RepoRev:     "v1.0.0",
+		RepoAlias:   "bomtree",
+		Arch:        "x86_64",
+		MaxStage:    Stage1InitialNative,
+		RemoteCache: remote,
+		TrustPolicy: policy,
+		StagePackages: [4][]string{
+			{"bomtree#minitool"},
+			{"bomtree#minitool-s1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("consumer RunGraph pull: %v", err)
+	}
+	if !pullRep.FromCache || !pullRep.Signed || len(pullRep.Committed) != 1 {
+		t.Fatalf("unexpected pull report: %+v", pullRep)
+	}
+	consumerStore := store.New(consumerStoreDir)
+	if _, err := os.Stat(filepath.Join(consumerStore.BootstrapUsrDir("x86_64"), "bin", "sh")); err != nil {
+		t.Fatalf("expected persisted usr/bin/sh after cache pull: %v", err)
+	}
+	meta, err := consumerStore.ReadBootstrapBase("x86_64")
+	if err != nil {
+		t.Fatalf("ReadBootstrapBase: %v", err)
+	}
+	if !meta.FromCache || meta.Stage != 1 {
+		t.Fatalf("unexpected BootstrapBaseMeta after cache pull: %+v", meta)
+	}
+	if _, err := os.Stat(filepath.Join(consumerStoreDir, "gc-roots", "bootstrap-x86_64.json")); err != nil {
+		t.Fatalf("expected GC pin after cache pull: %v", err)
+	}
+
+	// 2. Untrusted key MUST fail loudly rather than silently falling back to local build.
+	wrongPub, _, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badPolicy := &cache.TrustPolicy{
+		Keys:   map[string]*store.Verifier{"bootstrap": wrongPub},
+		Quorum: 1,
+	}
+	_, err = RunGraph(ctx, GraphOptions{
+		StoreDir:    t.TempDir(),
+		RepoURL:     repoDir,
+		RepoRev:     "v1.0.0",
+		RepoAlias:   "bomtree",
+		Arch:        "x86_64",
+		MaxStage:    Stage1InitialNative,
+		RemoteCache: remote,
+		TrustPolicy: badPolicy,
+		StagePackages: [4][]string{
+			{"bomtree#minitool"},
+			{"bomtree#minitool-s1"},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "untrusted remote realisation") {
+		t.Fatalf("expected untrusted remote realisation error, got: %v", err)
 	}
 }
 

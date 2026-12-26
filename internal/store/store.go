@@ -113,6 +113,7 @@ type BootstrapBaseMeta struct {
 	Arch          string            `json:"arch"`
 	Stage         int               `json:"stage"`
 	Verified      bool              `json:"verified"`
+	FromCache     bool              `json:"from_cache,omitempty"`
 	Packages      map[string]string `json:"packages"`                 // pkg name -> out output_hash
 	Realisations  []string          `json:"realisations,omitempty"`   // committed input_hashes
 	ShellPackages []string          `json:"shell_packages,omitempty"` // ordered out hashes for interactive shell fallback (bash, glibc, busybox)

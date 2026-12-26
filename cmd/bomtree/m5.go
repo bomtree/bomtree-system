@@ -28,8 +28,8 @@ func cmdApply(ctx context.Context, args []string) error {
 	bootDir := fs.String("boot", "/boot", "path to ESP/systemd-boot directory (empty to skip)")
 	wsFile := fs.String("f", "/etc/bomtree/system.bt", "path to system.bt manifest")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	cacheURL := fs.String("cache", "", "optional remote binary cache URL")
-	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache)")
+	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (env BOMTREE_CACHE)")
+	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	kernelPath := fs.String("kernel", "", "optional kernel image path to hash & copy to ESP")
@@ -61,20 +61,9 @@ func cmdApply(ctx context.Context, args []string) error {
 		}
 	}
 
-	var remote *cache.Client
-	var policy *cache.TrustPolicy
-	if *cacheURL != "" {
-		if *keysFile == "" {
-			return fmt.Errorf("--keys <keys.bt> is required when --cache is specified")
-		}
-		remote, err = cache.NewClient(*cacheURL)
-		if err != nil {
-			return err
-		}
-		policy, err = cache.EvalTrustPolicy(*keysFile)
-		if err != nil {
-			return err
-		}
+	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	if err != nil {
+		return err
 	}
 
 	mgr := repo.NewManager(*storeDir, ws.Aliases())
@@ -365,6 +354,9 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	runFull := fs.Bool("run", false, "execute full-repository Stage 0->3 bootstrap against --repo / --rev")
 	repoURL := fs.String("repo", "", "package repository URL or local path (used with --run)")
 	repoRev := fs.String("rev", "", "package repository tag or commit SHA (used with --run)")
+	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL to pull signed base (env BOMTREE_CACHE)")
+	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
+	pushCacheURL := fs.String("push-cache", "", "optional remote cache URL to push committed realisations after bootstrap")
 	signKeyPath := fs.String("sign-key", "", "optional private key file to sign verified Stage 2/3 realisations")
 	builderID := fs.String("builder-id", "bootstrap-local", "builder ID recorded in signatures")
 	keyID := fs.String("key-id", "bootstrap", "key ID matching keys.bt")
@@ -396,6 +388,11 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+	}
+
+	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	if err != nil {
+		return err
 	}
 
 	if *mini {
@@ -431,18 +428,44 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 			prog = os.Stderr
 		}
 		rep, err := bootstrap.RunGraph(ctx, bootstrap.GraphOptions{
-			StoreDir:   *storeDir,
-			WorkDir:    *workDir,
-			RepoURL:    *repoURL,
-			RepoRev:    *repoRev,
-			Arch:       *arch,
-			MaxStage:   bootstrap.Stage(*maxStage),
-			StagesFile: effectiveStagesFile,
-			SigningKey: signer,
-			BuilderID:  *builderID,
-			KeyID:      *keyID,
-			Progress:   prog,
+			StoreDir:    *storeDir,
+			WorkDir:     *workDir,
+			RepoURL:     *repoURL,
+			RepoRev:     *repoRev,
+			Arch:        *arch,
+			MaxStage:    bootstrap.Stage(*maxStage),
+			StagesFile:  effectiveStagesFile,
+			SigningKey:  signer,
+			BuilderID:   *builderID,
+			KeyID:       *keyID,
+			RemoteCache: remote,
+			TrustPolicy: policy,
+			Progress:    prog,
 		})
+		if err == nil && *pushCacheURL != "" && len(rep.Committed) > 0 {
+			pushClient, pushErr := cache.NewClient(*pushCacheURL)
+			if pushErr != nil {
+				err = pushErr
+			} else {
+				st := store.New(*storeDir)
+				// Avoid double-signing if RunGraph already signed committed realisations.
+				var pushSigner *store.Signer
+				if !rep.Signed {
+					pushSigner = signer
+				}
+				for _, inHash := range rep.Committed {
+					stats, perr := pushClient.PushRealisation(ctx, st, inHash, pushSigner, *builderID, *keyID)
+					if perr != nil {
+						err = fmt.Errorf("pushing %s to %s: %w", inHash, *pushCacheURL, perr)
+						break
+					}
+					if !*asJSON {
+						fmt.Fprintf(os.Stderr, "[bootstrap] pushed %s (blobs=%d skipped=%d manifests=%d)\n",
+							inHash, stats.UploadedBlobs, stats.SkippedBlobs, stats.UploadedManifests)
+					}
+				}
+			}
+		}
 		if *asJSON {
 			_ = printJSON(rep)
 			return err
@@ -450,13 +473,12 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Bootstrap graph (%s) completed: stages=%d verified=%v signed=%v committed=%d duration=%dms\n",
-			rep.Arch, len(rep.Stages), rep.Verified, rep.Signed, len(rep.Committed), rep.DurationMs)
+		fmt.Printf("Bootstrap graph (%s) completed: stages=%d verified=%v signed=%v from_cache=%v committed=%d duration=%dms\n",
+			rep.Arch, len(rep.Stages), rep.Verified, rep.Signed, rep.FromCache, len(rep.Committed), rep.DurationMs)
 		return nil
 	}
 
 	var cfg *bootstrap.StagesConfig
-	var err error
 	sourceLabel := effectiveStagesFile
 	if effectiveStagesFile != "" {
 		cfg, err = bootstrap.LoadStagesConfig(effectiveStagesFile)
