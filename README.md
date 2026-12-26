@@ -40,7 +40,7 @@ Installs `bomtree` to `~/.local/bin/bomtree` and initializes `~/.local/share/bom
 ./install/install-user.sh --version latest
 ```
 
-Optional flags: `--from-source`, `--bin-dir DIR`, `--store DIR`, `--full-bootstrap` (Stage 0 → Stage 3 bit-identical verification), `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`, `--cache URL`, `--no-cache`, `--keys FILE`.
+Optional flags: `--from-source`, `--bin-dir DIR`, `--store DIR`, `--full-bootstrap` (Stage 0 → Stage 3 bit-identical verification), `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`, `--cache [URL]`, `--no-cache`, `--keys FILE`.
 
 By default, `install-user.sh` runs a **Stage 0 → Stage 1** native bootstrap (17 core packages, ~20–30 min on first run; skipped on re-runs if already bootstrapped) so `bomtree shell <pkg>` works immediately without `--host-toolchain`. On Ubuntu 24.04+, `install-user.sh` never invokes `sudo` — if AppArmor blocks unprivileged user namespaces, it prints the exact `/etc/apparmor.d/bomtree` profile command and exits so you can apply it and re-run.
 
@@ -62,28 +62,30 @@ sudo ./install/install-daemon.sh --version latest
 sudo usermod -aG bomtree "$USER"
 ```
 
-Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`, `--full-bootstrap`, `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`, `--cache URL`, `--no-cache`, `--keys FILE`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
+Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`, `--full-bootstrap`, `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`, `--cache [URL]`, `--no-cache`, `--keys FILE`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
 
 ### Using a Binary Cache
 
-A static HTTP(S), S3/R2, or `file://` binary cache lets installers pull the signed native base in seconds instead of compiling Stage 0 → 1 locally. The installers include the default public key (`bootstrap-ci`, also in [install/keys.bt](install/keys.bt)) for `https://cache.bomtree.org`, use the cache **only during bootstrap** by default, and leave post-bootstrap caching off:
+A static HTTP(S), S3/R2, or `file://` binary cache lets installers pull the signed native base in seconds instead of compiling Stage 0 → 1 locally. The installers include the default public key (`bootstrap-ci`, also in [install/keys.bt](install/keys.bt)) for `https://cache.bomtree.org`. For new installations, the installers use this cache during bootstrap **and** persist `~/.config/bomtree/cache.bt` or `/etc/bomtree/cache.bt` (plus `keys.bt`) for future `bomtree` commands unless `--no-cache` is passed. On re-installs, an existing `cache.bt` is preserved unless `--cache` or `BOMTREE_CACHE` is set:
 
 ```bash
 # On the builder: generate a hybrid PQ keypair, bootstrap Stage 0 -> 3, and push
 bomtree keygen --out-priv builder.key --out-pub builder.pub
 bomtree bootstrap --run --stage 3 --sign-key builder.key --push-cache s3://my-bomtree-cache
 
-# Default: use https://cache.bomtree.org during bootstrap only (no cache configured after install)
+# Default: use https://cache.bomtree.org during bootstrap AND persist cache.bt + keys.bt
 ./install/install-user.sh
+sudo ./install/install-daemon.sh
 
-# Disable cache even during bootstrap
+# Disable cache during bootstrap and leave post-bootstrap caching unconfigured
 ./install/install-user.sh --no-cache
+sudo ./install/install-daemon.sh --no-cache
 
-# Use default cache during bootstrap AND persist it after install (~/.config/bomtree/cache.bt or /etc/bomtree/cache.bt)
+# Explicitly set (or overwrite an existing) default cache configuration
 ./install/install-user.sh --cache
 sudo ./install/install-daemon.sh --cache
 
-# Use a custom cache URL during bootstrap AND persist it after install
+# Use a custom cache URL during bootstrap AND persist/overwrite it after install
 ./install/install-user.sh --cache https://cache.example.org --keys ./keys.bt
 sudo ./install/install-daemon.sh --cache https://cache.example.org --keys ./keys.bt
 

@@ -65,9 +65,12 @@ jobs:
             else
               sh install/install-user.sh --from-source
             fi
+            test -f "${HOME}/.config/bomtree/cache.bt"
+            test -f "${HOME}/.config/bomtree/keys.bt"
           else
             echo "::warning::Remote binary cache ${CACHE_URL} returned HTTP ${HTTP_CODE:-error}; falling back to --no-cache"
             sh install/install-user.sh --from-source --no-cache
+            test ! -e "${HOME}/.config/bomtree/cache.bt"
           fi
           test -x "${HOME}/.local/bin/bomtree"
           test -f "${HOME}/.local/share/bomtree/bootstrap/${ARCH}/base.json"

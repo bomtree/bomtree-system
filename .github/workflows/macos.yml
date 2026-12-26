@@ -50,6 +50,7 @@ jobs:
             --bin-dir "$RUNNER_TEMP/bomtree-bin" \
             --store "$RUNNER_TEMP/bomtree-store" \
             --no-cache
+          test ! -e "${HOME}/.config/bomtree/cache.bt"
           "$RUNNER_TEMP/bomtree-bin/bomtree" bootstrap --run --store "$RUNNER_TEMP/bomtree-store"
       - name: Smoke test Mach-O @loader_path/@rpath and ad-hoc codesign
         run: |

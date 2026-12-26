@@ -53,9 +53,12 @@ jobs:
             else
               sudo env "PATH=$PATH" sh install/install-daemon.sh --from-source
             fi
+            test -f /etc/bomtree/cache.bt
+            test -f /etc/bomtree/keys.bt
           else
             echo "::warning::Remote binary cache ${CACHE_URL} returned HTTP ${HTTP_CODE:-error}; falling back to --no-cache"
             sudo env "PATH=$PATH" sh install/install-daemon.sh --from-source --no-cache
+            test ! -e /etc/bomtree/cache.bt
           fi
           test -x /usr/local/bin/bomtree
           test -x /usr/local/bin/bomtreed
