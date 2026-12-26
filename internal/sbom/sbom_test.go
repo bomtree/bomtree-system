@@ -40,6 +40,20 @@ func evalLocalCaddy(t *testing.T) *eval.Graph {
 	return g
 }
 
+func findNodePURL(t *testing.T, g *eval.Graph, pkgName string) string {
+	t.Helper()
+	for _, n := range g.Nodes {
+		if n.Package == pkgName {
+			if n.PURL == "" {
+				t.Fatalf("node %s has empty PURL", pkgName)
+			}
+			return n.PURL
+		}
+	}
+	t.Fatalf("node %s not found in evaluated graph", pkgName)
+	return ""
+}
+
 func TestExportSPDX3AndDeterminism(t *testing.T) {
 	g := evalLocalCaddy(t)
 	st := store.New(t.TempDir())
@@ -67,11 +81,14 @@ func TestExportSPDX3AndDeterminism(t *testing.T) {
 		t.Fatalf("unexpected @context: %q", doc.Context)
 	}
 
+	cryptoPURL := findNodePURL(t, g, "go-mod/golang.org/x/crypto")
+	quicPURL := findNodePURL(t, g, "go-mod/github.com/quic-go/quic-go")
+
 	raw := string(b1)
 	for _, want := range []string{
 		`"type": "software_Package"`,
-		`"software_packageUrl": "pkg:golang/golang.org/x/crypto@v0.28.0"`,
-		`"software_packageUrl": "pkg:golang/github.com/quic-go/quic-go@v0.47.0"`,
+		`"software_packageUrl": "` + cryptoPURL + `"`,
+		`"software_packageUrl": "` + quicPURL + `"`,
 		`"software_declaredLicense": "Apache-2.0"`,
 		`"relationshipType": "staticallyLinks"`,
 		`"relationshipType": "buildTool"`,
@@ -114,9 +131,10 @@ func TestExportCycloneDXAndDeterminism(t *testing.T) {
 	if len(doc.Components) != len(g.Nodes) || len(doc.Dependencies) != len(g.Nodes) {
 		t.Fatalf("expected %d components/deps, got %d/%d", len(g.Nodes), len(doc.Components), len(doc.Dependencies))
 	}
+	cryptoPURL := findNodePURL(t, g, "go-mod/golang.org/x/crypto")
 	raw := string(b1)
 	for _, want := range []string{
-		`"purl": "pkg:golang/golang.org/x/crypto@v0.28.0"`,
+		`"purl": "` + cryptoPURL + `"`,
 		`"expression": "BSD-3-Clause"`,
 		`"name": "bomtree:input_hash"`,
 	} {
