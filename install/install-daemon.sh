@@ -6,6 +6,8 @@
 set -eu
 
 VERSION="${BOMTREE_VERSION:-latest}"
+VERSION_SET=0
+FROM_SOURCE=0
 FROM_DIR=""
 PREFIX="/usr/local"
 STORE_DIR="/bomtree"
@@ -13,14 +15,37 @@ RUN_DIR="/run/bomtree"
 GROUP_NAME="bomtree"
 REPO="bomtree/bomtree-system"
 
+find_go() {
+  if command -v go >/dev/null 2>&1; then
+    command -v go
+    return 0
+  fi
+  sudo_home=""
+  if [ -n "${SUDO_USER:-}" ] && command -v getent >/dev/null 2>&1; then
+    sudo_home="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+  fi
+  for candidate in /usr/local/go/bin/go /usr/bin/go /snap/bin/go "${HOME}/go/bin/go" ${sudo_home:+"${sudo_home}/go/bin/go"}; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --from-dir)
       FROM_DIR="$2"
       shift 2
       ;;
+    --from-source)
+      FROM_SOURCE=1
+      shift
+      ;;
     --version)
       VERSION="$2"
+      VERSION_SET=1
       shift 2
       ;;
     --prefix)
@@ -32,7 +57,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install-daemon.sh [--from-dir DIR | --version VER] [--prefix DIR] [--store DIR]"
+      echo "Usage: install-daemon.sh [--from-source | --from-dir DIR | --version VER] [--prefix DIR] [--store DIR]"
       exit 0
       ;;
     *)
@@ -75,11 +100,44 @@ case "$arch" in
     ;;
 esac
 
+script_dir=""
+repo_root=""
+if [ -f "$0" ]; then
+  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  if [ -f "${script_dir}/../go.mod" ] && [ -d "${script_dir}/../cmd/bomtree" ] && [ -d "${script_dir}/../cmd/bomtreed" ]; then
+    repo_root="$(cd "${script_dir}/.." && pwd)"
+  fi
+fi
+
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 if [ -n "$FROM_DIR" ]; then
   src_dir="$FROM_DIR"
+elif [ "$FROM_SOURCE" -eq 1 ] || { [ -n "$repo_root" ] && [ "$VERSION_SET" -eq 0 ] && [ -z "${BOMTREE_VERSION:-}" ]; }; then
+  if [ -z "$repo_root" ]; then
+    echo "install-daemon: --from-source must be run from inside a bomtree-system checkout" >&2
+    exit 1
+  fi
+  GO_BIN="$(find_go || true)"
+  if [ -z "$GO_BIN" ]; then
+    echo "install-daemon: go is required to build from source (install Go or pass --from-dir DIR / --version VER)" >&2
+    exit 1
+  fi
+  echo "Building bomtree and bomtreed from source (${repo_root})..."
+  mkdir -p "${tmp_dir}/build"
+  if [ -n "${SUDO_USER:-}" ] && command -v sudo >/dev/null 2>&1; then
+    chmod 0755 "$tmp_dir"
+    chown "$SUDO_USER" "${tmp_dir}/build"
+    (cd "$repo_root" && \
+      sudo -u "$SUDO_USER" env CGO_ENABLED=0 "$GO_BIN" build -trimpath -o "${tmp_dir}/build/bomtree" ./cmd/bomtree && \
+      sudo -u "$SUDO_USER" env CGO_ENABLED=0 "$GO_BIN" build -trimpath -o "${tmp_dir}/build/bomtreed" ./cmd/bomtreed)
+  else
+    (cd "$repo_root" && \
+      CGO_ENABLED=0 "$GO_BIN" build -trimpath -o "${tmp_dir}/build/bomtree" ./cmd/bomtree && \
+      CGO_ENABLED=0 "$GO_BIN" build -trimpath -o "${tmp_dir}/build/bomtreed" ./cmd/bomtreed)
+  fi
+  src_dir="${tmp_dir}/build"
 else
   base_url="https://github.com/${REPO}/releases/${VERSION}/download"
   if [ "$VERSION" != "latest" ]; then
@@ -134,16 +192,17 @@ done
 install -d -m 0755 "$RUN_DIR"
 
 # Install and enable systemd units when available.
-script_dir="$(cd "$(dirname "$0")" && pwd)"
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
   unit_dir="/etc/systemd/system"
-  if [ -d "${script_dir}/systemd" ]; then
+  if [ -n "$script_dir" ] && [ -d "${script_dir}/systemd" ]; then
     install -m 0644 "${script_dir}/systemd/bomtreed.service" "${unit_dir}/bomtreed.service"
     install -m 0644 "${script_dir}/systemd/bomtree-gc.service" "${unit_dir}/bomtree-gc.service"
     install -m 0644 "${script_dir}/systemd/bomtree-gc.timer" "${unit_dir}/bomtree-gc.timer"
   fi
   systemctl daemon-reload
-  systemctl enable --now bomtreed.service bomtree-gc.timer
+  systemctl enable bomtreed.service bomtree-gc.timer
+  systemctl restart bomtreed.service
+  systemctl start bomtree-gc.timer
   echo "bomtreed enabled and started via systemd."
 else
   echo "No active systemd detected. Run bomtreed via your init system (OpenRC/runit/s6):"

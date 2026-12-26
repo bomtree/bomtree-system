@@ -6,10 +6,26 @@
 set -eu
 
 VERSION="${BOMTREE_VERSION:-latest}"
+VERSION_SET=0
+FROM_SOURCE=0
 FROM_DIR=""
 BIN_DIR="${XDG_BIN_HOME:-${HOME}/.local/bin}"
 STORE_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/bomtree"
 REPO="bomtree/bomtree-system"
+
+find_go() {
+  if command -v go >/dev/null 2>&1; then
+    command -v go
+    return 0
+  fi
+  for candidate in /usr/local/go/bin/go /usr/bin/go /snap/bin/go "${HOME}/go/bin/go"; do
+    if [ -x "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -17,8 +33,13 @@ while [ "$#" -gt 0 ]; do
       FROM_DIR="$2"
       shift 2
       ;;
+    --from-source)
+      FROM_SOURCE=1
+      shift
+      ;;
     --version)
       VERSION="$2"
+      VERSION_SET=1
       shift 2
       ;;
     --bin-dir)
@@ -30,7 +51,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install-user.sh [--from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR]"
+      echo "Usage: install-user.sh [--from-source | --from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR]"
       exit 0
       ;;
     *)
@@ -55,11 +76,33 @@ case "$arch" in
     ;;
 esac
 
+script_dir=""
+repo_root=""
+if [ -f "$0" ]; then
+  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  if [ -f "${script_dir}/../go.mod" ] && [ -d "${script_dir}/../cmd/bomtree" ]; then
+    repo_root="$(cd "${script_dir}/.." && pwd)"
+  fi
+fi
+
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 if [ -n "$FROM_DIR" ]; then
   src_dir="$FROM_DIR"
+elif [ "$FROM_SOURCE" -eq 1 ] || { [ -n "$repo_root" ] && [ "$VERSION_SET" -eq 0 ] && [ -z "${BOMTREE_VERSION:-}" ]; }; then
+  if [ -z "$repo_root" ]; then
+    echo "install-user: --from-source must be run from inside a bomtree-system checkout" >&2
+    exit 1
+  fi
+  GO_BIN="$(find_go || true)"
+  if [ -z "$GO_BIN" ]; then
+    echo "install-user: go is required to build from source (install Go or pass --from-dir DIR / --version VER)" >&2
+    exit 1
+  fi
+  echo "Building bomtree from source (${repo_root})..."
+  (cd "$repo_root" && CGO_ENABLED=0 "$GO_BIN" build -trimpath -o "${tmp_dir}/bomtree" ./cmd/bomtree)
+  src_dir="$tmp_dir"
 else
   base_url="https://github.com/${REPO}/releases/${VERSION}/download"
   if [ "$VERSION" != "latest" ]; then

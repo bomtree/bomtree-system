@@ -32,14 +32,15 @@ Bomtree can be used as an isolated shell/package manager on any modern Linux dis
 Installs `bomtree` to `~/.local/bin/bomtree` and initializes `~/.local/share/bomtree`:
 
 ```bash
-# From a local build directory (e.g. ./dist containing bomtree)
-./install/install-user.sh --from-dir ./dist
+# Inside a bomtree-system checkout (automatically builds from source)
+./install/install-user.sh
 
-# Or from a GitHub release
+# Or from a prebuilt directory / GitHub release
+./install/install-user.sh --from-dir ./dist
 ./install/install-user.sh --version latest
 ```
 
-Optional flags: `--bin-dir DIR`, `--store DIR`.
+Optional flags: `--from-source`, `--bin-dir DIR`, `--store DIR`.
 
 Rootless mode uses unprivileged Linux user+mount namespaces. If `erofsfuse` is installed, `.cfs` images are mounted via FUSE; otherwise Bomtree automatically falls back to a materialized symlink/hardlink `/usr` tree.
 
@@ -48,17 +49,18 @@ Rootless mode uses unprivileged Linux user+mount namespaces. If `erofsfuse` is i
 Installs `bomtree` and `bomtreed` to `/usr/local/bin`, creates the `bomtree` system group, initializes `/bomtree` and `/run/bomtree`, and installs/enables systemd units (`bomtreed.service`, `bomtree-gc.service`, `bomtree-gc.timer`) when systemd is active:
 
 ```bash
-# From a local build directory (./dist containing bomtree and bomtreed)
-sudo ./install/install-daemon.sh --from-dir ./dist
+# Inside a bomtree-system checkout (automatically builds from source)
+sudo ./install/install-daemon.sh
 
-# Or from a GitHub release
+# Or from a prebuilt directory / GitHub release
+sudo ./install/install-daemon.sh --from-dir ./dist
 sudo ./install/install-daemon.sh --version latest
 
 # Allow your user to talk to /run/bomtree/bomtreed.sock
 sudo usermod -aG bomtree "$USER"
 ```
 
-Optional flags: `--prefix DIR`, `--store DIR`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
+Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
 
 ### Ubuntu 24.04+ AppArmor
 
