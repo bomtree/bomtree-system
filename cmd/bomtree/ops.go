@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/lockfile"
 	"github.com/bomtree/bomtree-system/internal/repo"
+	"github.com/bomtree/bomtree-system/internal/selfupdate"
 	"github.com/bomtree/bomtree-system/internal/sysconfig"
 )
 
@@ -201,9 +203,37 @@ func cmdUpgrade(ctx context.Context, args []string) error {
 	varLibDir := fs.String("var-lib", "/var/lib/bomtree", "path to /var/lib/bomtree directory")
 	bootDir := fs.String("boot", "/boot", "path to ESP/systemd-boot directory (empty to skip)")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
+	noSelfUpdate := fs.Bool("no-self-update", false, "skip checking for bomtree/bomtreed updates")
+	var yes bool
+	fs.BoolVar(&yes, "y", false, "install new bomtree/bomtreed version without prompting")
+	fs.BoolVar(&yes, "yes", false, "install new bomtree/bomtreed version without prompting")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	wsExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "f" {
+			wsExplicit = true
+		}
+	})
+
+	if !*noSelfUpdate {
+		updatedPath, err := maybeSelfUpdateBeforeUpgrade(ctx, os.Stdin, os.Stderr, yes, selfupdate.Options{})
+		if err != nil {
+			return err
+		}
+		if !wsExplicit {
+			if _, statErr := os.Stat(*wsFile); os.IsNotExist(statErr) {
+				fmt.Println("No /etc/bomtree/system.bt found; skipping OS generation upgrade.")
+				return nil
+			}
+		}
+		if updatedPath != "" {
+			reexecArgs := append([]string{updatedPath, "upgrade", "--no-self-update"}, args...)
+			return syscall.Exec(updatedPath, reexecArgs, os.Environ())
+		}
+	}
+
 	outLock := siblingLockPath(*wsFile, *lockPath)
 	if err := lockWorkspaceSystem(ctx, *storeDir, *wsFile, outLock, *targetArch); err != nil {
 		return fmt.Errorf("updating lockfile %s: %w", outLock, err)

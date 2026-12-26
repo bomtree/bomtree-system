@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/bomtree/bomtree-system/internal/daemon"
+	"github.com/bomtree/bomtree-system/internal/version"
 )
 
 func main() {
@@ -18,7 +19,13 @@ func main() {
 	runDir := flag.String("run-dir", daemon.DefaultRunDir, "path to runtime directory (/run/bomtree)")
 	socketPath := flag.String("socket", daemon.DefaultSocketPath, "path to Unix domain socket")
 	groupName := flag.String("group", "bomtree", "Unix group granted socket access when running as root")
+	showVersion := flag.Bool("version", false, "print bomtreed version and exit")
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("bomtreed %s\n", version.Version)
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
