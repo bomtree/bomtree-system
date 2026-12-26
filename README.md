@@ -329,3 +329,7 @@ bomtree bootstrap --run \
   --work-dir /tmp/bt-work \
   --sign-key builder.key
 ```
+
+## License
+
+Bomtree system tooling is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
