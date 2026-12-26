@@ -29,6 +29,7 @@ type Options struct {
 	SigningKey       *store.Signer
 	RemoteCache      *cache.Client
 	TrustPolicy      *cache.TrustPolicy
+	PullSplits       []string // optional root/runtime splits to verify/pull from cache (defaults to ["out"]; build deps always include "out" and "dev")
 }
 
 // BuildStatus describes how a node was satisfied during BuildGraph.
@@ -93,6 +94,7 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 	for _, r := range g.Roots {
 		rootSet[r] = true
 	}
+	reqSplits := computeRequiredSplits(g, b.Opts.PullSplits)
 
 	for _, id := range order {
 		node := g.Nodes[id]
@@ -110,7 +112,7 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 				Outputs:   map[string]string{},
 			}
 		} else {
-			nr, err = b.buildBinaryNode(ctx, g, node, res.Nodes)
+			nr, err = b.buildBinaryNode(ctx, g, node, res.Nodes, reqSplits[id])
 		}
 		if err != nil {
 			return nil, fmt.Errorf("building %s:%s: %w", node.Package, node.Version, err)
@@ -141,10 +143,11 @@ func (b *Builder) buildBinaryNode(
 	g *eval.Graph,
 	node *eval.Node,
 	results map[string]*NodeResult,
+	splits []string,
 ) (*NodeResult, error) {
 	// 1. Pre-build input_hash cache hit check (avoids Phase 1 & Phase 2 completely).
 	if cached, err := b.Store.ReadRealisation(node.InputHash); err == nil {
-		if libDir, ok := b.verifyRealisationOutputs(cached); ok {
+		if libDir, ok := b.verifyRealisationOutputs(cached, splits); ok {
 			return &NodeResult{
 				NodeID:             node.ID,
 				Package:            node.Package,
@@ -161,9 +164,9 @@ func (b *Builder) buildBinaryNode(
 
 	// 1b. Remote binary cache substitution (strictly verified before accepting).
 	if b.Opts.RemoteCache != nil && b.Opts.TrustPolicy != nil {
-		pulled, _, pullErr := b.Opts.RemoteCache.PullRealisation(ctx, b.Store, node.InputHash, b.Opts.TrustPolicy)
+		pulled, _, pullErr := b.Opts.RemoteCache.PullRealisation(ctx, b.Store, node.InputHash, b.Opts.TrustPolicy, splits...)
 		if pullErr == nil {
-			libDir, _ := b.verifyRealisationOutputs(pulled)
+			libDir, _ := b.verifyRealisationOutputs(pulled, splits)
 			return &NodeResult{
 				NodeID:             node.ID,
 				Package:            node.Package,
@@ -187,7 +190,7 @@ func (b *Builder) buildBinaryNode(
 		return nil, err
 	}
 	if cached, err := b.Store.ReadRealisation(effHash); err == nil {
-		if libDir, ok := b.verifyRealisationOutputs(cached); ok {
+		if libDir, ok := b.verifyRealisationOutputs(cached, splits); ok {
 			alias := &store.Realisation{
 				InputHash:          node.InputHash,
 				EffectiveInputHash: effHash,
@@ -508,11 +511,87 @@ func (b *Builder) signIfConfigured(r *store.Realisation) error {
 	return store.SignRealisation(r, builderID, keyID, b.Opts.SigningKey)
 }
 
-func (b *Builder) verifyRealisationOutputs(r *store.Realisation) (libDir string, ok bool) {
+// computeRequiredSplits computes, for each node in g, the minimal set of output splits
+// needed for the build: rootSplits (default ["out"]) for roots and their transitive
+// runtime_deps, plus ["out", "dev"] for any node reachable via BuildDeps (and their
+// transitive runtime_deps).
+func computeRequiredSplits(g *eval.Graph, rootSplits []string) map[string][]string {
+	if len(rootSplits) == 0 {
+		rootSplits = []string{"out"}
+	}
+	sets := make(map[string]map[string]bool, len(g.Nodes))
+	addSplits := func(id string, splits ...string) {
+		m := sets[id]
+		if m == nil {
+			m = make(map[string]bool, len(splits))
+			sets[id] = m
+		}
+		for _, s := range splits {
+			if s != "" {
+				m[s] = true
+			}
+		}
+	}
+
+	var markRuntime func(id string, visited map[string]bool, splits ...string)
+	markRuntime = func(id string, visited map[string]bool, splits ...string) {
+		if visited[id] {
+			return
+		}
+		visited[id] = true
+		n, ok := g.Nodes[id]
+		if !ok {
+			return
+		}
+		addSplits(id, splits...)
+		for _, rdep := range n.RuntimeDeps {
+			markRuntime(rdep, visited, splits...)
+		}
+	}
+
+	rootVisited := make(map[string]bool)
+	for _, r := range g.Roots {
+		markRuntime(r, rootVisited, rootSplits...)
+	}
+
+	buildVisited := make(map[string]bool)
+	for _, n := range g.Nodes {
+		for _, bdep := range n.BuildDeps {
+			markRuntime(bdep, buildVisited, "out", "dev")
+		}
+	}
+
+	out := make(map[string][]string, len(sets))
+	for id, m := range sets {
+		list := make([]string, 0, len(m))
+		for s := range m {
+			list = append(list, s)
+		}
+		sort.Strings(list)
+		out[id] = list
+	}
+	return out
+}
+
+func (b *Builder) verifyRealisationOutputs(r *store.Realisation, splits []string) (libDir string, ok bool) {
 	if len(r.Outputs) == 0 {
 		return "", false
 	}
+	var wanted map[string]bool
+	if len(splits) > 0 {
+		wanted = make(map[string]bool, len(splits))
+		for _, s := range splits {
+			if s != "" {
+				wanted[s] = true
+			}
+		}
+	}
+	checked := 0
 	for split, outHash := range r.Outputs {
+		if wanted != nil && !wanted[split] {
+			continue
+		}
+		checked++
 		m, err := b.Store.ReadPkgManifestByHash(outHash, split)
 		if err != nil {
 			return "", false
@@ -523,6 +602,9 @@ func (b *Builder) verifyRealisationOutputs(r *store.Realisation) (libDir string,
 		if split == "out" {
 			libDir = m.LibDir
 		}
+	}
+	if checked == 0 {
+		return "", false
 	}
 	return libDir, true
 }

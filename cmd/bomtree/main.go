@@ -1150,11 +1150,12 @@ func cmdCache(ctx context.Context, args []string) error {
 		cacheURL := fs.String("cache", "", "remote cache URL (file://, http(s)://, s3://)")
 		keysFile := fs.String("keys", "", "path to keys.bt trust policy")
 		storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+		splitsFlag := fs.String("splits", "", "comma-separated output splits to pull (default: all)")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if *cacheURL == "" || *keysFile == "" || fs.NArg() != 1 {
-			return fmt.Errorf("usage: bomtree cache pull --cache <url> --keys <keys.bt> [--store DIR] <input-hash>")
+			return fmt.Errorf("usage: bomtree cache pull --cache <url> --keys <keys.bt> [--store DIR] [--splits out,dev] <input-hash>")
 		}
 		client, err := cache.NewClient(*cacheURL)
 		if err != nil {
@@ -1164,13 +1165,19 @@ func cmdCache(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		var splits []string
+		for _, s := range strings.Split(*splitsFlag, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				splits = append(splits, s)
+			}
+		}
 		st := store.New(*storeDir)
-		r, stats, err := client.PullRealisation(ctx, st, fs.Arg(0), policy)
+		r, stats, err := client.PullRealisation(ctx, st, fs.Arg(0), policy, splits...)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("pulled %s (%s:%s, blobs=%d skipped=%d manifests=%d)\n",
-			r.InputHash, r.Package, r.Version, stats.DownloadedBlobs, stats.SkippedBlobs, stats.DownloadedManifests)
+		fmt.Printf("pulled %s (%s:%s, blobs=%d skipped_blobs=%d manifests=%d skipped_manifests=%d)\n",
+			r.InputHash, r.Package, r.Version, stats.DownloadedBlobs, stats.SkippedBlobs, stats.DownloadedManifests, stats.SkippedManifests)
 		return nil
 
 	default:

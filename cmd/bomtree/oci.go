@@ -322,6 +322,7 @@ func cmdOCI(ctx context.Context, args []string) error {
 		HostProvidedPkgs: parseHostPkgs(*hostToolchain, *hostPkgs),
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
+		PullSplits:       outputs,
 	})
 
 	var (

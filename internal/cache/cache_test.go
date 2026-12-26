@@ -279,3 +279,129 @@ func TestS3SigV4AndDirBackend(t *testing.T) {
 		t.Fatalf("unexpected S3 path: %q", gotPath)
 	}
 }
+
+func TestPullRealisationSplitFiltering(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := &TrustPolicy{
+		Keys:   map[string]*store.Verifier{"b1": pub},
+		Quorum: 1,
+	}
+
+	inputHash := "sha256:" + strings.Repeat("d", 64)
+	stSrc := store.New(t.TempDir())
+	if err := stSrc.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+
+	splitBodies := map[string][]byte{
+		"out":   []byte("runtime-bin"),
+		"dev":   []byte("header-file"),
+		"doc":   []byte("man-page"),
+		"debug": []byte("dwarf-syms"),
+	}
+	outputs := make(map[string]string, len(splitBodies))
+	for split, body := range splitBodies {
+		digest, size, err := stSrc.PutBlob(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "binary",
+			Package:       "openssl",
+			Version:       "3.4.0",
+			Output:        split,
+			TargetArch:    "x86_64",
+			Entries: []store.Entry{
+				{Path: "usr/share/" + split, Type: "reg", Mode: 0o644, Size: size, SHA256: digest},
+			},
+		}
+		h, err := m.ComputeOutputHash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.OutputHash = h
+		if _, err := stSrc.WritePkgManifest(m); err != nil {
+			t.Fatal(err)
+		}
+		outputs[split] = h
+	}
+	r := &store.Realisation{
+		FormatVersion:      store.FormatVersion,
+		InputHash:          inputHash,
+		EffectiveInputHash: inputHash,
+		Package:            "openssl",
+		Version:            "3.4.0",
+		TargetArch:         "x86_64",
+		Outputs:            outputs,
+	}
+	if err := stSrc.WriteRealisation(inputHash, r); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := NewClient("file://" + t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.PushRealisation(ctx, stSrc, inputHash, priv, "ci-1", "b1"); err != nil {
+		t.Fatalf("PushRealisation: %v", err)
+	}
+
+	// Pull only "out".
+	stDst := store.New(t.TempDir())
+	pulled, stats1, err := client.PullRealisation(ctx, stDst, inputHash, policy, "out")
+	if err != nil {
+		t.Fatalf("PullRealisation(out): %v", err)
+	}
+	if stats1.DownloadedManifests != 1 || stats1.DownloadedBlobs != 1 || stats1.SkippedManifests != 0 {
+		t.Fatalf("unexpected stats1: %+v", stats1)
+	}
+	// Full realisation JSON (all 4 outputs) is preserved locally so signatures remain valid.
+	if len(pulled.Outputs) != 4 {
+		t.Fatalf("expected full 4-output map in realisation, got %v", pulled.Outputs)
+	}
+	if _, err := stDst.ReadPkgManifestByHash(outputs["out"], "out"); err != nil {
+		t.Fatalf("expected out manifest locally: %v", err)
+	}
+	for _, s := range []string{"dev", "doc", "debug"} {
+		if _, err := stDst.ReadPkgManifestByHash(outputs[s], s); !os.IsNotExist(err) {
+			t.Fatalf("expected %s manifest NOT to be pulled, err=%v", s, err)
+		}
+	}
+
+	// Pushing from a partial local store must fail clearly instead of referencing dangling manifests.
+	if _, err := client.PushRealisation(ctx, stDst, inputHash, nil, "", ""); err == nil || !strings.Contains(err.Error(), "partial pull") {
+		t.Fatalf("expected partial pull error on push, got: %v", err)
+	}
+
+	// Incremental pull for "out", "dev" skips "out" and downloads only "dev".
+	_, stats2, err := client.PullRealisation(ctx, stDst, inputHash, policy, "out", "dev")
+	if err != nil {
+		t.Fatalf("PullRealisation(out, dev): %v", err)
+	}
+	if stats2.SkippedManifests != 1 || stats2.DownloadedManifests != 1 || stats2.SkippedBlobs != 1 || stats2.DownloadedBlobs != 1 {
+		t.Fatalf("unexpected stats2: %+v", stats2)
+	}
+	if _, err := stDst.ReadPkgManifestByHash(outputs["dev"], "dev"); err != nil {
+		t.Fatalf("expected dev manifest locally: %v", err)
+	}
+	for _, s := range []string{"doc", "debug"} {
+		if _, err := stDst.ReadPkgManifestByHash(outputs[s], s); !os.IsNotExist(err) {
+			t.Fatalf("expected %s manifest NOT to be pulled, err=%v", s, err)
+		}
+	}
+
+	// Repeat pull verifies full signature and skips both already-present manifests/blobs.
+	_, stats3, err := client.PullRealisation(ctx, stDst, inputHash, policy, "out", "dev")
+	if err != nil {
+		t.Fatalf("PullRealisation repeat: %v", err)
+	}
+	if stats3.SkippedManifests != 2 || stats3.DownloadedManifests != 0 || stats3.SkippedBlobs != 2 || stats3.DownloadedBlobs != 0 {
+		t.Fatalf("unexpected stats3: %+v", stats3)
+	}
+}
+

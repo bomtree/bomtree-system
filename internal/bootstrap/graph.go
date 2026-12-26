@@ -504,7 +504,7 @@ func tryPullBase(
 
 	for _, id := range matOrder {
 		n := g.Nodes[id]
-		r, stats, pullErr := opts.RemoteCache.PullRealisation(ctx, dstStore, n.InputHash, opts.TrustPolicy)
+		r, stats, pullErr := opts.RemoteCache.PullRealisation(ctx, dstStore, n.InputHash, opts.TrustPolicy, "out", "dev")
 		if pullErr != nil {
 			if errors.Is(pullErr, os.ErrNotExist) {
 				return nil, fmt.Errorf("%s:%s (%s): %w", n.Package, n.Version, n.InputHash, os.ErrNotExist)
@@ -512,31 +512,32 @@ func tryPullBase(
 			return nil, fmt.Errorf("%s:%s (%s): %w", n.Package, n.Version, n.InputHash, pullErr)
 		}
 
-		mfs := make(map[string]*store.Manifest, len(r.Outputs))
+		mfs := make(map[string]*store.Manifest, 2)
 		for split, outHash := range r.Outputs {
+			if split != "out" && split != "dev" {
+				continue
+			}
 			m, err := dstStore.ReadPkgManifestByHash(outHash, split)
 			if err != nil {
 				return nil, fmt.Errorf("reading pulled manifest %s (%s): %w", n.Package, split, err)
 			}
 			mfs[split] = m
-			if split == "out" || split == "dev" {
-				if outHash != "" && !seenPinHash[outHash] {
-					seenPinHash[outHash] = true
-					pinPkgHashes = append(pinPkgHashes, outHash)
-				}
-				matRoot := filepath.Join(cacheStageRoot, "mat-tmp")
-				_ = os.RemoveAll(matRoot)
-				if err := dstStore.MaterializeManifest(m, matRoot); err != nil {
+			if outHash != "" && !seenPinHash[outHash] {
+				seenPinHash[outHash] = true
+				pinPkgHashes = append(pinPkgHashes, outHash)
+			}
+			matRoot := filepath.Join(cacheStageRoot, "mat-tmp")
+			_ = os.RemoveAll(matRoot)
+			if err := dstStore.MaterializeManifest(m, matRoot); err != nil {
+				return nil, err
+			}
+			depUsr := filepath.Join(matRoot, "usr")
+			if info, statErr := os.Stat(depUsr); statErr == nil && info.IsDir() {
+				if err := copyOverlayDir(depUsr, cacheUsrDir); err != nil {
 					return nil, err
 				}
-				depUsr := filepath.Join(matRoot, "usr")
-				if info, statErr := os.Stat(depUsr); statErr == nil && info.IsDir() {
-					if err := copyOverlayDir(depUsr, cacheUsrDir); err != nil {
-						return nil, err
-					}
-				}
-				_ = os.RemoveAll(matRoot)
 			}
+			_ = os.RemoveAll(matRoot)
 		}
 		if outHash, ok := r.Outputs["out"]; ok && outHash != "" {
 			pkgOutMap[n.Package] = outHash

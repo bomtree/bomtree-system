@@ -37,6 +37,7 @@ type PullStats struct {
 	DownloadedBlobs     int
 	SkippedBlobs        int
 	DownloadedManifests int
+	SkippedManifests    int
 }
 
 // Client pushes and pulls zstd-compressed content-addressed objects, manifests,
@@ -110,6 +111,9 @@ func (c *Client) PushRealisation(
 		outHash := r.Outputs[out]
 		m, err := st.ReadPkgManifestByHash(outHash, out)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("local realisation %s is missing split %q manifest %s (partial pull; pull all splits before pushing)", r.InputHash, out, outHash)
+			}
 			return nil, fmt.Errorf("reading local manifest %s (%s): %w", outHash, out, err)
 		}
 
@@ -195,20 +199,37 @@ func (c *Client) PushRealisation(
 }
 
 // PullRealisation fetches a remote realisation, strictly verifies its hybrid PQ quorum
-// FIRST (before downloading any manifests or blobs), then verifies every manifest's
-// computed OutputHash and every blob's SHA-256 before committing into st.
+// FIRST (before downloading any manifests or blobs), then verifies every requested
+// manifest's computed OutputHash and every blob's SHA-256 before committing into st.
+// If splits is non-empty, only those output splits present in r.Outputs are fetched;
+// already-present local manifests are reused without re-downloading. The full unmodified
+// realisation JSON is always stored so its signatures remain valid.
 // Returns os.ErrNotExist if the realisation is not present in the cache.
 func (c *Client) PullRealisation(
 	ctx context.Context,
 	st *store.Store,
 	inputHash string,
 	policy *TrustPolicy,
+	splits ...string,
 ) (*store.Realisation, *PullStats, error) {
 	if policy == nil {
 		return nil, nil, fmt.Errorf("trust policy is required for remote cache pulls")
 	}
 	if err := st.EnsureDirs(); err != nil {
 		return nil, nil, err
+	}
+
+	var wanted map[string]bool
+	if len(splits) > 0 {
+		wanted = make(map[string]bool, len(splits))
+		for _, s := range splits {
+			if s != "" {
+				wanted[s] = true
+			}
+		}
+		if len(wanted) == 0 {
+			wanted = nil
+		}
 	}
 
 	inHex := store.TrimHashPrefix(inputHash)
@@ -245,6 +266,9 @@ func (c *Client) PullRealisation(
 	stats := &PullStats{}
 	var outs []string
 	for out := range r.Outputs {
+		if wanted != nil && !wanted[out] {
+			continue
+		}
 		outs = append(outs, out)
 	}
 	sort.Strings(outs)
@@ -252,29 +276,41 @@ func (c *Client) PullRealisation(
 	for _, out := range outs {
 		wantOutHash := r.Outputs[out]
 		outHex := store.TrimHashPrefix(wantOutHash)
-		manifestPath := fmt.Sprintf("pkg/%s-%s.manifest.zst", outHex, store.SafeName(out))
-		compressed, err := c.Backend.Get(ctx, manifestPath)
-		if err != nil {
-			return nil, nil, fmt.Errorf("fetching manifest %s: %w", manifestPath, err)
-		}
-		rawManifest, err := dec.DecodeAll(compressed, nil)
-		if err != nil {
-			return nil, nil, fmt.Errorf("decompressing manifest %s: %w", manifestPath, err)
-		}
 
 		var m store.Manifest
-		if err := json.Unmarshal(rawManifest, &m); err != nil {
-			return nil, nil, fmt.Errorf("parsing manifest %s: %w", manifestPath, err)
+		needWriteManifest := true
+		if localM, err := st.ReadPkgManifestByHash(wantOutHash, out); err == nil {
+			if computedHash, herr := localM.ComputeOutputHash(); herr == nil && store.TrimHashPrefix(computedHash) == outHex {
+				m = *localM
+				needWriteManifest = false
+				stats.SkippedManifests++
+			}
 		}
-		computedHash, err := m.ComputeOutputHash()
-		if err != nil {
-			return nil, nil, err
+
+		if needWriteManifest {
+			manifestPath := fmt.Sprintf("pkg/%s-%s.manifest.zst", outHex, store.SafeName(out))
+			compressed, err := c.Backend.Get(ctx, manifestPath)
+			if err != nil {
+				return nil, nil, fmt.Errorf("fetching manifest %s: %w", manifestPath, err)
+			}
+			rawManifest, err := dec.DecodeAll(compressed, nil)
+			if err != nil {
+				return nil, nil, fmt.Errorf("decompressing manifest %s: %w", manifestPath, err)
+			}
+
+			if err := json.Unmarshal(rawManifest, &m); err != nil {
+				return nil, nil, fmt.Errorf("parsing manifest %s: %w", manifestPath, err)
+			}
+			computedHash, err := m.ComputeOutputHash()
+			if err != nil {
+				return nil, nil, err
+			}
+			if store.TrimHashPrefix(computedHash) != outHex {
+				return nil, nil, fmt.Errorf("remote manifest %s tampered: computed %s, expected %s",
+					manifestPath, computedHash, wantOutHash)
+			}
+			m.OutputHash = computedHash
 		}
-		if store.TrimHashPrefix(computedHash) != outHex {
-			return nil, nil, fmt.Errorf("remote manifest %s tampered: computed %s, expected %s",
-				manifestPath, computedHash, wantOutHash)
-		}
-		m.OutputHash = computedHash
 
 		// Fetch and verify every missing blob before committing the manifest.
 		for _, e := range m.Entries {
@@ -307,10 +343,12 @@ func (c *Client) PullRealisation(
 			stats.DownloadedBlobs++
 		}
 
-		if _, err := st.WritePkgManifest(&m); err != nil {
-			return nil, nil, err
+		if needWriteManifest {
+			if _, err := st.WritePkgManifest(&m); err != nil {
+				return nil, nil, err
+			}
+			stats.DownloadedManifests++
 		}
-		stats.DownloadedManifests++
 	}
 
 	if err := st.WriteRealisation(r.InputHash, &r); err != nil {
