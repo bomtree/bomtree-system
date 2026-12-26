@@ -1,0 +1,77 @@
+name: macOS arm64
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  darwin-cross-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Cross-compile bomtree for darwin/arm64
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -o /tmp/bomtree-darwin-arm64 ./cmd/bomtree
+          go test -c -o /tmp/gc-darwin.test ./internal/gc
+          go test -c -o /tmp/sandbox-darwin.test ./internal/sandbox
+          go test -c -o /tmp/shell-darwin.test ./internal/shell
+
+  macos-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run unit tests (race)
+        run: go test -race ./...
+      - name: Verify install-user.sh (rootless, no-cache)
+        run: |
+          sh -n install/install-user.sh
+          sh install/install-user.sh --from-source \
+            --bin-dir "$RUNNER_TEMP/bomtree-bin" \
+            --store "$RUNNER_TEMP/bomtree-store" \
+            --no-cache
+          "$RUNNER_TEMP/bomtree-bin/bomtree" bootstrap --run --store "$RUNNER_TEMP/bomtree-store"
+      - name: Smoke test Mach-O @loader_path/@rpath and ad-hoc codesign
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/macho-smoke"
+          mkdir -p "$WORK/out/usr/lib" "$WORK/out/usr/bin"
+          cat > "$WORK/greet.c" <<'EOF'
+          const char *greet(void) { return "hello from bomtree mach-o"; }
+          EOF
+          cat > "$WORK/main.c" <<'EOF'
+          #include <stdio.h>
+          const char *greet(void);
+          int main(void) { puts(greet()); return 0; }
+          EOF
+          SDKROOT="$(xcrun --show-sdk-path)"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          export SDKROOT
+          clang -dynamiclib -install_name "@rpath/libgreet.1.dylib" \
+            "$WORK/greet.c" -o "$WORK/out/usr/lib/libgreet.1.dylib"
+          ln -s libgreet.1.dylib "$WORK/out/usr/lib/libgreet.dylib"
+          mkdir -p "$WORK/out/usr/lib/bomtree/libgreet-test"
+          mv "$WORK/out/usr/lib/libgreet.1.dylib" "$WORK/out/usr/lib/bomtree/libgreet-test/libgreet.1.dylib"
+          clang "$WORK/main.c" \
+            -L"$WORK/out/usr/lib/bomtree/libgreet-test" -lgreet \
+            -Wl,-rpath,"@loader_path/../lib/bomtree/libgreet-test" \
+            -o "$WORK/out/usr/bin/greeter"
+          codesign --force --sign - --timestamp=none --identifier libgreet-1.0 \
+            "$WORK/out/usr/lib/bomtree/libgreet-test/libgreet.1.dylib"
+          codesign --force --sign - --timestamp=none --identifier greeter-1.0 \
+            "$WORK/out/usr/bin/greeter"
+          codesign --verify --strict "$WORK/out/usr/lib/bomtree/libgreet-test/libgreet.1.dylib"
+          codesign --verify --strict "$WORK/out/usr/bin/greeter"
+          OUT="$(env -i "$WORK/out/usr/bin/greeter")"
+          test "$OUT" = "hello from bomtree mach-o"
+          echo "OK: $OUT"

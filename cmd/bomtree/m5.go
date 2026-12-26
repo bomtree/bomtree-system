@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -423,6 +424,23 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	}
 
 	if *runFull {
+		if runtime.GOOS == "darwin" {
+			var prog *os.File
+			if !*asJSON {
+				prog = os.Stderr
+			}
+			meta, err := bootstrap.RunDarwinStage0(ctx, *storeDir, prog)
+			if *asJSON {
+				_ = printJSON(meta)
+				return err
+			}
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Bootstrap darwin Stage 0 recorded: sdk=%s deployment_target=%s path=%s\n",
+				meta.SDKVersion, meta.DeploymentTarget, bootstrap.DarwinStage0MetaPath(*storeDir))
+			return nil
+		}
 		var prog *os.File
 		if !*asJSON {
 			prog = os.Stderr
