@@ -38,6 +38,7 @@ type Manager struct {
 	StoreDir string
 	Aliases  map[string]string
 	mu       sync.Mutex
+	fetched  map[string]bool
 }
 
 // NewManager creates a repository manager backed by storeDir.
@@ -51,6 +52,7 @@ func NewManager(storeDir string, aliases map[string]string) *Manager {
 	return &Manager{
 		StoreDir: storeDir,
 		Aliases:  merged,
+		fetched:  make(map[string]bool),
 	}
 }
 
@@ -123,9 +125,16 @@ func (m *Manager) ResolveAndFetch(ctx context.Context, repoSpec, rev, commitPref
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.fetched == nil {
+		m.fetched = make(map[string]bool)
+	}
 
-	if err := m.ensureMirror(ctx, url, mirrorDir); err != nil {
+	justCloned, err := m.ensureMirror(ctx, url, mirrorDir)
+	if err != nil {
 		return ResolvedRepo{}, err
+	}
+	if justCloned {
+		m.fetched[mirrorDir] = true
 	}
 
 	fullSHA, err := m.resolveCommit(ctx, url, mirrorDir, rev, commitPrefix)
@@ -159,16 +168,56 @@ func (m *Manager) ResolveAndFetch(ctx context.Context, repoSpec, rev, commitPref
 	}, nil
 }
 
-func (m *Manager) ensureMirror(ctx context.Context, url, mirrorDir string) error {
+// RefreshMirrors fetches the latest refs and tags for all cached bare repository mirrors
+// under <StoreDir>/repos/_mirrors. Errors are collected so one unreachable mirror does not
+// block refreshing the remaining mirrors.
+func (m *Manager) RefreshMirrors(ctx context.Context) (refreshed int, errs []error) {
+	mirrorsRoot := filepath.Join(m.StoreDir, "repos", "_mirrors")
+	entries, err := os.ReadDir(mirrorsRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, []error{fmt.Errorf("listing repository mirrors in %s: %w", mirrorsRoot, err)}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fetched == nil {
+		m.fetched = make(map[string]bool)
+	}
+
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasSuffix(entry.Name(), ".git") {
+			continue
+		}
+		mirrorDir := filepath.Join(mirrorsRoot, entry.Name())
+		remoteURL := mirrorDir
+		if out, err := runGit(ctx, mirrorDir, "config", "--get", "remote.origin.url"); err == nil {
+			if u := strings.TrimSpace(out); u != "" {
+				remoteURL = u
+			}
+		}
+		if err := fetchMirror(ctx, remoteURL, mirrorDir); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		m.fetched[mirrorDir] = true
+		refreshed++
+	}
+	return refreshed, errs
+}
+
+func (m *Manager) ensureMirror(ctx context.Context, url, mirrorDir string) (bool, error) {
 	if info, err := os.Stat(mirrorDir); err == nil && info.IsDir() {
-		return nil
+		return false, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(mirrorDir), 0o755); err != nil {
-		return fmt.Errorf("creating mirror parent dir: %w", err)
+		return false, fmt.Errorf("creating mirror parent dir: %w", err)
 	}
 	tmpDir, err := m.makeTempDir("mirror-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	cleanup := true
 	defer func() {
@@ -185,16 +234,34 @@ func (m *Manager) ensureMirror(ctx context.Context, url, mirrorDir string) error
 	args = append(args, url, tmpDir)
 
 	if _, err := runGit(ctx, "", args...); err != nil {
-		return fmt.Errorf("cloning %s: %w", url, err)
+		return false, fmt.Errorf("cloning %s: %w", url, err)
 	}
 	if err := os.Rename(tmpDir, mirrorDir); err != nil {
 		if info, statErr := os.Stat(mirrorDir); statErr == nil && info.IsDir() {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("committing mirror %s: %w", mirrorDir, err)
+		return false, fmt.Errorf("committing mirror %s: %w", mirrorDir, err)
 	}
 	cleanup = false
+	return true, nil
+}
+
+func fetchMirror(ctx context.Context, url, mirrorDir string) error {
+	if _, err := runGit(ctx, mirrorDir,
+		"fetch", "--tags", "--force", "--prune", "origin",
+		"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*",
+	); err != nil {
+		return fmt.Errorf("fetching %s: %w", url, err)
+	}
 	return nil
+}
+
+func isMutableBranchRef(ctx context.Context, mirrorDir, target string) bool {
+	if target == "HEAD" {
+		return true
+	}
+	_, err := runGit(ctx, mirrorDir, "show-ref", "--verify", "--quiet", "refs/heads/"+target)
+	return err == nil
 }
 
 func (m *Manager) resolveCommit(ctx context.Context, url, mirrorDir, rev, commitPrefix string) (string, error) {
@@ -203,26 +270,43 @@ func (m *Manager) resolveCommit(ctx context.Context, url, mirrorDir, rev, commit
 		target = commitPrefix
 	}
 
+	// Moving branch refs (e.g. main) should refresh from origin at most once per Manager.
+	// If offline, fall through so the cached commit can still be used.
+	if commitPrefix == "" && !m.fetched[mirrorDir] && isMutableBranchRef(ctx, mirrorDir, target) {
+		if err := fetchMirror(ctx, url, mirrorDir); err == nil {
+			m.fetched[mirrorDir] = true
+		}
+	}
+
 	sha, err := revParseCommit(ctx, mirrorDir, target)
 	if err != nil {
-		// Fetch latest refs/tags and retry once.
-		if _, fetchErr := runGit(ctx, mirrorDir,
-			"fetch", "--tags", "--force", "--prune", "origin",
-			"+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*",
-		); fetchErr != nil {
-			return "", fmt.Errorf("fetching %s: %w", url, fetchErr)
+		if !m.fetched[mirrorDir] {
+			if fetchErr := fetchMirror(ctx, url, mirrorDir); fetchErr != nil {
+				return "", fetchErr
+			}
+			m.fetched[mirrorDir] = true
+			sha, err = revParseCommit(ctx, mirrorDir, target)
 		}
-		sha, err = revParseCommit(ctx, mirrorDir, target)
 		if err != nil {
 			return "", fmt.Errorf("repository %s: cannot resolve revision %q: %w", url, target, err)
 		}
 	}
 
 	if rev != "" && commitPrefix != "" && !strings.HasPrefix(sha, commitPrefix) {
-		return "", fmt.Errorf(
-			"repository %s: tag/rev %q resolved to commit %s, which does not match pinned prefix %q",
-			url, rev, sha, commitPrefix,
-		)
+		if !m.fetched[mirrorDir] {
+			if fetchErr := fetchMirror(ctx, url, mirrorDir); fetchErr == nil {
+				m.fetched[mirrorDir] = true
+				if refreshedSHA, rErr := revParseCommit(ctx, mirrorDir, target); rErr == nil {
+					sha = refreshedSHA
+				}
+			}
+		}
+		if !strings.HasPrefix(sha, commitPrefix) {
+			return "", fmt.Errorf(
+				"repository %s: tag/rev %q resolved to commit %s, which does not match pinned prefix %q",
+				url, rev, sha, commitPrefix,
+			)
+		}
 	}
 	return sha, nil
 }

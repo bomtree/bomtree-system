@@ -217,21 +217,34 @@ func cmdUpgrade(ctx context.Context, args []string) error {
 		}
 	})
 
+	hasSystemManifest := wsExplicit
+	if !hasSystemManifest {
+		_, statErr := os.Stat(*wsFile)
+		hasSystemManifest = !os.IsNotExist(statErr)
+	}
+
 	if !*noSelfUpdate {
 		updatedPath, err := maybeSelfUpdateBeforeUpgrade(ctx, os.Stdin, os.Stderr, yes, selfupdate.Options{})
 		if err != nil {
 			return err
 		}
-		if !wsExplicit {
-			if _, statErr := os.Stat(*wsFile); os.IsNotExist(statErr) {
-				fmt.Println("No /etc/bomtree/system.bt found; skipping OS generation upgrade.")
-				return nil
-			}
-		}
-		if updatedPath != "" {
+		if updatedPath != "" && hasSystemManifest {
 			reexecArgs := append([]string{updatedPath, "upgrade", "--no-self-update"}, args...)
 			return syscall.Exec(updatedPath, reexecArgs, os.Environ())
 		}
+	}
+
+	refreshed, refreshErrs := repo.NewManager(*storeDir, nil).RefreshMirrors(ctx)
+	for _, refreshErr := range refreshErrs {
+		fmt.Fprintf(os.Stderr, "warning: %v\n", refreshErr)
+	}
+	if refreshed > 0 {
+		fmt.Printf("Refreshed %d cached repository mirror(s).\n", refreshed)
+	}
+
+	if !wsExplicit && !hasSystemManifest {
+		fmt.Println("No /etc/bomtree/system.bt found; skipping OS generation upgrade.")
+		return nil
 	}
 
 	outLock := siblingLockPath(*wsFile, *lockPath)
