@@ -33,7 +33,8 @@ type Config struct {
 	WrappersUsrDir string            `json:"wrappers_usr_dir,omitempty"` // contains lib/bomtree-wrappers/bin/*
 	AllowHostUsr   bool              `json:"allow_host_usr,omitempty"`
 	SrcMainDir     string            `json:"src_main_dir,omitempty"`
-	SrcDeps        map[string]string `json:"src_deps,omitempty"` // "<name>@<ver>" -> host dir
+	ExtraSrcs      map[string]string `json:"extra_srcs,omitempty"` // "<name>" -> host dir
+	SrcDeps        map[string]string `json:"src_deps,omitempty"`   // "<name>@<ver>" -> host dir
 	BridgesDir     string            `json:"bridges_dir,omitempty"`
 	OutDir         string            `json:"out_dir"`
 	BuildCmd       string            `json:"build_cmd"`
@@ -200,6 +201,24 @@ func runInit(cfg Config) (int, error) {
 		dst := filepath.Join(newRoot, "src", "main")
 		if err := bindMountRO(cfg.SrcMainDir, dst); err != nil {
 			return 125, fmt.Errorf("mount /src/main: %w", err)
+		}
+	}
+
+	// /src/extra/<name> (read-only).
+	var extraKeys []string
+	for k := range cfg.ExtraSrcs {
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		cleanKey := filepath.Clean(filepath.FromSlash(k))
+		if k == "" || filepath.IsAbs(cleanKey) || cleanKey == "." || cleanKey == ".." ||
+			strings.Contains(cleanKey, string(os.PathSeparator)) || strings.Contains(k, "/") || strings.Contains(k, `\`) {
+			return 125, fmt.Errorf("unsafe extra_src key %q", k)
+		}
+		dst := filepath.Join(newRoot, "src", "extra", cleanKey)
+		if err := bindMountRO(cfg.ExtraSrcs[k], dst); err != nil {
+			return 125, fmt.Errorf("mount /src/extra/%s: %w", k, err)
 		}
 	}
 
@@ -402,6 +421,7 @@ func buildEnv(extra map[string]string) []string {
 		"HOME":              "/build",
 		"TMPDIR":            "/tmp",
 		"SRC":               "/src/main",
+		"SRC_EXTRA":         "/src/extra",
 		"OUT":               "/out",
 		"PKG_CONFIG_PATH":   "/usr/lib/pkgconfig:/usr/share/pkgconfig",
 	}

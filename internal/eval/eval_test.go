@@ -791,3 +791,197 @@ package(
 		t.Fatalf("unexpected lamtool TestCmd: %q", nLam.TestCmd)
 	}
 }
+
+func TestPackageExtraSrcs(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"REPO.bt": "name = \"test\"\nschema_version = 1\nsupported_platforms = [\"x86_64\", \"aarch64\"]\n",
+		"pkgs/t/tool/BUILD.bt": `package(
+    name = "tool",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/tool.tar.gz", hash = "sha256:0000000000000001"),
+    build_cmd = "echo ok",
+)
+`,
+		"pkgs/e/empty/BUILD.bt": `package(
+    name = "empty",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/tool.tar.gz", hash = "sha256:0000000000000001"),
+    extra_srcs = {},
+    build_cmd = "echo ok",
+)
+`,
+		"pkgs/s/static/BUILD.bt": `package(
+    name = "static",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/tool.tar.gz", hash = "sha256:0000000000000001"),
+    extra_srcs = {
+        "helper": source_spec(handler = "https_tarball", url = "https://example.invalid/helper.tar.gz", hash = "sha256:0000000000000002"),
+    },
+    build_cmd = "echo ok",
+)
+`,
+		"pkgs/l/lam/BUILD.bt": `package(
+    name = "lam",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/tool.tar.gz", hash = "sha256:0000000000000001"),
+    extra_srcs = lambda ctx: {
+        "bootstrap": source_spec(
+            handler = "https_tarball",
+            url = "https://example.invalid/boot-" + ctx.host.os + "-" + ctx.host.arch + ".tar.gz",
+            hash = "sha256:0000000000000003" if ctx.host.arch == "x86_64" else "sha256:0000000000000004",
+        ),
+    },
+    build_cmd = "echo ok",
+)
+`,
+		"pkgs/b/bad-dotdot/BUILD.bt": `package(
+    name = "bad-dotdot",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000001"),
+    extra_srcs = {"../bad": source_spec(handler = "https_tarball", url = "https://example.invalid/b.tar.gz", hash = "sha256:0000000000000002")},
+)
+`,
+		"pkgs/b/bad-slash/BUILD.bt": `package(
+    name = "bad-slash",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000001"),
+    extra_srcs = {"a/b": source_spec(handler = "https_tarball", url = "https://example.invalid/b.tar.gz", hash = "sha256:0000000000000002")},
+)
+`,
+		"pkgs/b/bad-empty/BUILD.bt": `package(
+    name = "bad-empty",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000001"),
+    extra_srcs = {"": source_spec(handler = "https_tarball", url = "https://example.invalid/b.tar.gz", hash = "sha256:0000000000000002")},
+)
+`,
+	}
+	for rel, content := range files {
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@bomtree.local",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@bomtree.local",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-b", "main")
+	run("add", ".")
+	run("commit", "-m", "v1")
+	sha1 := run("rev-parse", "HEAD")
+
+	// Commit 2 changes static extra_srcs hash and verifies InputHash changes.
+	changedStatic := strings.Replace(files["pkgs/s/static/BUILD.bt"], "0000000000000002", "00000000000000ff", 1)
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/s/static/BUILD.bt"), []byte(changedStatic), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "v2")
+	sha2 := run("rev-parse", "HEAD")
+
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": "file://" + filepath.ToSlash(repoDir)})
+	x86, _ := ParseArch("x86_64")
+	arm, _ := ParseArch("aarch64")
+
+	evalWithHost := func(refStr string, host Platform) (*Node, error) {
+		ev := NewEvaluator(mgr, host, host, nil, nil)
+		g, err := ev.EvalRefs(ctx, []string{refStr})
+		if err != nil {
+			return nil, err
+		}
+		return g.Nodes[g.Roots[0]], nil
+	}
+
+	nBase, err := evalWithHost("bomtree@"+sha1+"#tool", x86)
+	if err != nil {
+		t.Fatalf("eval tool: %v", err)
+	}
+	if len(nBase.ExtraSources) != 0 {
+		t.Fatalf("expected no ExtraSources, got %v", nBase.ExtraSources)
+	}
+	nEmpty, err := evalWithHost("bomtree@"+sha1+"#empty", x86)
+	if err != nil {
+		t.Fatalf("eval empty: %v", err)
+	}
+	if nEmpty.ExtraSources != nil {
+		t.Fatalf("expected nil ExtraSources for {}, got %v", nEmpty.ExtraSources)
+	}
+
+	nStatic1, err := evalWithHost("bomtree@"+sha1+"#static", x86)
+	if err != nil {
+		t.Fatalf("eval static v1: %v", err)
+	}
+	if nStatic1.ExtraSources["helper"].Hash != "sha256:0000000000000002" {
+		t.Fatalf("unexpected static extra_src: %+v", nStatic1.ExtraSources)
+	}
+	nStatic2, err := evalWithHost("bomtree@"+sha2+"#static", x86)
+	if err != nil {
+		t.Fatalf("eval static v2: %v", err)
+	}
+	if nStatic1.InputHash == nStatic2.InputHash {
+		t.Fatalf("changing extra_srcs must change InputHash (%s)", nStatic1.InputHash)
+	}
+
+	// Verify omitempty: stripping ExtraSources from a Node matches baseline hash.
+	nCopy := *nStatic1
+	nCopy.ExtraSources = nil
+	nCopy.InputHash = ""
+	if err := nCopy.ComputeInputHash(nil); err != nil {
+		t.Fatal(err)
+	}
+	nBaseCopy := *nBase
+	nBaseCopy.Package = "static"
+	nBaseCopy.InputHash = ""
+	if err := nBaseCopy.ComputeInputHash(nil); err != nil {
+		t.Fatal(err)
+	}
+	if nCopy.InputHash != nBaseCopy.InputHash {
+		t.Fatalf("omitempty InputHash mismatch: got %s want %s", nCopy.InputHash, nBaseCopy.InputHash)
+	}
+
+	// Lambda ctx.host selection.
+	nLamX86, err := evalWithHost("bomtree@"+sha1+"#lam", x86)
+	if err != nil {
+		t.Fatalf("eval lam x86_64: %v", err)
+	}
+	if nLamX86.ExtraSources["bootstrap"].URL != "https://example.invalid/boot-linux-x86_64.tar.gz" {
+		t.Fatalf("unexpected x86_64 lam extra_src: %+v", nLamX86.ExtraSources)
+	}
+	nLamArm, err := evalWithHost("bomtree@"+sha1+"#lam", arm)
+	if err != nil {
+		t.Fatalf("eval lam aarch64: %v", err)
+	}
+	if nLamArm.ExtraSources["bootstrap"].URL != "https://example.invalid/boot-linux-aarch64.tar.gz" {
+		t.Fatalf("unexpected aarch64 lam extra_src: %+v", nLamArm.ExtraSources)
+	}
+
+	for _, bad := range []string{"bad-dotdot", "bad-slash", "bad-empty"} {
+		if _, err := evalWithHost("bomtree@"+sha1+"#"+bad, x86); err == nil || !strings.Contains(err.Error(), "invalid key") {
+			t.Fatalf("expected invalid key error for %s, got: %v", bad, err)
+		}
+	}
+}

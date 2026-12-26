@@ -64,6 +64,20 @@ func ExportCycloneDX(g *eval.Graph, st *store.Store, opts Options) ([]byte, erro
 		if outHash != "" {
 			props = append(props, map[string]string{"name": "bomtree:output_hash", "value": outHash})
 		}
+		var extraKeys []string
+		if len(n.ExtraSources) > 0 {
+			extraKeys = make([]string, 0, len(n.ExtraSources))
+			for k := range n.ExtraSources {
+				extraKeys = append(extraKeys, k)
+			}
+			sort.Strings(extraKeys)
+			for _, k := range extraKeys {
+				spec := n.ExtraSources[k]
+				if spec.Hash != "" {
+					props = append(props, map[string]string{"name": "bomtree:extra_source:" + k, "value": spec.Hash})
+				}
+			}
+		}
 
 		comp := map[string]any{
 			"bom-ref":    n.ID,
@@ -84,6 +98,12 @@ func ExportCycloneDX(g *eval.Graph, st *store.Store, opts Options) ([]byte, erro
 		var extRefs []map[string]string
 		if n.Source.URL != "" {
 			extRefs = append(extRefs, map[string]string{"type": "distribution", "url": n.Source.URL})
+		}
+		for _, k := range extraKeys {
+			spec := n.ExtraSources[k]
+			if spec.URL != "" {
+				extRefs = append(extRefs, map[string]string{"type": "distribution", "url": spec.URL, "comment": "extra_source:" + k})
+			}
 		}
 		if n.Homepage != "" {
 			extRefs = append(extRefs, map[string]string{"type": "website", "url": n.Homepage})

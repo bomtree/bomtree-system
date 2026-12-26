@@ -22,23 +22,24 @@ var (
 // Callable attributes (build_deps, runtime_deps, source_deps, build_cmd, env)
 // remain uninvoked until resolved against a concrete ctx.
 type PackageDef struct {
-	Name        string
-	Version     string
-	Kind        string
-	License     string
-	PURL        string
-	Homepage    string
-	Aliases     map[string]string
-	Default     bool
-	Source      SourceSpec
-	Features    map[string]FeatureDef
-	Outputs     []string
-	BuildDeps   starlark.Value
-	RuntimeDeps starlark.Value
-	SourceDeps  starlark.Value
-	BuildCmd    starlark.Value
-	TestCmd     starlark.Value
-	Env         starlark.Value
+	Name         string
+	Version      string
+	Kind         string
+	License      string
+	PURL         string
+	Homepage     string
+	Aliases      map[string]string
+	Default      bool
+	Source       SourceSpec
+	ExtraSources starlark.Value
+	Features     map[string]FeatureDef
+	Outputs      []string
+	BuildDeps    starlark.Value
+	RuntimeDeps  starlark.Value
+	SourceDeps   starlark.Value
+	BuildCmd     starlark.Value
+	TestCmd      starlark.Value
+	Env          starlark.Value
 }
 
 // Evaluator evaluates Starlark package graphs purely offline against materialized repo trees.
@@ -302,6 +303,10 @@ func (e *Evaluator) resolveTarget(
 	if err != nil {
 		return "", err
 	}
+	extraSources, err := evalExtraSources(thread, evalCtx, def.ExtraSources, def.Name, "extra_srcs")
+	if err != nil {
+		return "", err
+	}
 
 	// build_deps resolve for the build host platform (host -> host).
 	buildDeps, err := e.resolveDepList(ctx, rr, buildDepLabels, host, host, false)
@@ -325,28 +330,29 @@ func (e *Evaluator) resolveTarget(
 	}
 
 	node := &Node{
-		ID:          nodeID,
-		Kind:        effectiveKind,
-		RepoURL:     rr.URL,
-		CommitSHA:   rr.CommitSHA,
-		Package:     def.Name,
-		Version:     def.Version,
-		License:     def.License,
-		PURL:        def.PURL,
-		Homepage:    def.Homepage,
-		HostOS:      host.OS,
-		HostArch:    host.Arch,
-		TargetOS:    nodeTargetOS,
-		TargetArch:  nodeTargetArch,
-		Features:    features,
-		Outputs:     outputs,
-		Source:      def.Source,
-		BuildDeps:   buildDeps,
-		RuntimeDeps: runtimeDeps,
-		SourceDeps:  sourceDeps,
-		BuildCmd:    buildCmd,
-		TestCmd:     testCmd,
-		Env:         envMap,
+		ID:           nodeID,
+		Kind:         effectiveKind,
+		RepoURL:      rr.URL,
+		CommitSHA:    rr.CommitSHA,
+		Package:      def.Name,
+		Version:      def.Version,
+		License:      def.License,
+		PURL:         def.PURL,
+		Homepage:     def.Homepage,
+		HostOS:       host.OS,
+		HostArch:     host.Arch,
+		TargetOS:     nodeTargetOS,
+		TargetArch:   nodeTargetArch,
+		Features:     features,
+		Outputs:      outputs,
+		Source:       def.Source,
+		ExtraSources: extraSources,
+		BuildDeps:    buildDeps,
+		RuntimeDeps:  runtimeDeps,
+		SourceDeps:   sourceDeps,
+		BuildCmd:     buildCmd,
+		TestCmd:      testCmd,
+		Env:          envMap,
 	}
 	if err := node.ComputeInputHash(e.resolved); err != nil {
 		return "", err
@@ -461,6 +467,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			name        string
 			version     string
 			srcV        starlark.Value
+			extraSrcsV  starlark.Value = starlark.None
 			license     string
 			kind                       = "binary"
 			aliasesV    starlark.Value = starlark.None
@@ -480,6 +487,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"name", &name,
 			"version", &version,
 			"src", &srcV,
+			"extra_srcs?", &extraSrcsV,
 			"license", &license,
 			"kind?", &kind,
 			"aliases?", &aliasesV,
@@ -535,23 +543,24 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		}
 
 		defs = append(defs, &PackageDef{
-			Name:        name,
-			Version:     version,
-			Kind:        kind,
-			License:     license,
-			PURL:        purl,
-			Homepage:    homepage,
-			Aliases:     aliases,
-			Default:     isDefault,
-			Source:      srcSpec,
-			Features:    features,
-			Outputs:     outputs,
-			BuildDeps:   buildDepsV,
-			RuntimeDeps: runtimeDeps,
-			SourceDeps:  sourceDepsV,
-			BuildCmd:    buildCmdV,
-			TestCmd:     testCmdV,
-			Env:         envV,
+			Name:         name,
+			Version:      version,
+			Kind:         kind,
+			License:      license,
+			PURL:         purl,
+			Homepage:     homepage,
+			Aliases:      aliases,
+			Default:      isDefault,
+			Source:       srcSpec,
+			ExtraSources: extraSrcsV,
+			Features:     features,
+			Outputs:      outputs,
+			BuildDeps:    buildDepsV,
+			RuntimeDeps:  runtimeDeps,
+			SourceDeps:   sourceDepsV,
+			BuildCmd:     buildCmdV,
+			TestCmd:      testCmdV,
+			Env:          envV,
 		})
 		return starlark.None, nil
 	}

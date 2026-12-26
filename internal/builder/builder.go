@@ -356,6 +356,28 @@ func (b *Builder) buildBinaryNode(
 		return nil, fmt.Errorf("materializing src/main: %w", err)
 	}
 
+	// Fetch and stage /src/extra/<name> for extra_srcs.
+	var extraSrcsMap map[string]string
+	if len(node.ExtraSources) > 0 {
+		extraKeys := make([]string, 0, len(node.ExtraSources))
+		for k := range node.ExtraSources {
+			extraKeys = append(extraKeys, k)
+		}
+		sort.Strings(extraKeys)
+		extraSrcsMap = make(map[string]string, len(extraKeys))
+		for _, k := range extraKeys {
+			em, err := fetch.FetchSource(ctx, b.Store, node.Package+"/"+k, node.Version, node.License, node.PURL, node.ExtraSources[k])
+			if err != nil {
+				return nil, fmt.Errorf("phase 1 fetch extra_src %q: %w", k, err)
+			}
+			dst := filepath.Join(stageDir, "src_extra", k)
+			if err := b.Store.MaterializeManifest(em, dst); err != nil {
+				return nil, fmt.Errorf("materializing src/extra/%s: %w", k, err)
+			}
+			extraSrcsMap[k] = dst
+		}
+	}
+
 	// Stage /src/deps/<name>@<ver> for source_deps.
 	srcDepsMap := make(map[string]string, len(node.SourceDeps))
 	for _, depID := range node.SourceDeps {
@@ -412,6 +434,7 @@ func (b *Builder) buildBinaryNode(
 		AllowHostUsr:   b.Opts.AllowHostUsr,
 		DisableSeccomp: b.Opts.DisableSeccomp,
 		SrcMainDir:     srcMainDir,
+		ExtraSrcs:      extraSrcsMap,
 		SrcDeps:        srcDepsMap,
 		BridgesDir:     bridgesDir,
 		OutDir:         outRoot,
@@ -789,34 +812,44 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 	outs := append([]string(nil), node.Outputs...)
 	sort.Strings(outs)
 
+	var extraHashes map[string]string
+	if len(node.ExtraSources) > 0 {
+		extraHashes = make(map[string]string, len(node.ExtraSources))
+		for k, spec := range node.ExtraSources {
+			extraHashes[k] = spec.Hash
+		}
+	}
+
 	payload := struct {
-		Package     string              `json:"package"`
-		Version     string              `json:"version"`
-		TargetOS    string              `json:"target_os"`
-		TargetArch  string              `json:"target_arch"`
-		Features    []string            `json:"features,omitempty"`
-		Outputs     []string            `json:"outputs,omitempty"`
-		SourceHash  string              `json:"source_hash"`
-		BuildDeps   []map[string]string `json:"build_deps,omitempty"`
-		RuntimeDeps []map[string]string `json:"runtime_deps,omitempty"`
-		SourceDeps  []map[string]string `json:"source_deps,omitempty"`
-		BuildCmd    string              `json:"build_cmd,omitempty"`
-		TestCmd     string              `json:"test_cmd,omitempty"`
-		Env         map[string]string   `json:"env,omitempty"`
+		Package           string              `json:"package"`
+		Version           string              `json:"version"`
+		TargetOS          string              `json:"target_os"`
+		TargetArch        string              `json:"target_arch"`
+		Features          []string            `json:"features,omitempty"`
+		Outputs           []string            `json:"outputs,omitempty"`
+		SourceHash        string              `json:"source_hash"`
+		ExtraSourceHashes map[string]string   `json:"extra_source_hashes,omitempty"`
+		BuildDeps         []map[string]string `json:"build_deps,omitempty"`
+		RuntimeDeps       []map[string]string `json:"runtime_deps,omitempty"`
+		SourceDeps        []map[string]string `json:"source_deps,omitempty"`
+		BuildCmd          string              `json:"build_cmd,omitempty"`
+		TestCmd           string              `json:"test_cmd,omitempty"`
+		Env               map[string]string   `json:"env,omitempty"`
 	}{
-		Package:     node.Package,
-		Version:     node.Version,
-		TargetOS:    node.TargetOS,
-		TargetArch:  node.TargetArch,
-		Features:    feats,
-		Outputs:     outs,
-		SourceHash:  node.Source.Hash,
-		BuildDeps:   bDeps,
-		RuntimeDeps: rDeps,
-		SourceDeps:  sDeps,
-		BuildCmd:    node.BuildCmd,
-		TestCmd:     node.TestCmd,
-		Env:         node.Env,
+		Package:           node.Package,
+		Version:           node.Version,
+		TargetOS:          node.TargetOS,
+		TargetArch:        node.TargetArch,
+		Features:          feats,
+		Outputs:           outs,
+		SourceHash:        node.Source.Hash,
+		ExtraSourceHashes: extraHashes,
+		BuildDeps:         bDeps,
+		RuntimeDeps:       rDeps,
+		SourceDeps:        sDeps,
+		BuildCmd:          node.BuildCmd,
+		TestCmd:           node.TestCmd,
+		Env:               node.Env,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

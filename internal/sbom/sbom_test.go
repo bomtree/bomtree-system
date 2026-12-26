@@ -197,3 +197,73 @@ func TestExportHomepageInSBOM(t *testing.T) {
 		}
 	}
 }
+
+func TestSBOMExtraSources(t *testing.T) {
+	g := &eval.Graph{
+		Roots: []string{"go-id"},
+		Nodes: map[string]*eval.Node{
+			"go-id": {
+				ID:         "go-id",
+				Kind:       "binary",
+				RepoURL:    "https://github.com/bomtree/bomtree.git",
+				CommitSHA:  "abc1234",
+				Package:    "go",
+				Version:    "1.27.5",
+				License:    "BSD-3-Clause",
+				PURL:       "pkg:bomtree/go@1.27.5",
+				Homepage:   "https://go.dev/",
+				HostOS:     "linux",
+				HostArch:   "x86_64",
+				TargetOS:   "linux",
+				TargetArch: "x86_64",
+				Source: eval.SourceSpec{
+					Handler: "https_tarball",
+					URL:     "https://go.dev/dl/go1.27.5.src.tar.gz",
+					Hash:    "sha256:1111111111111111",
+				},
+				ExtraSources: map[string]eval.SourceSpec{
+					"bootstrap": {
+						Handler: "https_tarball",
+						URL:     "https://go.dev/dl/go1.24.6.linux-amd64.tar.gz",
+						Hash:    "sha256:2222222222222222",
+					},
+				},
+				InputHash: "sha256:" + strings.Repeat("b", 64),
+			},
+		},
+	}
+	st := store.New(t.TempDir())
+
+	spdxBytes, err := ExportSPDX3(g, st, Options{})
+	if err != nil {
+		t.Fatalf("ExportSPDX3: %v", err)
+	}
+	spdxRaw := string(spdxBytes)
+	for _, want := range []string{
+		`"hashValue": "2222222222222222"`,
+		`"comment": "extra_source:bootstrap"`,
+	} {
+		if !strings.Contains(spdxRaw, want) {
+			t.Fatalf("SPDX 3.0 missing %s:\n%s", want, spdxRaw)
+		}
+	}
+	if strings.Contains(spdxRaw, "staticallyLinks") {
+		t.Fatalf("SPDX 3.0 must not emit staticallyLinks for extra_srcs:\n%s", spdxRaw)
+	}
+
+	cdxBytes, err := ExportCycloneDX(g, st, Options{})
+	if err != nil {
+		t.Fatalf("ExportCycloneDX: %v", err)
+	}
+	cdxRaw := string(cdxBytes)
+	for _, want := range []string{
+		`"name": "bomtree:extra_source:bootstrap"`,
+		`"value": "sha256:2222222222222222"`,
+		`"url": "https://go.dev/dl/go1.24.6.linux-amd64.tar.gz"`,
+		`"comment": "extra_source:bootstrap"`,
+	} {
+		if !strings.Contains(cdxRaw, want) {
+			t.Fatalf("CycloneDX missing %s:\n%s", want, cdxRaw)
+		}
+	}
+}

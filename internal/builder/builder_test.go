@@ -538,3 +538,86 @@ gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/mytool" -ltestver
 	}
 }
 
+func TestBuildWithExtraSrcs(t *testing.T) {
+	mainData, mainHash := makeTarGz(t, map[string]string{
+		"main.txt": "hello",
+	})
+	helperData, helperHash := makeTarGz(t, map[string]string{
+		"helper.txt": "world",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/main.tar.gz":
+			_, _ = w.Write(mainData)
+		case "/helper.tar.gz":
+			_, _ = w.Write(helperData)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st := store.New(t.TempDir())
+	b := New(st, Options{AllowHostUsr: true})
+	node := &eval.Node{
+		ID:         "combo",
+		Kind:       "binary",
+		Package:    "combo",
+		Version:    "1.0.0",
+		License:    "MIT",
+		TargetOS:   "linux",
+		TargetArch: "x86_64",
+		Outputs:    []string{"out"},
+		Source: eval.SourceSpec{
+			Handler: "https_tarball",
+			URL:     srv.URL + "/main.tar.gz",
+			Hash:    mainHash,
+		},
+		ExtraSources: map[string]eval.SourceSpec{
+			"helper": {
+				Handler: "https_tarball",
+				URL:     srv.URL + "/helper.tar.gz",
+				Hash:    helperHash,
+			},
+		},
+		BuildCmd: `
+set -eu
+test "$SRC_EXTRA" = "/src/extra"
+test -f /src/extra/helper/helper.txt
+if (echo nope > /src/extra/helper/write-test) 2>/dev/null; then
+  echo "expected /src/extra/helper to be read-only" >&2
+  exit 1
+fi
+mkdir -p "$OUT/out/usr/share/combo"
+printf "%s %s\n" "$(cat /src/main/main.txt)" "$(cat "$SRC_EXTRA/helper/helper.txt")" > "$OUT/out/usr/share/combo/out.txt"
+`,
+		InputHash: "sha256:" + strings.Repeat("e", 64),
+	}
+
+	res, err := b.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"combo"},
+		Nodes: map[string]*eval.Node{"combo": node},
+	})
+	if err != nil {
+		t.Fatalf("BuildGraph with extra_srcs failed: %v", err)
+	}
+	nr := res.Nodes["combo"]
+	if nr.Status != StatusBuilt {
+		t.Fatalf("expected StatusBuilt, got %s", nr.Status)
+	}
+	m, err := st.ReadPkgManifestByHash(nr.Outputs["out"], "out")
+	if err != nil {
+		t.Fatalf("ReadPkgManifestByHash: %v", err)
+	}
+	dst := t.TempDir()
+	if err := st.MaterializeManifest(m, dst); err != nil {
+		t.Fatalf("MaterializeManifest: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dst, "usr/share/combo/out.txt"))
+	if err != nil {
+		t.Fatalf("reading output file: %v", err)
+	}
+	if string(got) != "hello world\n" {
+		t.Fatalf("got %q, want %q", string(got), "hello world\n")
+	}
+}
