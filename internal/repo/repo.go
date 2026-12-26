@@ -21,7 +21,7 @@ import (
 )
 
 const DefaultBomtreeRepoURL = "https://github.com/bomtree/bomtree.git"
-const DefaultBomtreeRepoRev = "main"
+const DefaultBomtreeRepoRev = "daily"
 
 // ResolvedRepo represents a pinned, locally materialized Git repository tree.
 type ResolvedRepo struct {
@@ -256,12 +256,8 @@ func fetchMirror(ctx context.Context, url, mirrorDir string) error {
 	return nil
 }
 
-func isMutableBranchRef(ctx context.Context, mirrorDir, target string) bool {
-	if target == "HEAD" {
-		return true
-	}
-	_, err := runGit(ctx, mirrorDir, "show-ref", "--verify", "--quiet", "refs/heads/"+target)
-	return err == nil
+func isUnpinnedSymbolicRef(target string) bool {
+	return target != "" && !ref.IsHexSHA(target)
 }
 
 func (m *Manager) resolveCommit(ctx context.Context, url, mirrorDir, rev, commitPrefix string) (string, error) {
@@ -270,9 +266,9 @@ func (m *Manager) resolveCommit(ctx context.Context, url, mirrorDir, rev, commit
 		target = commitPrefix
 	}
 
-	// Moving branch refs (e.g. main) should refresh from origin at most once per Manager.
-	// If offline, fall through so the cached commit can still be used.
-	if commitPrefix == "" && !m.fetched[mirrorDir] && isMutableBranchRef(ctx, mirrorDir, target) {
+	// Unpinned symbolic refs (floating tags like daily or branches like main) refresh from
+	// origin at most once per Manager. If offline, fall through to use the cached commit.
+	if commitPrefix == "" && !m.fetched[mirrorDir] && isUnpinnedSymbolicRef(target) {
 		if err := fetchMirror(ctx, url, mirrorDir); err == nil {
 			m.fetched[mirrorDir] = true
 		}
