@@ -11,6 +11,7 @@ import (
 
 	"github.com/bomtree/bomtree-system/internal/builder"
 	"github.com/bomtree/bomtree-system/internal/eval"
+	"github.com/bomtree/bomtree-system/internal/gc"
 	"github.com/bomtree/bomtree-system/internal/repo"
 	"github.com/bomtree/bomtree-system/internal/store"
 )
@@ -64,16 +65,29 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 	if repoURL == "" {
 		repoURL = repo.DefaultBomtreeRepoURL
 	}
+	repoRev := opts.RepoRev
+	if repoRev == "" {
+		repoRev = repo.DefaultBomtreeRepoRev
+	}
 
 	stagePkgs := opts.StagePackages
-	if len(stagePkgs[0]) == 0 && opts.StagesFile != "" {
-		cfg, err := LoadStagesConfig(opts.StagesFile)
-		if err != nil {
-			return nil, err
+	if len(stagePkgs[0]) == 0 {
+		var cfg *StagesConfig
+		var err error
+		if opts.StagesFile != "" {
+			cfg, err = LoadStagesConfig(opts.StagesFile)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			cfg = DefaultStagesConfig()
 		}
 		ac, ok := cfg.Architectures[arch]
 		if !ok {
-			return nil, fmt.Errorf("architecture %q not defined in %s", arch, opts.StagesFile)
+			if opts.StagesFile != "" {
+				return nil, fmt.Errorf("architecture %q not defined in %s", arch, opts.StagesFile)
+			}
+			return nil, fmt.Errorf("architecture %q not defined in built-in bootstrap defaults", arch)
 		}
 		stagePkgs = [4][]string{
 			ac.Stage0Packages,
@@ -133,10 +147,10 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 
 		mgr := repo.NewManager(st.Root, map[string]string{alias: repoURL})
 		pins := make(map[string]repo.ResolvedRepo)
-		if opts.RepoRev != "" {
-			rr, err := mgr.ResolveAndFetch(ctx, alias, opts.RepoRev, "")
+		if repoRev != "" {
+			rr, err := mgr.ResolveAndFetch(ctx, alias, repoRev, "")
 			if err != nil {
-				return rep, fmt.Errorf("%s resolving %s@%s: %w", stg, alias, opts.RepoRev, err)
+				return rep, fmt.Errorf("%s resolving %s@%s: %w", stg, alias, repoRev, err)
 			}
 			rr.Alias = alias
 			pins[alias] = rr
@@ -239,13 +253,20 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			return rep, fmt.Errorf("bootstrap graph verification FAILED: %d mismatch(es) between stage2 and stage3", len(mismatches))
 		}
 		rep.Verified = true
+	}
 
+	if maxStage >= Stage1InitialNative {
 		dstStore := store.New(opts.StoreDir)
 		if err := dstStore.EnsureDirs(); err != nil {
 			return rep, err
 		}
-		srcStore := stageStores[Stage3Verify]
-		for _, pkg := range stageResults[Stage3Verify].Packages {
+		finalStage := stageResults[maxStage]
+		srcStore := stageStores[maxStage]
+		pkgOutMap := make(map[string]string, len(finalStage.Packages))
+		var pinPkgHashes []string
+		seenPinHash := make(map[string]bool)
+
+		for _, pkg := range finalStage.Packages {
 			for _, m := range pkg.Manifests {
 				for _, e := range m.Entries {
 					if e.Type != "reg" || dstStore.HasBlob(e.SHA256) {
@@ -264,6 +285,15 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 				if _, err := dstStore.WritePkgManifest(m); err != nil {
 					return rep, err
 				}
+			}
+			for split, h := range pkg.Outputs {
+				if (split == "out" || split == "dev") && h != "" && !seenPinHash[h] {
+					seenPinHash[h] = true
+					pinPkgHashes = append(pinPkgHashes, h)
+				}
+			}
+			if outHash, ok := pkg.Outputs["out"]; ok && outHash != "" {
+				pkgOutMap[pkg.Package] = outHash
 			}
 			real := &store.Realisation{
 				FormatVersion: store.FormatVersion,
@@ -293,6 +323,71 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			rep.Committed = append(rep.Committed, pkg.InputHash)
 		}
 		sort.Strings(rep.Committed)
+		sort.Strings(pinPkgHashes)
+
+		// Atomically persist final stage's merged native /usr tree into <store>/bootstrap/<arch>/usr.
+		bootDir := dstStore.BootstrapDir(arch)
+		if err := os.MkdirAll(bootDir, 0o755); err != nil {
+			return rep, fmt.Errorf("creating bootstrap dir %s: %w", bootDir, err)
+		}
+		dstUsr := dstStore.BootstrapUsrDir(arch)
+		tmpUsr := fmt.Sprintf("%s.tmp-%d", dstUsr, os.Getpid())
+		oldUsr := fmt.Sprintf("%s.old-%d", dstUsr, os.Getpid())
+		_ = os.RemoveAll(tmpUsr)
+		_ = os.RemoveAll(oldUsr)
+		if err := os.MkdirAll(tmpUsr, 0o755); err != nil {
+			return rep, fmt.Errorf("creating temp bootstrap usr dir: %w", err)
+		}
+		if err := copyOverlayDir(prevUsrDir, tmpUsr); err != nil {
+			_ = os.RemoveAll(tmpUsr)
+			return rep, fmt.Errorf("persisting bootstrap usr tree: %w", err)
+		}
+		hadExisting := false
+		if _, err := os.Stat(dstUsr); err == nil {
+			if err := os.Rename(dstUsr, oldUsr); err != nil {
+				_ = os.RemoveAll(tmpUsr)
+				return rep, fmt.Errorf("moving aside previous bootstrap usr tree: %w", err)
+			}
+			hadExisting = true
+		}
+		if err := os.Rename(tmpUsr, dstUsr); err != nil {
+			if hadExisting {
+				_ = os.Rename(oldUsr, dstUsr)
+			}
+			_ = os.RemoveAll(tmpUsr)
+			return rep, fmt.Errorf("activating bootstrap usr tree: %w", err)
+		}
+		if hadExisting {
+			_ = os.RemoveAll(oldUsr)
+		}
+
+		// Record ordered interactive shell fallback hashes (bash + glibc first, busybox last).
+		var shellPkgs []string
+		for _, name := range []string{"bash", "glibc", "busybox"} {
+			if h, ok := pkgOutMap[name]; ok && h != "" {
+				shellPkgs = append(shellPkgs, h)
+			}
+		}
+		meta := &store.BootstrapBaseMeta{
+			FormatVersion: store.FormatVersion,
+			Arch:          arch,
+			Stage:         int(maxStage),
+			Verified:      rep.Verified,
+			Packages:      pkgOutMap,
+			Realisations:  rep.Committed,
+			ShellPackages: shellPkgs,
+		}
+		if err := dstStore.WriteBootstrapBase(arch, meta); err != nil {
+			return rep, fmt.Errorf("writing bootstrap metadata: %w", err)
+		}
+		if _, err := gc.RegisterPin(opts.StoreDir, gc.RootRecord{
+			Name:         "bootstrap-" + arch,
+			Kind:         "pin",
+			PkgHashes:    pinPkgHashes,
+			Realisations: rep.Committed,
+		}); err != nil {
+			return rep, fmt.Errorf("pinning bootstrap base for GC: %w", err)
+		}
 	}
 
 	rep.DurationMs = time.Since(start).Milliseconds()

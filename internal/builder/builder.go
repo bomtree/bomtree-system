@@ -233,9 +233,16 @@ func (b *Builder) buildBinaryNode(
 	if err := os.MkdirAll(usrStage, 0o755); err != nil {
 		return nil, err
 	}
-	if b.Opts.ExtraUsrDir != "" {
-		if err := mergeCopyDir(b.Opts.ExtraUsrDir, usrStage); err != nil {
-			return nil, fmt.Errorf("staging ExtraUsrDir %s: %w", b.Opts.ExtraUsrDir, err)
+	extraUsr := b.Opts.ExtraUsrDir
+	if extraUsr == "" && !b.Opts.AllowHostUsr {
+		candidate := b.Store.BootstrapUsrDir(node.TargetArch)
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			extraUsr = candidate
+		}
+	}
+	if extraUsr != "" {
+		if err := mergeCopyDir(extraUsr, usrStage); err != nil {
+			return nil, fmt.Errorf("staging ExtraUsrDir %s: %w", extraUsr, err)
 		}
 	}
 	var libDirs []string

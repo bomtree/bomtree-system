@@ -40,16 +40,18 @@ Installs `bomtree` to `~/.local/bin/bomtree` and initializes `~/.local/share/bom
 ./install/install-user.sh --version latest
 ```
 
-Optional flags: `--from-source`, `--bin-dir DIR`, `--store DIR`.
+Optional flags: `--from-source`, `--bin-dir DIR`, `--store DIR`, `--full-bootstrap` (Stage 0 → Stage 3 bit-identical verification), `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`.
+
+By default, `install-user.sh` runs a **Stage 0 → Stage 1** native bootstrap (17 core packages, ~20–30 min on first run; skipped on re-runs if already bootstrapped) so `bomtree shell <pkg>` works immediately without `--host-toolchain`. On Ubuntu 24.04+, `install-user.sh` never invokes `sudo` — if AppArmor blocks unprivileged user namespaces, it prints the exact `/etc/apparmor.d/bomtree` profile command and exits so you can apply it and re-run.
 
 Rootless mode uses unprivileged Linux user+mount namespaces. If `erofsfuse` is installed, `.cfs` images are mounted via FUSE; otherwise Bomtree automatically falls back to a materialized symlink/hardlink `/usr` tree.
 
 ### For the System (Root Daemon `bomtreed`)
 
-Installs `bomtree` and `bomtreed` to `/usr/local/bin`, creates the `bomtree` system group, initializes `/bomtree` and `/run/bomtree`, and installs/enables systemd units (`bomtreed.service`, `bomtree-gc.service`, `bomtree-gc.timer`) when systemd is active:
+Installs `bomtree` and `bomtreed` to `/usr/local/bin`, creates the `bomtree` system group, initializes `/bomtree` and `/run/bomtree`, runs the Stage 0 → Stage 1 native bootstrap into `/bomtree/bootstrap/<arch>`, and installs/enables systemd units (`bomtreed.service`, `bomtree-gc.service`, `bomtree-gc.timer`) when systemd is active:
 
 ```bash
-# Inside a bomtree-system checkout (automatically builds from source)
+# Inside a bomtree-system checkout (automatically builds from source & bootstraps Stage 0 -> 1)
 sudo ./install/install-daemon.sh
 
 # Or from a prebuilt directory / GitHub release
@@ -60,7 +62,7 @@ sudo ./install/install-daemon.sh --version latest
 sudo usermod -aG bomtree "$USER"
 ```
 
-Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
+Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`, `--full-bootstrap`, `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
 
 ### Ubuntu 24.04+ AppArmor
 

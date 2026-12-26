@@ -190,6 +190,55 @@ func LoadStagesConfig(path string) (*StagesConfig, error) {
 	return cfg, nil
 }
 
+// DefaultStagesConfig returns the built-in 17-package bootstrap specification
+// matching bootstrap/stages.bt so `bomtree bootstrap --run` works from any directory.
+func DefaultStagesConfig() *StagesConfig {
+	pkgs := []string{
+		"bomtree#linux-headers",
+		"bomtree#glibc",
+		"bomtree#gcc",
+		"bomtree#binutils",
+		"bomtree#zlib",
+		"bomtree#make",
+		"bomtree#busybox",
+		"bomtree#bash",
+		"bomtree#coreutils",
+		"bomtree#m4",
+		"bomtree#bison",
+		"bomtree#gawk",
+		"bomtree#perl",
+		"bomtree#openssl",
+		"bomtree#python",
+		"bomtree#pkg-config",
+		"bomtree#pcre2",
+	}
+	clone := func() []string {
+		out := make([]string, len(pkgs))
+		copy(out, pkgs)
+		return out
+	}
+	return &StagesConfig{
+		Architectures: map[string]ArchConfig{
+			"x86_64": {
+				Arch:           "x86_64",
+				TargetTriple:   "x86_64-bomtree-linux-gnu",
+				Stage0Packages: clone(),
+				Stage1Packages: clone(),
+				Stage2Packages: clone(),
+				Stage3Packages: clone(),
+			},
+			"aarch64": {
+				Arch:           "aarch64",
+				TargetTriple:   "aarch64-bomtree-linux-gnu",
+				Stage0Packages: clone(),
+				Stage1Packages: clone(),
+				Stage2Packages: clone(),
+				Stage3Packages: clone(),
+			},
+		},
+	}
+}
+
 func unpackStrings(fnName, field string, v starlark.Value) ([]string, error) {
 	list, ok := v.(*starlark.List)
 	if !ok {

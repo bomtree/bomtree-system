@@ -372,6 +372,18 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	stagesFileSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "stages-file" {
+			stagesFileSet = true
+		}
+	})
+	effectiveStagesFile := *stagesFile
+	if !stagesFileSet {
+		if _, statErr := os.Stat(effectiveStagesFile); statErr != nil {
+			effectiveStagesFile = ""
+		}
+	}
 
 	if *maxStage < 0 || *maxStage > 3 {
 		return fmt.Errorf("--stage must be between 0 and 3")
@@ -425,7 +437,7 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 			RepoRev:    *repoRev,
 			Arch:       *arch,
 			MaxStage:   bootstrap.Stage(*maxStage),
-			StagesFile: *stagesFile,
+			StagesFile: effectiveStagesFile,
 			SigningKey: signer,
 			BuilderID:  *builderID,
 			KeyID:      *keyID,
@@ -443,23 +455,31 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 		return nil
 	}
 
-	cfg, err := bootstrap.LoadStagesConfig(*stagesFile)
-	if err != nil {
-		return err
+	var cfg *bootstrap.StagesConfig
+	var err error
+	sourceLabel := effectiveStagesFile
+	if effectiveStagesFile != "" {
+		cfg, err = bootstrap.LoadStagesConfig(effectiveStagesFile)
+		if err != nil {
+			return err
+		}
+	} else {
+		cfg = bootstrap.DefaultStagesConfig()
+		sourceLabel = "built-in defaults"
 	}
 	ac, ok := cfg.Architectures[*arch]
 	if !ok {
-		return fmt.Errorf("architecture %q not defined in %s", *arch, *stagesFile)
+		return fmt.Errorf("architecture %q not defined in %s", *arch, sourceLabel)
 	}
 	if *asJSON {
 		return printJSON(ac)
 	}
-	fmt.Printf("Bootstrap plan for %s (%s) from %s:\n", ac.Arch, ac.TargetTriple, *stagesFile)
+	fmt.Printf("Bootstrap plan for %s (%s) from %s:\n", ac.Arch, ac.TargetTriple, sourceLabel)
 	fmt.Printf("  Stage 0 (host seed):      %s\n", strings.Join(ac.Stage0Packages, ", "))
 	fmt.Printf("  Stage 1 (initial native): %s\n", strings.Join(ac.Stage1Packages, ", "))
 	fmt.Printf("  Stage 2 (self-hosted):    %s\n", strings.Join(ac.Stage2Packages, ", "))
 	fmt.Printf("  Stage 3 (verify 2 == 3):  %s\n", strings.Join(ac.Stage3Packages, ", "))
-	fmt.Println("Run with --mini to execute the end-to-end Stage 0 -> Stage 3 self-hosting verification pipeline locally.")
+	fmt.Println("Run with --run --stage 1 to bootstrap a pure native base, or --run --stage 3 for full bit-identical verification.")
 	return nil
 }
 

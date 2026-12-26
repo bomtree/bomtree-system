@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -619,6 +620,7 @@ func buildClosureHelper(
 	hostToolchain bool,
 	withUserTools bool,
 	userToolsFile string,
+	ensureInteractiveShell bool,
 	cliRefs []string,
 ) (st *store.Store, cfsPath, usrDir string, tree *composefs.MergedTree, pkgHashes []string, env map[string]string, err error) {
 	refs := append([]string(nil), cliRefs...)
@@ -736,11 +738,100 @@ func buildClosureHelper(
 		pkgHashes = append(pkgHashes, outHash)
 	}
 
+	if ensureInteractiveShell && !hostToolchain {
+		manifests, pkgHashes = appendInteractiveShellFallback(st, target.Arch, manifests, pkgHashes)
+	}
+
 	cfsPath, tree, _, err = composefs.CompileOrGet(st, manifests)
 	if err != nil {
 		return nil, "", "", nil, nil, nil, err
 	}
 	return st, cfsPath, usrDir, tree, pkgHashes, env, nil
+}
+
+func manifestHasShell(m *store.Manifest) bool {
+	if m == nil {
+		return false
+	}
+	for _, e := range m.Entries {
+		if e.Type != "reg" && e.Type != "symlink" {
+			continue
+		}
+		clean := path.Clean(filepath.ToSlash(e.Path))
+		if clean == "usr/bin/bash" || clean == "usr/bin/sh" {
+			return true
+		}
+	}
+	return false
+}
+
+func manifestsConflict(existing []*store.Manifest, candidate *store.Manifest) bool {
+	if candidate == nil {
+		return false
+	}
+	idx := make(map[string]store.Entry)
+	for _, m := range existing {
+		if m == nil {
+			continue
+		}
+		for _, e := range m.Entries {
+			if e.Type == "dir" {
+				continue
+			}
+			clean := path.Clean(filepath.ToSlash(e.Path))
+			if clean == "." || clean == "" {
+				continue
+			}
+			idx[clean] = e
+		}
+	}
+	for _, e := range candidate.Entries {
+		if e.Type == "dir" {
+			continue
+		}
+		clean := path.Clean(filepath.ToSlash(e.Path))
+		if clean == "." || clean == "" {
+			continue
+		}
+		if prev, ok := idx[clean]; ok {
+			if prev.Type != e.Type || prev.Mode != e.Mode || prev.Size != e.Size || prev.SHA256 != e.SHA256 || prev.Target != e.Target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func appendInteractiveShellFallback(st *store.Store, arch string, manifests []*store.Manifest, pkgHashes []string) ([]*store.Manifest, []string) {
+	for _, m := range manifests {
+		if manifestHasShell(m) {
+			return manifests, pkgHashes
+		}
+	}
+	baseMeta, err := st.ReadBootstrapBase(arch)
+	if err != nil || len(baseMeta.ShellPackages) == 0 {
+		return manifests, pkgHashes
+	}
+	seenOut := make(map[string]bool, len(pkgHashes))
+	for _, h := range pkgHashes {
+		seenOut[h] = true
+	}
+	for _, h := range baseMeta.ShellPackages {
+		if h == "" || seenOut[h] {
+			continue
+		}
+		m, err := st.ReadPkgManifestByHash(h, "out")
+		if err != nil {
+			continue
+		}
+		if manifestsConflict(manifests, m) {
+			continue
+		}
+		manifests = append(manifests, m)
+		pkgHashes = append(pkgHashes, h)
+		seenOut[h] = true
+	}
+	return manifests, pkgHashes
 }
 
 func launchWithDaemonOrFallback(
@@ -802,7 +893,7 @@ func cmdShell(ctx context.Context, args []string) error {
 	effectiveWS := defaultWorkspaceFile(*wsFile)
 
 	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
-		ctx, *storeDir, *targetArch, effectiveWS, *shellName, *hostToolchain, *withUserTools, *userToolsFile, refs,
+		ctx, *storeDir, *targetArch, effectiveWS, *shellName, *hostToolchain, *withUserTools, *userToolsFile, true, refs,
 	)
 	if err != nil {
 		return err
@@ -864,7 +955,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 
 	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
-		ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), "", *hostToolchain, false, "", []string{pkgRef},
+		ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), "", *hostToolchain, false, "", false, []string{pkgRef},
 	)
 	if err != nil {
 		return err

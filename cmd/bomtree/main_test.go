@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bomtree/bomtree-system/internal/store"
 )
 
 func TestDefaultWorkspaceFile(t *testing.T) {
@@ -130,5 +132,82 @@ func TestDefaultImplicitRevs(t *testing.T) {
 	}
 	if got := defaultImplicitRevs("bomtree.bt"); got != nil {
 		t.Fatalf("expected nil when workspace is present, got %+v", got)
+	}
+}
+
+func TestAppendInteractiveShellFallback(t *testing.T) {
+	st := store.New(t.TempDir())
+	if err := st.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest := func(pkg string, entries []store.Entry) string {
+		t.Helper()
+		m := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "binary",
+			Package:       pkg,
+			Version:       "1.0",
+			Output:        "out",
+			TargetArch:    "x86_64",
+			Entries:       entries,
+		}
+		if _, err := st.WritePkgManifest(m); err != nil {
+			t.Fatal(err)
+		}
+		return m.OutputHash
+	}
+
+	bashH := writeManifest("bash", []store.Entry{
+		{Path: "usr/bin/bash", Type: "reg", Mode: 0o755, Size: 1, SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	})
+	glibcH := writeManifest("glibc", []store.Entry{
+		{Path: "usr/lib/libc.so.6", Type: "reg", Mode: 0o755, Size: 1, SHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	})
+	busyboxH := writeManifest("busybox", []store.Entry{
+		{Path: "usr/bin/ls", Type: "symlink", Mode: 0o777, Target: "busybox"},
+	})
+	curlH := writeManifest("curl", []store.Entry{
+		{Path: "usr/bin/curl", Type: "reg", Mode: 0o755, Size: 1, SHA256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+	})
+	coreutilsH := writeManifest("coreutils", []store.Entry{
+		{Path: "usr/bin/ls", Type: "reg", Mode: 0o755, Size: 2, SHA256: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+	})
+
+	if err := st.WriteBootstrapBase("x86_64", &store.BootstrapBaseMeta{
+		Arch:          "x86_64",
+		Stage:         1,
+		ShellPackages: []string{bashH, glibcH, busyboxH},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. curl alone gets bash + glibc + busybox.
+	curlM, err := st.ReadPkgManifestByHash(curlH, "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotM, gotH := appendInteractiveShellFallback(st, "x86_64", []*store.Manifest{curlM}, []string{curlH})
+	if len(gotM) != 4 || len(gotH) != 4 || gotH[1] != bashH || gotH[2] != glibcH || gotH[3] != busyboxH {
+		t.Fatalf("curl fallback hashes = %v, want [curl bash glibc busybox]", gotH)
+	}
+
+	// 2. coreutils + curl gets bash + glibc and skips conflicting busybox.
+	coreM, err := st.ReadPkgManifestByHash(coreutilsH, "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotM, gotH = appendInteractiveShellFallback(st, "x86_64", []*store.Manifest{coreM, curlM}, []string{coreutilsH, curlH})
+	if len(gotM) != 4 || len(gotH) != 4 || gotH[2] != bashH || gotH[3] != glibcH {
+		t.Fatalf("coreutils+curl fallback hashes = %v, want [coreutils curl bash glibc]", gotH)
+	}
+
+	// 3. When bash is already present, nothing is appended.
+	bashM, err := st.ReadPkgManifestByHash(bashH, "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotM, gotH = appendInteractiveShellFallback(st, "x86_64", []*store.Manifest{bashM, curlM}, []string{bashH, curlH})
+	if len(gotM) != 2 || len(gotH) != 2 {
+		t.Fatalf("expected no-op when bash already present, got %v", gotH)
 	}
 }

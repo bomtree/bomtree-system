@@ -16,6 +16,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/bomtree/bomtree-system/internal/builder"
+	"github.com/bomtree/bomtree-system/internal/eval"
+	"github.com/bomtree/bomtree-system/internal/repo"
 	"github.com/bomtree/bomtree-system/internal/sandbox"
 	"github.com/bomtree/bomtree-system/internal/store"
 )
@@ -278,6 +281,185 @@ package(
 	}
 	if err := store.VerifyRealisation(real, map[string]*store.Verifier{"graph-key": pub}, 1); err != nil {
 		t.Fatalf("signature verify failed: %v", err)
+	}
+}
+
+func TestRunGraphStage1CommitsBaseAndAutoLoadsInBuilder(t *testing.T) {
+	tarData, tarHash := buildTestTarGz(t, map[string]string{
+		"tool.c": "int main(void){return 0;}\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
+
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"REPO.bt": `repo_meta(name = "mini", schema_version = 1, platforms = ["x86_64", "aarch64"])` + "\n",
+		"lib/fetch.bt": `def https_tarball(url, hash):
+    return source_spec(handler = "https_tarball", url = url, hash = hash)
+`,
+		"pkgs/m/minitool/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "minitool",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+gcc -static -O2 -fno-ident -Wl,--build-id=none -x c - -o "$OUT/out/usr/bin/sh" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+int main(int argc, char **argv) {
+    const char *out = getenv("OUT");
+    if (!out) return 0;
+    char o1[256], o2[256], dstdir[256], dst[300];
+    snprintf(o1, sizeof(o1), "%s/out", out);
+    snprintf(o2, sizeof(o2), "%s/out/usr", out);
+    snprintf(dstdir, sizeof(dstdir), "%s/out/usr/bin", out);
+    mkdir(out, 0755); mkdir(o1, 0755); mkdir(o2, 0755); mkdir(dstdir, 0755);
+    int is_downstream = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strstr(argv[i], "downstream-marker") != NULL) is_downstream = 1;
+    }
+    if (is_downstream) {
+        snprintf(dst, sizeof(dst), "%s/ok", dstdir);
+        FILE *fp = fopen(dst, "wb");
+        if (!fp) return 1;
+        fputs("ok", fp);
+        fclose(fp);
+        chmod(dst, 0755);
+        return 0;
+    }
+    snprintf(dst, sizeof(dst), "%s/sh", dstdir);
+    FILE *in = fopen("/bin/sh", "rb");
+    if (!in) return 1;
+    FILE *fp = fopen(dst, "wb");
+    if (!fp) { fclose(in); return 1; }
+    char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) fwrite(buf, 1, n, fp);
+    fclose(in); fclose(fp);
+    chmod(dst, 0755);
+    return 0;
+}
+EOF
+""",
+)
+`,
+		"pkgs/m/minitool-s1/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "minitool-s1",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = "self-copy",
+)
+`,
+		"pkgs/d/downstream/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "downstream",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = "downstream-marker",
+)
+`,
+	}
+	for rel, body := range files {
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "config", "user.email", "test@bomtree.local")
+	runGit(t, repoDir, "config", "user.name", "Test")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "seed")
+	runGit(t, repoDir, "tag", "v1.0.0")
+
+	storeDir := t.TempDir()
+	rep, err := RunGraph(context.Background(), GraphOptions{
+		StoreDir:  storeDir,
+		RepoURL:   repoDir,
+		RepoRev:   "v1.0.0",
+		RepoAlias: "bomtree",
+		Arch:      "x86_64",
+		MaxStage:  Stage1InitialNative,
+		StagePackages: [4][]string{
+			{"bomtree#minitool"},
+			{"bomtree#minitool-s1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunGraph(stage1): %v", err)
+	}
+	if rep.Verified {
+		t.Fatal("expected Verified=false for Stage 1 bootstrap")
+	}
+	if len(rep.Committed) != 1 {
+		t.Fatalf("expected 1 committed realisation, got %d", len(rep.Committed))
+	}
+
+	st := store.New(storeDir)
+	if _, err := os.Stat(filepath.Join(st.BootstrapUsrDir("x86_64"), "bin", "sh")); err != nil {
+		t.Fatalf("expected persisted bootstrap usr/bin/sh: %v", err)
+	}
+	meta, err := st.ReadBootstrapBase("x86_64")
+	if err != nil {
+		t.Fatalf("ReadBootstrapBase: %v", err)
+	}
+	if meta.Stage != 1 || meta.Verified {
+		t.Fatalf("unexpected BootstrapBaseMeta: %+v", meta)
+	}
+	pinPath := filepath.Join(storeDir, "gc-roots", "bootstrap-x86_64.json")
+	if _, err := os.Stat(pinPath); err != nil {
+		t.Fatalf("expected GC pin at %s: %v", pinPath, err)
+	}
+
+	// Build downstream with zero build_deps, AllowHostUsr=false, and empty ExtraUsrDir.
+	// Builder must auto-load <store>/bootstrap/x86_64/usr.
+	host, _ := eval.ParseArch("x86_64")
+	mgr := repo.NewManager(storeDir, map[string]string{"bomtree": repoDir})
+	rr, err := mgr.ResolveAndFetch(context.Background(), "bomtree", "v1.0.0", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(mgr, host, host, nil, map[string]repo.ResolvedRepo{"bomtree": rr})
+	g, err := ev.EvalRefs(context.Background(), []string{"bomtree#downstream"})
+	if err != nil {
+		t.Fatalf("EvalRefs(downstream): %v", err)
+	}
+	b := builder.New(st, builder.Options{AllowHostUsr: false})
+	bres, err := b.BuildGraph(context.Background(), g)
+	if err != nil {
+		t.Fatalf("BuildGraph(downstream) failed without explicit ExtraUsrDir: %v", err)
+	}
+	if len(bres.Order) != 1 || bres.Nodes[bres.Order[0]].Status != builder.StatusBuilt {
+		t.Fatalf("unexpected downstream build result: %+v", bres)
 	}
 }
 

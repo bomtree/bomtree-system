@@ -11,6 +11,10 @@ FROM_SOURCE=0
 FROM_DIR=""
 BIN_DIR="${XDG_BIN_HOME:-${HOME}/.local/bin}"
 STORE_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/bomtree"
+BOOTSTRAP_STAGE=1
+SKIP_BOOTSTRAP=0
+BOOTSTRAP_REPO=""
+BOOTSTRAP_REV="main"
 REPO="bomtree/bomtree-system"
 
 find_go() {
@@ -50,8 +54,24 @@ while [ "$#" -gt 0 ]; do
       STORE_DIR="$2"
       shift 2
       ;;
+    --full-bootstrap)
+      BOOTSTRAP_STAGE=3
+      shift
+      ;;
+    --skip-bootstrap)
+      SKIP_BOOTSTRAP=1
+      shift
+      ;;
+    --bootstrap-repo)
+      BOOTSTRAP_REPO="$2"
+      shift 2
+      ;;
+    --bootstrap-rev)
+      BOOTSTRAP_REV="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: install-user.sh [--from-source | --from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR]"
+      echo "Usage: install-user.sh [--from-source | --from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV]"
       exit 0
       ;;
     *)
@@ -68,8 +88,8 @@ fi
 
 arch="$(uname -m)"
 case "$arch" in
-  x86_64|amd64) bin_arch="amd64" ;;
-  aarch64|arm64) bin_arch="arm64" ;;
+  x86_64|amd64) bin_arch="amd64"; boot_arch="x86_64" ;;
+  aarch64|arm64) bin_arch="arm64"; boot_arch="aarch64" ;;
   *)
     echo "install-user: unsupported architecture: $arch" >&2
     exit 1
@@ -119,38 +139,80 @@ fi
 # Install bomtree binary and initialize rootless store layout.
 mkdir -p "$BIN_DIR"
 install -m 0755 "${src_dir}/bomtree" "${BIN_DIR}/bomtree"
-for sub in objects repos src pkg realisations env gc-roots tmp; do
+for sub in objects repos src pkg realisations env gc-roots tmp bootstrap; do
   mkdir -p "${STORE_DIR}/${sub}"
 done
 
-# Check unprivileged user+mount namespaces and optional erofsfuse availability.
-if command -v unshare >/dev/null 2>&1; then
-  if ! unshare --user --map-root-user --mount true >/dev/null 2>&1; then
-    echo "install-user: warning: unprivileged user namespaces appear restricted on this host" >&2
-    if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && \
-       [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
-      cat >&2 <<EOF
-install-user: AppArmor is blocking unprivileged user namespaces on this host.
-To allow only ${BIN_DIR}/bomtree, run:
-  sudo tee /etc/apparmor.d/bomtree >/dev/null <<'APPEOF'
-abi <abi/4.0>,
-include <tunables/global>
-
-profile bomtree ${BIN_DIR}/bomtree flags=(unconfined) {
-  userns,
-}
-APPEOF
-  sudo apparmor_parser -r /etc/apparmor.d/bomtree
-Or disable the restriction host-wide:
-  sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-EOF
-    fi
-  fi
-fi
+# Check optional erofsfuse availability.
 if command -v erofsfuse >/dev/null 2>&1; then
   echo "Detected erofsfuse for FUSE-backed .cfs mounting."
 else
   echo "Note: erofsfuse not found; rootless shells will use the materialized symlink/hardlink /usr fallback."
+fi
+
+# Run native Stage 0 -> Stage 1 bootstrap (or full Stage 0 -> 3 with --full-bootstrap)
+# unless skipped or already bootstrapped at the requested level.
+base_meta="${STORE_DIR}/bootstrap/${boot_arch}/base.json"
+if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
+  already_done=0
+  if [ -f "$base_meta" ]; then
+    if [ "$BOOTSTRAP_STAGE" -eq 1 ] || grep -q '"verified":[[:space:]]*true' "$base_meta"; then
+      already_done=1
+    fi
+  fi
+  if [ "$already_done" -eq 1 ]; then
+    echo "Native bootstrap base already present at ${base_meta}; skipping bootstrap."
+  else
+    resolved_bin="$(readlink -f "${BIN_DIR}/bomtree" 2>/dev/null || echo "${BIN_DIR}/bomtree")"
+    if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && \
+       [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = "1" ]; then
+      if [ ! -f /etc/apparmor.d/bomtree ] || ! grep -qF "$resolved_bin" /etc/apparmor.d/bomtree 2>/dev/null; then
+        cat >&2 <<EOF
+install-user: AppArmor is blocking unprivileged user namespaces on this host.
+To allow only ${resolved_bin}, run:
+  sudo tee /etc/apparmor.d/bomtree >/dev/null <<'APPEOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bomtree ${resolved_bin} flags=(unconfined) {
+  userns,
+}
+APPEOF
+  sudo apparmor_parser -r /etc/apparmor.d/bomtree
+Then re-run ./install/install-user.sh (or pass --skip-bootstrap to skip bootstrapping).
+EOF
+        exit 1
+      fi
+    elif command -v unshare >/dev/null 2>&1; then
+      if ! unshare --user --map-root-user --mount true >/dev/null 2>&1; then
+        echo "install-user: unprivileged user namespaces appear restricted on this host; enable them or pass --skip-bootstrap" >&2
+        exit 1
+      fi
+    fi
+
+    if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+      echo "install-user: gcc and make are required for Stage 0 bootstrap (e.g. sudo apt-get install build-essential bison gawk m4 perl), or pass --skip-bootstrap" >&2
+      exit 1
+    fi
+
+    echo "Running Stage 0 -> Stage ${BOOTSTRAP_STAGE} bootstrap (${boot_arch}) into ${STORE_DIR}..."
+    (
+      set -- "${BIN_DIR}/bomtree" bootstrap --run \
+        --store "$STORE_DIR" \
+        --arch "$boot_arch" \
+        --stage "$BOOTSTRAP_STAGE" \
+        --rev "$BOOTSTRAP_REV"
+      if [ -n "$repo_root" ] && [ -f "${repo_root}/bootstrap/stages.bt" ]; then
+        set -- "$@" --stages-file "${repo_root}/bootstrap/stages.bt"
+      fi
+      if [ -n "$BOOTSTRAP_REPO" ]; then
+        set -- "$@" --repo "$BOOTSTRAP_REPO"
+      fi
+      "$@"
+    )
+  fi
+else
+  echo "Skipped bootstrap (--skip-bootstrap). Run 'bomtree bootstrap --run --stage 1' later to enable pure hermetic builds."
 fi
 
 echo "Installed bomtree to ${BIN_DIR}/bomtree (store: ${STORE_DIR})."

@@ -13,6 +13,10 @@ PREFIX="/usr/local"
 STORE_DIR="/bomtree"
 RUN_DIR="/run/bomtree"
 GROUP_NAME="bomtree"
+BOOTSTRAP_STAGE=1
+SKIP_BOOTSTRAP=0
+BOOTSTRAP_REPO=""
+BOOTSTRAP_REV="main"
 REPO="bomtree/bomtree-system"
 
 find_go() {
@@ -56,8 +60,24 @@ while [ "$#" -gt 0 ]; do
       STORE_DIR="$2"
       shift 2
       ;;
+    --full-bootstrap)
+      BOOTSTRAP_STAGE=3
+      shift
+      ;;
+    --skip-bootstrap)
+      SKIP_BOOTSTRAP=1
+      shift
+      ;;
+    --bootstrap-repo)
+      BOOTSTRAP_REPO="$2"
+      shift 2
+      ;;
+    --bootstrap-rev)
+      BOOTSTRAP_REV="$2"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: install-daemon.sh [--from-source | --from-dir DIR | --version VER] [--prefix DIR] [--store DIR]"
+      echo "Usage: install-daemon.sh [--from-source | --from-dir DIR | --version VER] [--prefix DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV]"
       exit 0
       ;;
     *)
@@ -92,8 +112,8 @@ done
 
 arch="$(uname -m)"
 case "$arch" in
-  x86_64|amd64) bin_arch="amd64" ;;
-  aarch64|arm64) bin_arch="arm64" ;;
+  x86_64|amd64) bin_arch="amd64"; boot_arch="x86_64" ;;
+  aarch64|arm64) bin_arch="arm64"; boot_arch="aarch64" ;;
   *)
     echo "install-daemon: unsupported architecture: $arch" >&2
     exit 1
@@ -186,10 +206,57 @@ if ! getent group "$GROUP_NAME" >/dev/null 2>&1; then
 fi
 
 # Initialize /bomtree store layout and /run/bomtree.
-for sub in objects repos src pkg realisations env generations gc-roots tmp; do
-  install -d -m 0755 "${STORE_DIR}/${sub}"
+install -d -m 0755 "$STORE_DIR" "${STORE_DIR}/generations" "$RUN_DIR"
+for sub in objects repos src pkg realisations env gc-roots tmp bootstrap; do
+  if getent group "$GROUP_NAME" >/dev/null 2>&1; then
+    install -d -m 2775 -g "$GROUP_NAME" "${STORE_DIR}/${sub}"
+  else
+    install -d -m 0755 "${STORE_DIR}/${sub}"
+  fi
 done
-install -d -m 0755 "$RUN_DIR"
+
+# Run native Stage 0 -> Stage 1 bootstrap (or full Stage 0 -> 3 with --full-bootstrap)
+# unless skipped or already bootstrapped at the requested level.
+base_meta="${STORE_DIR}/bootstrap/${boot_arch}/base.json"
+if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
+  already_done=0
+  if [ -f "$base_meta" ]; then
+    if [ "$BOOTSTRAP_STAGE" -eq 1 ] || grep -q '"verified":[[:space:]]*true' "$base_meta"; then
+      already_done=1
+    fi
+  fi
+  if [ "$already_done" -eq 1 ]; then
+    echo "Native bootstrap base already present at ${base_meta}; skipping bootstrap."
+  else
+    if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+      echo "install-daemon: gcc and make are required for Stage 0 bootstrap (e.g. apt-get install build-essential bison gawk m4 perl), or pass --skip-bootstrap" >&2
+      exit 1
+    fi
+    echo "Running Stage 0 -> Stage ${BOOTSTRAP_STAGE} bootstrap (${boot_arch}) into ${STORE_DIR}..."
+    (
+      umask 0002
+      set -- "${PREFIX}/bin/bomtree" bootstrap --run \
+        --store "$STORE_DIR" \
+        --arch "$boot_arch" \
+        --stage "$BOOTSTRAP_STAGE" \
+        --rev "$BOOTSTRAP_REV"
+      if [ -n "$repo_root" ] && [ -f "${repo_root}/bootstrap/stages.bt" ]; then
+        set -- "$@" --stages-file "${repo_root}/bootstrap/stages.bt"
+      fi
+      if [ -n "$BOOTSTRAP_REPO" ]; then
+        set -- "$@" --repo "$BOOTSTRAP_REPO"
+      fi
+      "$@"
+    )
+    if getent group "$GROUP_NAME" >/dev/null 2>&1; then
+      for sub in objects repos src pkg realisations env gc-roots tmp bootstrap; do
+        chgrp -R "$GROUP_NAME" "${STORE_DIR}/${sub}" 2>/dev/null || true
+      done
+    fi
+  fi
+else
+  echo "Skipped bootstrap (--skip-bootstrap). Run 'sudo bomtree bootstrap --run --stage 1' later to enable pure hermetic builds."
+fi
 
 # Install and enable systemd units when available.
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then

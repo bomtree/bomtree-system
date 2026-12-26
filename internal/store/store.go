@@ -99,12 +99,62 @@ func SafeName(s string) string {
 
 // EnsureDirs creates the standard store subdirectories.
 func (s *Store) EnsureDirs() error {
-	for _, sub := range []string{"objects", "src", "pkg", "realisations", "tmp"} {
+	for _, sub := range []string{"objects", "src", "pkg", "realisations", "tmp", "bootstrap"} {
 		if err := os.MkdirAll(filepath.Join(s.Root, sub), 0o755); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// BootstrapBaseMeta records the persisted pure-native bootstrap base for an architecture.
+type BootstrapBaseMeta struct {
+	FormatVersion int               `json:"format_version"`
+	Arch          string            `json:"arch"`
+	Stage         int               `json:"stage"`
+	Verified      bool              `json:"verified"`
+	Packages      map[string]string `json:"packages"`                 // pkg name -> out output_hash
+	Realisations  []string          `json:"realisations,omitempty"`   // committed input_hashes
+	ShellPackages []string          `json:"shell_packages,omitempty"` // ordered out hashes for interactive shell fallback (bash, glibc, busybox)
+}
+
+// BootstrapDir returns <store>/bootstrap/<arch>.
+func (s *Store) BootstrapDir(arch string) string {
+	return filepath.Join(s.Root, "bootstrap", SafeName(arch))
+}
+
+// BootstrapUsrDir returns <store>/bootstrap/<arch>/usr.
+func (s *Store) BootstrapUsrDir(arch string) string {
+	return filepath.Join(s.BootstrapDir(arch), "usr")
+}
+
+// BootstrapMetaPath returns <store>/bootstrap/<arch>/base.json.
+func (s *Store) BootstrapMetaPath(arch string) string {
+	return filepath.Join(s.BootstrapDir(arch), "base.json")
+}
+
+// ReadBootstrapBase reads and parses <store>/bootstrap/<arch>/base.json.
+func (s *Store) ReadBootstrapBase(arch string) (*BootstrapBaseMeta, error) {
+	raw, err := os.ReadFile(s.BootstrapMetaPath(arch))
+	if err != nil {
+		return nil, err
+	}
+	var meta BootstrapBaseMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil, fmt.Errorf("parsing bootstrap metadata for %s: %w", arch, err)
+	}
+	return &meta, nil
+}
+
+// WriteBootstrapBase atomically writes <store>/bootstrap/<arch>/base.json.
+func (s *Store) WriteBootstrapBase(arch string, meta *BootstrapBaseMeta) error {
+	if meta.FormatVersion == 0 {
+		meta.FormatVersion = FormatVersion
+	}
+	if meta.Arch == "" {
+		meta.Arch = arch
+	}
+	return s.writeJSONAtomic(s.BootstrapMetaPath(arch), meta)
 }
 
 // ObjectPath returns the sharded path for a lowercase hex SHA-256 object hash.
