@@ -187,9 +187,11 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 		}
 		if stg == Stage0HostSeed {
 			bOpts.HostProvidedPkgs = map[string]bool{"gcc": true, "glibc": true}
-		} else if opts.RemoteCache != nil && opts.TrustPolicy != nil {
+		}
+		if opts.RemoteCache != nil && opts.TrustPolicy != nil {
 			bOpts.RemoteCache = opts.RemoteCache
 			bOpts.TrustPolicy = opts.TrustPolicy
+			bOpts.PullSplits = []string{"out", "dev"}
 		}
 		b := builder.New(st, bOpts)
 		bres, err := b.BuildGraph(ctx, g)
@@ -227,8 +229,12 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			if nr.Kind == "source" {
 				continue
 			}
+			substituted := nr.Status == builder.StatusSubstituted
 			mfs := make(map[string]*store.Manifest, len(nr.Outputs))
 			for split, outHash := range nr.Outputs {
+				if substituted && split != "out" && split != "dev" {
+					continue
+				}
 				m, err := st.ReadPkgManifestByHash(outHash, split)
 				if err != nil {
 					return rep, fmt.Errorf("%s reading manifest %s (%s): %w", stg, nr.Package, split, err)
@@ -251,13 +257,18 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 				}
 			}
 			sr.Packages[nr.Package] = PackageOutput{
-				Package:   nr.Package,
-				Version:   nr.Version,
-				InputHash: nr.InputHash,
-				Outputs:   nr.Outputs,
-				Manifests: mfs,
+				Package:     nr.Package,
+				Version:     nr.Version,
+				InputHash:   nr.InputHash,
+				Substituted: substituted,
+				Outputs:     nr.Outputs,
+				Manifests:   mfs,
 			}
-			logf("  %s built %s:%s out=%s", stg, nr.Package, nr.Version, nr.Outputs["out"])
+			action := "built"
+			if substituted {
+				action = "substituted"
+			}
+			logf("  %s %s %s:%s out=%s", stg, action, nr.Package, nr.Version, nr.Outputs["out"])
 		}
 
 		stageResults[stg] = sr
@@ -316,35 +327,47 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			if outHash, ok := pkg.Outputs["out"]; ok && outHash != "" {
 				pkgOutMap[pkg.Package] = outHash
 			}
-			real := &store.Realisation{
-				FormatVersion: store.FormatVersion,
-				InputHash:     pkg.InputHash,
-				Package:       pkg.Package,
-				Version:       pkg.Version,
-				TargetOS:      "linux",
-				TargetArch:    arch,
-				Outputs:       pkg.Outputs,
+			var real *store.Realisation
+			if pkg.Substituted {
+				if existing, rErr := srcStore.ReadRealisation(pkg.InputHash); rErr == nil {
+					real = existing
+				}
 			}
-			if opts.SigningKey != nil {
-				builderID := opts.BuilderID
-				if builderID == "" {
-					builderID = "bootstrap-local"
+			if real == nil {
+				real = &store.Realisation{
+					FormatVersion: store.FormatVersion,
+					InputHash:     pkg.InputHash,
+					Package:       pkg.Package,
+					Version:       pkg.Version,
+					TargetOS:      "linux",
+					TargetArch:    arch,
+					Outputs:       pkg.Outputs,
 				}
-				keyID := opts.KeyID
-				if keyID == "" {
-					keyID = "bootstrap"
+				if !pkg.Substituted && opts.SigningKey != nil {
+					builderID := opts.BuilderID
+					if builderID == "" {
+						builderID = "bootstrap-local"
+					}
+					keyID := opts.KeyID
+					if keyID == "" {
+						keyID = "bootstrap"
+					}
+					if err := store.SignRealisation(real, builderID, keyID, opts.SigningKey); err != nil {
+						return rep, fmt.Errorf("signing verified bootstrap realisation: %w", err)
+					}
+					rep.Signed = true
 				}
-				if err := store.SignRealisation(real, builderID, keyID, opts.SigningKey); err != nil {
-					return rep, fmt.Errorf("signing verified bootstrap realisation: %w", err)
-				}
-				rep.Signed = true
 			}
 			if err := dstStore.WriteRealisation(pkg.InputHash, real); err != nil {
 				return rep, err
 			}
 			rep.Committed = append(rep.Committed, pkg.InputHash)
+			if !pkg.Substituted {
+				rep.Built = append(rep.Built, pkg.InputHash)
+			}
 		}
 		sort.Strings(rep.Committed)
+		sort.Strings(rep.Built)
 		sort.Strings(pinPkgHashes)
 
 		if err := persistBootstrapBase(dstStore, arch, int(maxStage), rep.Verified, false, prevUsrDir, pkgOutMap, rep.Committed, pinPkgHashes); err != nil {

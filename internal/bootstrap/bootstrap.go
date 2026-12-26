@@ -61,11 +61,12 @@ type StagesConfig struct {
 
 // PackageOutput records the content-addressed manifest produced for one package output split.
 type PackageOutput struct {
-	Package    string            `json:"package"`
-	Version    string            `json:"version"`
-	InputHash  string            `json:"input_hash"`
-	Outputs    map[string]string `json:"outputs"` // split -> sha256:<output_hash>
-	Manifests  map[string]*store.Manifest `json:"-"`
+	Package     string                     `json:"package"`
+	Version     string                     `json:"version"`
+	InputHash   string                     `json:"input_hash"`
+	Substituted bool                       `json:"substituted,omitempty"`
+	Outputs     map[string]string          `json:"outputs"` // split -> sha256:<output_hash>
+	Manifests   map[string]*store.Manifest `json:"-"`
 }
 
 // StageResult captures all outputs built during a single bootstrap stage.
@@ -94,6 +95,7 @@ type Report struct {
 	Stages     []*StageResult `json:"stages"`
 	Mismatches []Mismatch     `json:"mismatches,omitempty"`
 	Committed  []string       `json:"committed_realisations,omitempty"`
+	Built      []string       `json:"built_realisations,omitempty"`
 	DurationMs int64          `json:"duration_ms"`
 }
 
