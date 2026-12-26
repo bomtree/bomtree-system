@@ -183,7 +183,7 @@ func cmdEval(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.bt)")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	tree := fs.Bool("tree", false, "print human-readable dependency DAG instead of JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -193,40 +193,7 @@ func cmdEval(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: bomtree eval [--store DIR] [--target ARCH] [-f bomtree.bt] [--tree] <ref>...")
 	}
 
-	host := eval.HostPlatform()
-	target := host
-	if *targetArch != "" {
-		var err error
-		target, err = eval.ParseArch(*targetArch)
-		if err != nil {
-			return err
-		}
-	}
-
-	var (
-		aliases   map[string]string
-		overrides []eval.OverrideRule
-		pins      = make(map[string]repo.ResolvedRepo)
-	)
-	var mgr *repo.Manager
-	if *wsFile != "" {
-		ws, err := eval.EvalWorkspace(*wsFile)
-		if err != nil {
-			return err
-		}
-		aliases = ws.Aliases()
-		overrides = ws.Overrides
-		mgr = repo.NewManager(*storeDir, aliases)
-		pins, err = resolveWorkspaceRepos(ctx, mgr, ws)
-		if err != nil {
-			return err
-		}
-	} else {
-		mgr = repo.NewManager(*storeDir, nil)
-	}
-
-	ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
-	g, err := ev.EvalRefs(ctx, refs)
+	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), refs)
 	if err != nil {
 		return err
 	}
@@ -498,7 +465,7 @@ func cmdFetch(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.bt)")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -507,7 +474,7 @@ func cmdFetch(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: bomtree fetch [--store DIR] [--target ARCH] [-f bomtree.bt] <ref>...")
 	}
 
-	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
+	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), refs)
 	if err != nil {
 		return err
 	}
@@ -538,7 +505,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (e.g. bomtree.bt)")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://)")
 	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
@@ -570,7 +537,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 		}
 	}
 
-	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
+	g, err := evalGraphHelper(ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), refs)
 	if err != nil {
 		return err
 	}
@@ -667,8 +634,10 @@ func buildClosureHelper(
 		}
 	}
 
+	var ws *eval.WorkspaceConfig
 	if wsFile != "" {
-		ws, evalErr := eval.EvalWorkspace(wsFile)
+		var evalErr error
+		ws, evalErr = eval.EvalWorkspace(wsFile)
 		if evalErr != nil {
 			return nil, "", "", nil, nil, nil, evalErr
 		}
@@ -723,13 +692,10 @@ func buildClosureHelper(
 
 	mgr := repo.NewManager(storeDir, aliases)
 	pins := make(map[string]repo.ResolvedRepo)
-	if wsFile != "" {
-		ws, _ := eval.EvalWorkspace(wsFile)
-		if ws != nil {
-			pins, err = resolveWorkspaceRepos(ctx, mgr, ws)
-			if err != nil {
-				return nil, "", "", nil, nil, nil, err
-			}
+	if ws != nil {
+		pins, err = resolveWorkspaceRepos(ctx, mgr, ws)
+		if err != nil {
+			return nil, "", "", nil, nil, nil, err
 		}
 	}
 	ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
@@ -821,7 +787,7 @@ func cmdShell(ctx context.Context, args []string) error {
 	runDir := fs.String("run-dir", defaultRunDir(), "path to Bomtree runtime directory")
 	socketPath := fs.String("socket", daemon.DefaultSocketPath, "path to bomtreed Unix socket")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if no refs given)")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	shellName := fs.String("name", "dev", "shell name in bomtree.bt")
 	withUserTools := fs.Bool("with-user-tools", false, "layer personal CLI tools from ~/.config/bomtree/shell.bt")
 	userToolsFile := fs.String("user-tools", "", "explicit path to user tools Starlark file")
@@ -831,12 +797,7 @@ func cmdShell(ctx context.Context, args []string) error {
 		return err
 	}
 	refs := fs.Args()
-	effectiveWS := *wsFile
-	if effectiveWS == "" && len(refs) == 0 {
-		if _, err := os.Stat("bomtree.bt"); err == nil {
-			effectiveWS = "bomtree.bt"
-		}
-	}
+	effectiveWS := defaultWorkspaceFile(*wsFile)
 
 	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
 		ctx, *storeDir, *targetArch, effectiveWS, *shellName, *hostToolchain, *withUserTools, *userToolsFile, refs,
@@ -881,7 +842,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	runDir := fs.String("run-dir", defaultRunDir(), "path to Bomtree runtime directory")
 	socketPath := fs.String("socket", daemon.DefaultSocketPath, "path to bomtreed Unix socket")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox/shell /usr")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -901,7 +862,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 
 	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
-		ctx, *storeDir, *targetArch, *wsFile, "", *hostToolchain, false, "", []string{pkgRef},
+		ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), "", *hostToolchain, false, "", []string{pkgRef},
 	)
 	if err != nil {
 		return err
@@ -1066,7 +1027,7 @@ func cmdSBOM(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("sbom", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	wsFile := fs.String("f", "", "optional workspace Starlark file (defaults to /etc/bomtree/system.bt with --system)")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to /etc/bomtree/system.bt with --system, else ./bomtree.bt if present)")
 	lockPath := fs.String("lock", "", "optional lockfile path (used with --system or when no refs given)")
 	systemMode := fs.Bool("system", false, "export SBOM for the declared system closure")
 	format := fs.String("format", "spdx", "output format (spdx or cyclonedx)")
@@ -1111,7 +1072,7 @@ func cmdSBOM(ctx context.Context, args []string) error {
 		if len(refs) == 0 {
 			return fmt.Errorf("usage: bomtree sbom [--store DIR] [--target ARCH] [-f bomtree.bt] [--system] [--lock FILE] [--format spdx|cyclonedx] [-o FILE] [<ref>...]")
 		}
-		g, err = evalGraphHelper(ctx, *storeDir, *targetArch, *wsFile, refs)
+		g, err = evalGraphHelper(ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), refs)
 		if err != nil {
 			return err
 		}
@@ -1184,6 +1145,16 @@ func cmdImport(ctx context.Context, args []string) error {
 		return err
 	}
 	return printJSON(rep)
+}
+
+func defaultWorkspaceFile(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	if info, err := os.Stat("bomtree.bt"); err == nil && !info.IsDir() {
+		return "bomtree.bt"
+	}
+	return ""
 }
 
 func resolveWorkspaceRepos(ctx context.Context, mgr *repo.Manager, ws *eval.WorkspaceConfig) (map[string]repo.ResolvedRepo, error) {
