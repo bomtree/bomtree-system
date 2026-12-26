@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -8,8 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -40,7 +44,7 @@ type PullStats struct {
 	SkippedManifests    int
 }
 
-// Client pushes and pulls zstd-compressed content-addressed objects, manifests,
+// Client pushes and pulls zstd-compressed per-split tar bundles (pkg/<out>-<split>.tar.zst)
 // and hybrid PQ-signed realisations from a static Backend.
 type Client struct {
 	Backend Backend
@@ -55,10 +59,199 @@ func NewClient(rawURL string) (*Client, error) {
 	return &Client{Backend: backend}, nil
 }
 
-// PushRealisation uploads a realisation, its split output manifests, and all missing
-// zstd-compressed object blobs. If signer is provided, appends a signature; if a remote
-// realisation with identical outputs already exists, merges distinct (KeyID, Sig) pairs
-// to support independent multi-builder N-of-M quorums.
+func splitBundlePath(outHash, split string) string {
+	return fmt.Sprintf("pkg/%s-%s.tar.zst", store.TrimHashPrefix(outHash), store.SafeName(split))
+}
+
+func uniqueRegularBlobs(m *store.Manifest) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, e := range m.Entries {
+		if e.Type != "reg" {
+			continue
+		}
+		h := store.TrimHashPrefix(e.SHA256)
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func writeBundleBlob(tw *tar.Writer, st *store.Store, h string) error {
+	f, err := os.Open(st.ObjectPath(h))
+	if err != nil {
+		return fmt.Errorf("reading local object %s: %w", h, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat local object %s: %w", h, err)
+	}
+	hdr := &tar.Header{
+		Format:   tar.FormatPAX,
+		Name:     "blobs/" + h,
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     info.Size(),
+		ModTime:  time.Unix(0, 0).UTC(),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return fmt.Errorf("writing tar header for blob %s: %w", h, err)
+	}
+	if _, err := io.Copy(tw, f); err != nil {
+		return fmt.Errorf("writing tar body for blob %s: %w", h, err)
+	}
+	return nil
+}
+
+func buildSplitBundle(st *store.Store, m *store.Manifest, blobHashes []string) ([]byte, error) {
+	mJSON, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	mJSON = append(mJSON, '\n')
+
+	var buf bytes.Buffer
+	zw, err := zstd.NewWriter(&buf)
+	if err != nil {
+		return nil, err
+	}
+	tw := tar.NewWriter(zw)
+
+	if err := tw.WriteHeader(&tar.Header{
+		Format:   tar.FormatPAX,
+		Name:     "manifest.json",
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     int64(len(mJSON)),
+		ModTime:  time.Unix(0, 0).UTC(),
+	}); err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return nil, err
+	}
+	if _, err := tw.Write(mJSON); err != nil {
+		_ = tw.Close()
+		_ = zw.Close()
+		return nil, err
+	}
+
+	for _, h := range blobHashes {
+		if err := writeBundleBlob(tw, st, h); err != nil {
+			_ = tw.Close()
+			_ = zw.Close()
+			return nil, err
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		_ = zw.Close()
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func extractSplitBundle(st *store.Store, bundlePath, wantOutHash string, compressed []byte) (*store.Manifest, int, int, error) {
+	zr, err := zstd.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("opening zstd bundle %s: %w", bundlePath, err)
+	}
+	defer zr.Close()
+
+	tr := tar.NewReader(zr)
+	first, err := tr.Next()
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: missing manifest.json: %w", bundlePath, err)
+	}
+	if first.Typeflag != tar.TypeReg || first.Name != "manifest.json" {
+		return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: expected manifest.json first, got %q", bundlePath, first.Name)
+	}
+	rawManifest, err := io.ReadAll(tr)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("reading manifest.json from %s: %w", bundlePath, err)
+	}
+
+	var m store.Manifest
+	if err := json.Unmarshal(rawManifest, &m); err != nil {
+		return nil, 0, 0, fmt.Errorf("parsing manifest in %s: %w", bundlePath, err)
+	}
+	computedHash, err := m.ComputeOutputHash()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	outHex := store.TrimHashPrefix(wantOutHash)
+	if store.TrimHashPrefix(computedHash) != outHex {
+		return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: manifest computed %s, expected %s",
+			bundlePath, computedHash, wantOutHash)
+	}
+	m.OutputHash = computedHash
+
+	expectedList := uniqueRegularBlobs(&m)
+	expected := make(map[string]bool, len(expectedList))
+	for _, h := range expectedList {
+		expected[h] = true
+	}
+	seenBlobs := make(map[string]bool, len(expectedList))
+
+	downloaded, skipped := 0, 0
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("reading remote bundle %s: %w", bundlePath, err)
+		}
+		if hdr.Typeflag != tar.TypeReg || !strings.HasPrefix(hdr.Name, "blobs/") {
+			return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: unexpected entry %q", bundlePath, hdr.Name)
+		}
+		h := strings.TrimPrefix(hdr.Name, "blobs/")
+		if !expected[h] {
+			return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: unexpected entry %q", bundlePath, hdr.Name)
+		}
+		if seenBlobs[h] {
+			return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: duplicate blob entry %q", bundlePath, hdr.Name)
+		}
+		seenBlobs[h] = true
+
+		if st.HasBlob(h) {
+			hasher := sha256.New()
+			if _, err := io.Copy(hasher, tr); err != nil {
+				return nil, 0, 0, fmt.Errorf("verifying blob %s in %s: %w", h, bundlePath, err)
+			}
+			gotHex := hex.EncodeToString(hasher.Sum(nil))
+			if gotHex != h {
+				return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: blob %s mismatch (got sha256:%s)", bundlePath, h, gotHex)
+			}
+			skipped++
+			continue
+		}
+
+		if _, err := st.PutVerifiedBlob(tr, h); err != nil {
+			return nil, 0, 0, fmt.Errorf("remote bundle %s: %w", bundlePath, err)
+		}
+		downloaded++
+	}
+
+	for _, h := range expectedList {
+		if !st.HasBlob(h) {
+			return nil, 0, 0, fmt.Errorf("remote bundle %s tampered: missing blob sha256:%s", bundlePath, h)
+		}
+	}
+	return &m, downloaded, skipped, nil
+}
+
+// PushRealisation uploads a realisation and one zstd-compressed tar bundle per output split
+// (pkg/<output_hash>-<split>.tar.zst) containing manifest.json and its deduplicated blobs.
+// If signer is provided, appends a signature; if a remote realisation with identical outputs
+// already exists, merges distinct (KeyID, Sig) pairs to support multi-builder N-of-M quorums.
 func (c *Client) PushRealisation(
 	ctx context.Context,
 	st *store.Store,
@@ -95,12 +288,6 @@ func (c *Client) PushRealisation(
 		_ = c.Backend.Put(ctx, "cache-info.json", infoBytes, "application/json")
 	}
 
-	enc, err := zstd.NewWriter(nil)
-	if err != nil {
-		return nil, err
-	}
-	defer enc.Close()
-
 	var outs []string
 	for out := range r.Outputs {
 		outs = append(outs, out)
@@ -117,53 +304,27 @@ func (c *Client) PushRealisation(
 			return nil, fmt.Errorf("reading local manifest %s (%s): %w", outHash, out, err)
 		}
 
-		// Upload missing blobs first so manifests never reference dangling objects.
-		for _, e := range m.Entries {
-			if e.Type != "reg" {
-				continue
-			}
-			h := store.TrimHashPrefix(e.SHA256)
-			remotePath := fmt.Sprintf("objects/%s/%s.zst", h[:2], h)
-			exists, err := c.Backend.Head(ctx, remotePath)
-			if err != nil {
-				return nil, fmt.Errorf("checking remote object %s: %w", h, err)
-			}
-			if exists {
-				stats.SkippedBlobs++
-				continue
-			}
-			raw, err := os.ReadFile(st.ObjectPath(h))
-			if err != nil {
-				return nil, fmt.Errorf("reading local object %s: %w", h, err)
-			}
-			compressed := enc.EncodeAll(raw, nil)
-			if err := c.Backend.Put(ctx, remotePath, compressed, "application/zstd"); err != nil {
-				return nil, fmt.Errorf("uploading object %s: %w", h, err)
-			}
-			stats.UploadedBlobs++
-		}
-
-		// Upload zstd-compressed output manifest.
-		outHex := store.TrimHashPrefix(outHash)
-		manifestPath := fmt.Sprintf("pkg/%s-%s.manifest.zst", outHex, store.SafeName(out))
-		exists, err := c.Backend.Head(ctx, manifestPath)
+		blobHashes := uniqueRegularBlobs(m)
+		bundlePath := splitBundlePath(outHash, out)
+		exists, err := c.Backend.Head(ctx, bundlePath)
 		if err != nil {
-			return nil, fmt.Errorf("checking remote manifest %s: %w", manifestPath, err)
+			return nil, fmt.Errorf("checking remote bundle %s: %w", bundlePath, err)
 		}
 		if exists {
 			stats.SkippedManifests++
-		} else {
-			mJSON, err := json.MarshalIndent(m, "", "  ")
-			if err != nil {
-				return nil, err
-			}
-			mJSON = append(mJSON, '\n')
-			compressed := enc.EncodeAll(mJSON, nil)
-			if err := c.Backend.Put(ctx, manifestPath, compressed, "application/zstd"); err != nil {
-				return nil, fmt.Errorf("uploading manifest %s: %w", manifestPath, err)
-			}
-			stats.UploadedManifests++
+			stats.SkippedBlobs += len(blobHashes)
+			continue
 		}
+
+		bundleBytes, err := buildSplitBundle(st, m, blobHashes)
+		if err != nil {
+			return nil, fmt.Errorf("building bundle %s: %w", bundlePath, err)
+		}
+		if err := c.Backend.Put(ctx, bundlePath, bundleBytes, "application/zstd"); err != nil {
+			return nil, fmt.Errorf("uploading bundle %s: %w", bundlePath, err)
+		}
+		stats.UploadedManifests++
+		stats.UploadedBlobs += len(blobHashes)
 	}
 
 	// Merge distinct signatures with any existing remote realisation having identical outputs.
@@ -199,12 +360,12 @@ func (c *Client) PushRealisation(
 }
 
 // PullRealisation fetches a remote realisation, strictly verifies its hybrid PQ quorum
-// FIRST (before downloading any manifests or blobs), then verifies every requested
-// manifest's computed OutputHash and every blob's SHA-256 before committing into st.
-// If splits is non-empty, only those output splits present in r.Outputs are fetched;
-// already-present local manifests are reused without re-downloading. The full unmodified
-// realisation JSON is always stored so its signatures remain valid.
-// Returns os.ErrNotExist if the realisation is not present in the cache.
+// FIRST (before downloading any bundles), then fetches one pkg/<out>-<split>.tar.zst bundle
+// per requested missing split, verifying manifest.json's computed OutputHash and every blob's
+// SHA-256 before committing the manifest into st. If splits is non-empty, only those output
+// splits present in r.Outputs are fetched; splits whose manifest and blobs are already local
+// are skipped without downloading. The full unmodified realisation JSON is always stored so
+// its signatures remain valid. Returns os.ErrNotExist if the realisation is not in the cache.
 func (c *Client) PullRealisation(
 	ctx context.Context,
 	st *store.Store,
@@ -250,18 +411,12 @@ func (c *Client) PullRealisation(
 		return nil, nil, fmt.Errorf("remote realisation input_hash mismatch: got %s, requested sha256:%s", r.InputHash, inHex)
 	}
 
-	// Verify hybrid PQ quorum BEFORE downloading any manifests or blobs.
+	// Verify hybrid PQ quorum BEFORE downloading any bundles.
 	// Broken known-key signatures wrap store.ErrBrokenSignature; unknown signers
 	// or unmet quorum wrap store.ErrUntrustedSigner.
 	if err := store.VerifyRealisation(&r, policy.Keys, policy.Quorum); err != nil {
 		return nil, nil, fmt.Errorf("remote realisation rejected: %w", err)
 	}
-
-	dec, err := zstd.NewReader(nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer dec.Close()
 
 	stats := &PullStats{}
 	var outs []string
@@ -277,78 +432,39 @@ func (c *Client) PullRealisation(
 		wantOutHash := r.Outputs[out]
 		outHex := store.TrimHashPrefix(wantOutHash)
 
-		var m store.Manifest
-		needWriteManifest := true
 		if localM, err := st.ReadPkgManifestByHash(wantOutHash, out); err == nil {
 			if computedHash, herr := localM.ComputeOutputHash(); herr == nil && store.TrimHashPrefix(computedHash) == outHex {
-				m = *localM
-				needWriteManifest = false
-				stats.SkippedManifests++
+				blobHashes := uniqueRegularBlobs(localM)
+				allPresent := true
+				for _, h := range blobHashes {
+					if !st.HasBlob(h) {
+						allPresent = false
+						break
+					}
+				}
+				if allPresent {
+					stats.SkippedManifests++
+					stats.SkippedBlobs += len(blobHashes)
+					continue
+				}
 			}
 		}
 
-		if needWriteManifest {
-			manifestPath := fmt.Sprintf("pkg/%s-%s.manifest.zst", outHex, store.SafeName(out))
-			compressed, err := c.Backend.Get(ctx, manifestPath)
-			if err != nil {
-				return nil, nil, fmt.Errorf("fetching manifest %s: %w", manifestPath, err)
-			}
-			rawManifest, err := dec.DecodeAll(compressed, nil)
-			if err != nil {
-				return nil, nil, fmt.Errorf("decompressing manifest %s: %w", manifestPath, err)
-			}
-
-			if err := json.Unmarshal(rawManifest, &m); err != nil {
-				return nil, nil, fmt.Errorf("parsing manifest %s: %w", manifestPath, err)
-			}
-			computedHash, err := m.ComputeOutputHash()
-			if err != nil {
-				return nil, nil, err
-			}
-			if store.TrimHashPrefix(computedHash) != outHex {
-				return nil, nil, fmt.Errorf("remote manifest %s tampered: computed %s, expected %s",
-					manifestPath, computedHash, wantOutHash)
-			}
-			m.OutputHash = computedHash
+		bundlePath := splitBundlePath(wantOutHash, out)
+		compressed, err := c.Backend.Get(ctx, bundlePath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("fetching bundle %s: %w", bundlePath, err)
 		}
-
-		// Fetch and verify every missing blob before committing the manifest.
-		for _, e := range m.Entries {
-			if e.Type != "reg" {
-				continue
-			}
-			h := store.TrimHashPrefix(e.SHA256)
-			if st.HasBlob(h) {
-				stats.SkippedBlobs++
-				continue
-			}
-			objRemote := fmt.Sprintf("objects/%s/%s.zst", h[:2], h)
-			compBlob, err := c.Backend.Get(ctx, objRemote)
-			if err != nil {
-				return nil, nil, fmt.Errorf("fetching object %s: %w", h, err)
-			}
-			rawBlob, err := dec.DecodeAll(compBlob, nil)
-			if err != nil {
-				return nil, nil, fmt.Errorf("decompressing object %s: %w", h, err)
-			}
-			sum := sha256.Sum256(rawBlob)
-			gotHex := hex.EncodeToString(sum[:])
-			if gotHex != h {
-				return nil, nil, fmt.Errorf("remote object %s tampered: got sha256:%s, expected sha256:%s",
-					objRemote, gotHex, h)
-			}
-			if _, _, err := st.PutBlob(bytes.NewReader(rawBlob)); err != nil {
-				return nil, nil, fmt.Errorf("storing verified object %s: %w", h, err)
-			}
-			stats.DownloadedBlobs++
+		m, dl, sk, err := extractSplitBundle(st, bundlePath, wantOutHash, compressed)
+		if err != nil {
+			return nil, nil, err
 		}
-
-		if needWriteManifest {
-			if _, err := st.WritePkgManifest(&m); err != nil {
-				return nil, nil, err
-			}
-			stats.DownloadedManifests++
+		if _, err := st.WritePkgManifest(m); err != nil {
+			return nil, nil, err
 		}
+		stats.DownloadedManifests++
+		stats.DownloadedBlobs += dl
+		stats.SkippedBlobs += sk
 	}
 
 	if err := st.WriteRealisation(r.InputHash, &r); err != nil {
