@@ -19,6 +19,7 @@ type Config struct {
 	WrappersUsrDir string            `json:"wrappers_usr_dir,omitempty"`
 	AllowHostUsr   bool              `json:"allow_host_usr,omitempty"`
 	SrcMainDir     string            `json:"src_main_dir,omitempty"`
+	ExtraSrcs      map[string]string `json:"extra_srcs,omitempty"`
 	SrcDeps        map[string]string `json:"src_deps,omitempty"`
 	BridgesDir     string            `json:"bridges_dir,omitempty"`
 	OutDir         string            `json:"out_dir"`
@@ -59,6 +60,26 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
+
+	// Stage extra sources under tmpDir/src_extra/<name> so recipes can read $SRC_EXTRA/<name>.
+	if len(cfg.ExtraSrcs) > 0 {
+		extraRoot := filepath.Join(tmpDir, "src_extra")
+		if err := os.MkdirAll(extraRoot, 0o755); err != nil {
+			return nil, err
+		}
+		for key, hostDir := range cfg.ExtraSrcs {
+			cleanKey := filepath.Clean(filepath.FromSlash(key))
+			if key == "" || filepath.IsAbs(cleanKey) || cleanKey == "." || cleanKey == ".." ||
+				strings.Contains(cleanKey, string(os.PathSeparator)) || strings.Contains(key, "/") || strings.Contains(key, `\`) {
+				return nil, fmt.Errorf("unsafe extra_src key %q", key)
+			}
+			dst := filepath.Join(extraRoot, cleanKey)
+			_ = os.Remove(dst)
+			if err := os.Symlink(hostDir, dst); err != nil {
+				return nil, fmt.Errorf("linking extra source %s: %w", key, err)
+			}
+		}
+	}
 
 	// Stage source dependencies under WorkDir/.src_deps so recipes can access them predictably.
 	if len(cfg.SrcDeps) > 0 {

@@ -37,6 +37,9 @@ func TestBuildDarwinEnvAndExecCommand(t *testing.T) {
 	if env["HOME"] != "/tmp/bt/work" || env["TMPDIR"] != "/tmp/bt/tmp" || env["FOO"] != "bar" {
 		t.Fatalf("unexpected build dirs/extra env: %v", env)
 	}
+	if env["SRC_EXTRA"] != "/tmp/bt/tmp/src_extra" {
+		t.Fatalf("SRC_EXTRA = %q, want /tmp/bt/tmp/src_extra", env["SRC_EXTRA"])
+	}
 	if strings.Contains(env["PATH"], "homebrew") || strings.Contains(env["PATH"], "/usr/local") {
 		t.Fatalf("Darwin build PATH must not leak Homebrew/usr/local: %q", env["PATH"])
 	}

@@ -34,30 +34,31 @@ type OverrideRule struct {
 
 // Node is the canonical Build IR representation of a resolved package target.
 type Node struct {
-	ID             string            `json:"id"`
-	Kind           string            `json:"kind"` // "source" or "binary"
-	RepoURL        string            `json:"repo_url"`
-	CommitSHA      string            `json:"commit_sha"`
-	Package        string            `json:"package"`
-	Version        string            `json:"version"`
-	License        string            `json:"license"`
-	PURL           string            `json:"purl,omitempty"`
-	Homepage       string            `json:"homepage,omitempty"`
-	HostOS         string            `json:"host_os"`
-	HostArch       string            `json:"host_arch"`
-	TargetOS       string            `json:"target_os"`
-	TargetArch     string            `json:"target_arch"`
-	Features       map[string]bool   `json:"features,omitempty"`
-	Outputs        []string          `json:"outputs,omitempty"`
-	Source         SourceSpec        `json:"source"`
-	BuildDeps      []string          `json:"build_deps,omitempty"`
-	RuntimeDeps    []string          `json:"runtime_deps,omitempty"`
-	SourceDeps     []string          `json:"source_deps,omitempty"`
-	BuildCmd       string            `json:"build_cmd,omitempty"`
-	TestCmd        string            `json:"test_cmd,omitempty"`
-	Env            map[string]string `json:"env,omitempty"`
-	OverriddenFrom string            `json:"overridden_from,omitempty"`
-	InputHash      string            `json:"input_hash"`
+	ID             string                `json:"id"`
+	Kind           string                `json:"kind"` // "source" or "binary"
+	RepoURL        string                `json:"repo_url"`
+	CommitSHA      string                `json:"commit_sha"`
+	Package        string                `json:"package"`
+	Version        string                `json:"version"`
+	License        string                `json:"license"`
+	PURL           string                `json:"purl,omitempty"`
+	Homepage       string                `json:"homepage,omitempty"`
+	HostOS         string                `json:"host_os"`
+	HostArch       string                `json:"host_arch"`
+	TargetOS       string                `json:"target_os"`
+	TargetArch     string                `json:"target_arch"`
+	Features       map[string]bool       `json:"features,omitempty"`
+	Outputs        []string              `json:"outputs,omitempty"`
+	Source         SourceSpec            `json:"source"`
+	ExtraSources   map[string]SourceSpec `json:"extra_sources,omitempty"`
+	BuildDeps      []string              `json:"build_deps,omitempty"`
+	RuntimeDeps    []string              `json:"runtime_deps,omitempty"`
+	SourceDeps     []string              `json:"source_deps,omitempty"`
+	BuildCmd       string                `json:"build_cmd,omitempty"`
+	TestCmd        string                `json:"test_cmd,omitempty"`
+	Env            map[string]string     `json:"env,omitempty"`
+	OverriddenFrom string                `json:"overridden_from,omitempty"`
+	InputHash      string                `json:"input_hash"`
 }
 
 // Graph is the resolved dependency DAG returned by Starlark evaluation.
@@ -122,39 +123,41 @@ func (n *Node) ComputeInputHash(nodes map[string]*Node) error {
 
 	// encoding/json marshals maps with sorted keys, guaranteeing deterministic bytes.
 	payload := struct {
-		Kind        string            `json:"kind"`
-		Package     string            `json:"package"`
-		Version     string            `json:"version"`
-		HostOS      string            `json:"host_os"`
-		HostArch    string            `json:"host_arch"`
-		TargetOS    string            `json:"target_os"`
-		TargetArch  string            `json:"target_arch"`
-		Features    []string          `json:"features,omitempty"`
-		Outputs     []string          `json:"outputs,omitempty"`
-		Source      SourceSpec        `json:"source"`
-		BuildDeps   []string          `json:"build_deps,omitempty"`
-		RuntimeDeps []string          `json:"runtime_deps,omitempty"`
-		SourceDeps  []string          `json:"source_deps,omitempty"`
-		BuildCmd    string            `json:"build_cmd,omitempty"`
-		TestCmd     string            `json:"test_cmd,omitempty"`
-		Env         map[string]string `json:"env,omitempty"`
+		Kind         string                `json:"kind"`
+		Package      string                `json:"package"`
+		Version      string                `json:"version"`
+		HostOS       string                `json:"host_os"`
+		HostArch     string                `json:"host_arch"`
+		TargetOS     string                `json:"target_os"`
+		TargetArch   string                `json:"target_arch"`
+		Features     []string              `json:"features,omitempty"`
+		Outputs      []string              `json:"outputs,omitempty"`
+		Source       SourceSpec            `json:"source"`
+		ExtraSources map[string]SourceSpec `json:"extra_sources,omitempty"`
+		BuildDeps    []string              `json:"build_deps,omitempty"`
+		RuntimeDeps  []string              `json:"runtime_deps,omitempty"`
+		SourceDeps   []string              `json:"source_deps,omitempty"`
+		BuildCmd     string                `json:"build_cmd,omitempty"`
+		TestCmd      string                `json:"test_cmd,omitempty"`
+		Env          map[string]string     `json:"env,omitempty"`
 	}{
-		Kind:        n.Kind,
-		Package:     n.Package,
-		Version:     n.Version,
-		HostOS:      n.HostOS,
-		HostArch:    n.HostArch,
-		TargetOS:    n.TargetOS,
-		TargetArch:  n.TargetArch,
-		Features:    enabledFeatures,
-		Outputs:     outputs,
-		Source:      n.Source,
-		BuildDeps:   buildHashes,
-		RuntimeDeps: runtimeHashes,
-		SourceDeps:  sourceHashes,
-		BuildCmd:    n.BuildCmd,
-		TestCmd:     n.TestCmd,
-		Env:         n.Env,
+		Kind:         n.Kind,
+		Package:      n.Package,
+		Version:      n.Version,
+		HostOS:       n.HostOS,
+		HostArch:     n.HostArch,
+		TargetOS:     n.TargetOS,
+		TargetArch:   n.TargetArch,
+		Features:     enabledFeatures,
+		Outputs:      outputs,
+		Source:       n.Source,
+		ExtraSources: n.ExtraSources,
+		BuildDeps:    buildHashes,
+		RuntimeDeps:  runtimeHashes,
+		SourceDeps:   sourceHashes,
+		BuildCmd:     n.BuildCmd,
+		TestCmd:      n.TestCmd,
+		Env:          n.Env,
 	}
 
 	raw, err := json.Marshal(payload)

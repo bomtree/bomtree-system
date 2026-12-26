@@ -38,6 +38,7 @@ func buildDarwinEnv(cfg Config, tmpDir, sdkRoot string) []string {
 		"TMPDIR":                   tmpDir,
 		"BUILD":                    cfg.WorkDir,
 		"SRC":                      cfg.SrcMainDir,
+		"SRC_EXTRA":                filepath.Join(tmpDir, "src_extra"),
 		"OUT":                      cfg.OutDir,
 	}
 	if sdkRoot != "" {

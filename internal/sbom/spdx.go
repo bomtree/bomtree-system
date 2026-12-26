@@ -135,6 +135,24 @@ func ExportSPDX3(g *eval.Graph, st *store.Store, opts Options) ([]byte, error) {
 				"comment":   "source",
 			})
 		}
+		if len(n.ExtraSources) > 0 {
+			extraKeys := make([]string, 0, len(n.ExtraSources))
+			for k := range n.ExtraSources {
+				extraKeys = append(extraKeys, k)
+			}
+			sort.Strings(extraKeys)
+			for _, k := range extraKeys {
+				spec := n.ExtraSources[k]
+				if spec.Hash != "" {
+					hashes = append(hashes, map[string]any{
+						"type":      "Hash",
+						"algorithm": "sha256",
+						"hashValue": store.TrimHashPrefix(spec.Hash),
+						"comment":   "extra_source:" + k,
+					})
+				}
+			}
+		}
 		if n.InputHash != "" {
 			hashes = append(hashes, map[string]any{
 				"type":      "Hash",
