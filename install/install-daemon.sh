@@ -384,6 +384,10 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     install -m 0644 "${script_dir}/systemd/bomtreed.service" "${unit_dir}/bomtreed.service"
     install -m 0644 "${script_dir}/systemd/bomtree-gc.service" "${unit_dir}/bomtree-gc.service"
     install -m 0644 "${script_dir}/systemd/bomtree-gc.timer" "${unit_dir}/bomtree-gc.timer"
+  elif [ -d "${src_dir}/systemd" ]; then
+    install -m 0644 "${src_dir}/systemd/bomtreed.service" "${unit_dir}/bomtreed.service"
+    install -m 0644 "${src_dir}/systemd/bomtree-gc.service" "${unit_dir}/bomtree-gc.service"
+    install -m 0644 "${src_dir}/systemd/bomtree-gc.timer" "${unit_dir}/bomtree-gc.timer"
   fi
   systemctl daemon-reload
   systemctl enable bomtreed.service bomtree-gc.timer
