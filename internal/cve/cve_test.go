@@ -152,6 +152,21 @@ func TestIsVersionAffected(t *testing.T) {
 			},
 			want: true,
 		},
+		{
+			name: "git commit sha range ignored for numeric version",
+			ver:  "8.24.0",
+			aff: Affected{
+				Versions: []VersionEntry{
+					{
+						Version:     "6c6035532383e300c712e4c1cd9fdd749ed5cf59",
+						LessThan:    "7103a93b05bc69ea98ed9d05d02fa9eeba533f2f",
+						VersionType: "git",
+						Status:      "affected",
+					},
+				},
+			},
+			want: false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -294,10 +309,10 @@ func TestCheckMatcher(t *testing.T) {
 		cveID string
 		by    string
 	}{
+		{"openssl", "3.3.2", "CVE-2026-0001", "cpe"},
 		{"go", "1.23.2", "CVE-2026-0002", "go-stdlib"},
 		{"go-mod/golang.org/x/crypto", "0.28.0", "CVE-2026-0003", "purl:golang"},
 		{"mycustomapp", "1.2.0", "CVE-2026-0007", "repo"},
-		{"openssl", "3.3.2", "CVE-2026-0001", "cpe"},
 	}
 	for i, w := range want {
 		m := matches[i]
@@ -437,6 +452,7 @@ func TestLoadFeedDailyAPIAndFallback(t *testing.T) {
 
 	// Normal API merge: EOD + newer day's hourly delta.
 	feed, err := LoadFeed(context.Background(), FeedOptions{
+		DeltaOnly:    true,
 		APIBase:      srv.URL,
 		DownloadBase: srv.URL,
 		HTTPClient:   srv.Client(),
@@ -458,6 +474,7 @@ func TestLoadFeedDailyAPIAndFallback(t *testing.T) {
 	// Rate-limited fallback to direct yesterday EOD download.
 	apiRateLimited = true
 	fbFeed, err := LoadFeed(context.Background(), FeedOptions{
+		DeltaOnly:    true,
 		APIBase:      srv.URL,
 		DownloadBase: srv.URL,
 		HTTPClient:   srv.Client(),
@@ -468,5 +485,187 @@ func TestLoadFeedDailyAPIAndFallback(t *testing.T) {
 	}
 	if len(fbFeed.Records) != 1 || fbFeed.Records[0].ID() != "CVE-2026-2001" {
 		t.Fatalf("unexpected fallback records: %+v", fbFeed.Records)
+	}
+}
+
+func TestScanFeedFullArchiveWithDeltaOverride(t *testing.T) {
+	midnightLow, _ := json.Marshal(Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-3001", State: "PUBLISHED", DateUpdated: "2026-12-26T00:00:00Z"},
+		Containers: Containers{CNA: CNAContainer{
+			Descriptions: []LangValue{{Lang: "en", Value: "sqlite low issue"}},
+			Metrics:      []Metric{{CVSSV3_1: &CVSSData{BaseScore: 3.3, BaseSeverity: "LOW"}}},
+			Affected: []Affected{{
+				Vendor:   "SQLite",
+				Product:  "SQLite",
+				Versions: []VersionEntry{{Version: "3.0.0", LessThan: "3.56.0", Status: "affected"}},
+			}},
+		}},
+	})
+	midnightWillReject, _ := json.Marshal(Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-3002", State: "PUBLISHED", DateUpdated: "2026-12-26T00:00:00Z"},
+		Containers: Containers{CNA: CNAContainer{
+			Descriptions: []LangValue{{Lang: "en", Value: "will be rejected"}},
+			Metrics:      []Metric{{CVSSV3_1: &CVSSData{BaseScore: 9.8, BaseSeverity: "CRITICAL"}}},
+			Affected: []Affected{{
+				Vendor:   "libpng",
+				Product:  "libpng",
+				Versions: []VersionEntry{{Version: "1.0.0", LessThan: "2.0.0", Status: "affected"}},
+			}},
+		}},
+	})
+	deltaReject, _ := json.Marshal(Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-3002", State: "REJECTED", DateUpdated: "2026-12-26T12:00:00Z"},
+	})
+	deltaCrit, _ := json.Marshal(Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-3003", State: "PUBLISHED", DateUpdated: "2026-12-26T12:00:00Z"},
+		Containers: Containers{CNA: CNAContainer{
+			Descriptions: []LangValue{{Lang: "en", Value: "libpng critical issue"}},
+			Metrics:      []Metric{{CVSSV3_1: &CVSSData{BaseScore: 9.8, BaseSeverity: "CRITICAL"}}},
+			Affected: []Affected{{
+				Vendor:   "libpng",
+				Product:  "libpng",
+				Versions: []VersionEntry{{Version: "1.6.0", LessThan: "1.6.60", Status: "affected"}},
+			}},
+		}},
+	})
+
+	innerFull := makeZipBytes(t, map[string][]byte{
+		"cves/2026/3xxx/CVE-2026-3001.json": midnightLow,
+		"cves/2026/3xxx/CVE-2026-3002.json": midnightWillReject,
+	})
+	outerFull := makeZipBytes(t, map[string][]byte{
+		"cves.zip": innerFull,
+	})
+	deltaZip := makeZipBytes(t, map[string][]byte{
+		"deltaCves/CVE-2026-3002.json": deltaReject,
+		"deltaCves/CVE-2026-3003.json": deltaCrit,
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/CVEProject/cvelistV5/releases":
+			base := "http://" + r.Host
+			rels := []githubRelease{
+				{
+					TagName: "cve_2026-12-26_1200Z",
+					Assets: []githubAsset{
+						{Name: "2026-12-26_all_CVEs_at_midnight.zip.zip", BrowserDownloadURL: base + "/dl/full.zip.zip"},
+						{Name: "2026-12-26_delta_CVEs_at_1200Z.zip", BrowserDownloadURL: base + "/dl/delta.zip"},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(rels)
+		case "/dl/full.zip.zip":
+			_, _ = w.Write(outerFull)
+		case "/dl/delta.zip":
+			_, _ = w.Write(deltaZip)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	pkgs := []eval.PackageSummary{
+		{Name: "sqlite", Version: "3.55.0", Kind: "binary"},
+		{Name: "libpng", Version: "1.6.59", Kind: "binary"},
+	}
+
+	res, err := ScanFeed(context.Background(), pkgs, FeedOptions{
+		APIBase:      srv.URL,
+		DownloadBase: srv.URL,
+		HTTPClient:   srv.Client(),
+		Now:          func() time.Time { return time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("ScanFeed(full): %v", err)
+	}
+	if len(res.Sources) != 2 {
+		t.Fatalf("expected 2 sources (delta + full), got %v", res.Sources)
+	}
+	if res.CVEsScanned != 2 {
+		t.Errorf("expected CVEsScanned=2 (3001 + 3003; 3002 rejected in delta), got %d", res.CVEsScanned)
+	}
+	if res.RejectedSkipped != 1 {
+		t.Errorf("expected RejectedSkipped=1, got %d", res.RejectedSkipped)
+	}
+	if len(res.Matches) != 2 {
+		t.Fatalf("expected 2 matches, got %d: %+v", len(res.Matches), res.Matches)
+	}
+	// Sorted by severity desc: CRITICAL (3003) before LOW (3001).
+	if res.Matches[0].CVEID != "CVE-2026-3003" || res.Matches[0].Severity != "CRITICAL" {
+		t.Errorf("expected first match CVE-2026-3003 CRITICAL, got %+v", res.Matches[0])
+	}
+	if res.Matches[1].CVEID != "CVE-2026-3001" || res.Matches[1].Severity != "LOW" {
+		t.Errorf("expected second match CVE-2026-3001 LOW, got %+v", res.Matches[1])
+	}
+
+	sum := ComputeSeveritySummary(res.Matches)
+	if sum.Critical != 1 || sum.Low != 1 || sum.Total != 2 {
+		t.Errorf("unexpected SeveritySummary: %+v", sum)
+	}
+
+	md := FormatMarkdownSummary(Report{
+		CheckedAt:       time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC),
+		FeedSources:     res.Sources,
+		RepoURL:         "https://github.com/bomtree/bomtree",
+		CommitSHA:       "22fea5f000000000",
+		PackagesChecked: len(pkgs),
+		CVEsScanned:     res.CVEsScanned,
+		Summary:         sum,
+		Matches:         res.Matches,
+	})
+	for _, wantSub := range []string{
+		"## Severity Overview",
+		"## Affected Packages",
+		"## Matched CVEs",
+		"[CVE-2026-3003](https://www.cve.org/CVERecord?id=CVE-2026-3003)",
+		"`libpng`",
+		"`sqlite`",
+	} {
+		if !bytes.Contains([]byte(md), []byte(wantSub)) {
+			t.Errorf("markdown summary missing %q:\n%s", wantSub, md)
+		}
+	}
+}
+
+func TestScanFeedFullArchiveAPIFallback(t *testing.T) {
+	rec, _ := json.Marshal(Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-4001", State: "PUBLISHED"},
+		Containers: Containers{CNA: CNAContainer{
+			Affected: []Affected{{
+				Vendor:   "SQLite",
+				Product:  "SQLite",
+				Versions: []VersionEntry{{Version: "3.0.0", LessThan: "3.56.0", Status: "affected"}},
+			}},
+		}},
+	})
+	fullZip := makeZipBytes(t, map[string][]byte{"CVE-2026-4001.json": rec})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/CVEProject/cvelistV5/releases":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("rate limit exceeded"))
+		case "/CVEProject/cvelistV5/releases/download/cve_2026-12-26_0000Z/2026-12-26_all_CVEs_at_midnight.zip.zip":
+			_, _ = w.Write(fullZip)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	res, err := ScanFeed(context.Background(), []eval.PackageSummary{
+		{Name: "sqlite", Version: "3.55.0", Kind: "binary"},
+	}, FeedOptions{
+		APIBase:      srv.URL,
+		DownloadBase: srv.URL,
+		HTTPClient:   srv.Client(),
+		Now:          func() time.Time { return time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("ScanFeed(fallback): %v", err)
+	}
+	if len(res.Matches) != 1 || res.Matches[0].CVEID != "CVE-2026-4001" {
+		t.Fatalf("unexpected fallback matches: %+v", res.Matches)
 	}
 }

@@ -169,7 +169,7 @@ Commands:
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>
   why [flags] <pkg[:ver]>          Query reverse dependencies from a lockfile
   audit [flags] [<pkg[:ver]>...]   Check advisories/packages & trace impacted roots
-  cve-check [flags]                List all repo packages/versions & check daily CVEs`)
+  cve-check [flags]                List all repo packages/versions & check against full CVE list`)
 }
 
 func cmdRef(args []string) error {
