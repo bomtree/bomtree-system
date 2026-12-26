@@ -138,3 +138,114 @@ func TestResolveAndFetch(t *testing.T) {
 		t.Fatal("ReadFile(escape.txt) expected symlink escape error, got nil")
 	}
 }
+
+func commitFile(t *testing.T, repoDir, relPath, content, msg string) string {
+	t.Helper()
+	full := filepath.Join(repoDir, filepath.FromSlash(relPath))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("add", relPath)
+	run("commit", "-m", msg)
+	return run("rev-parse", "HEAD")
+}
+
+func TestResolveAndFetchRefreshesMovingBranch(t *testing.T) {
+	ctx := context.Background()
+	srcRepo, _, c2 := initTestRepo(t)
+	storeDir := t.TempDir()
+
+	mgr1 := NewManager(storeDir, map[string]string{"bomtree": srcRepo})
+	r1, err := mgr1.ResolveAndFetch(ctx, "bomtree", "main", "")
+	if err != nil {
+		t.Fatalf("initial ResolveAndFetch(main) error: %v", err)
+	}
+	if r1.CommitSHA != c2 {
+		t.Fatalf("got initial SHA %s, want %s", r1.CommitSHA, c2)
+	}
+
+	// Add a new package commit on main in the upstream repo.
+	c3 := commitFile(t, srcRepo, "pkgs/f/ffmpeg/BUILD.bt", "package(name = 'ffmpeg')\n", "add ffmpeg")
+
+	// A new Manager sharing the same store must refresh main and pick up c3.
+	mgr2 := NewManager(storeDir, map[string]string{"bomtree": srcRepo})
+	r2, err := mgr2.ResolveAndFetch(ctx, "bomtree", "main", "")
+	if err != nil {
+		t.Fatalf("refreshed ResolveAndFetch(main) error: %v", err)
+	}
+	if r2.CommitSHA != c3 {
+		t.Fatalf("got refreshed SHA %s, want %s", r2.CommitSHA, c3)
+	}
+	data, err := (&RepoFS{Root: r2.TreeDir}).ReadFile("pkgs/f/ffmpeg/BUILD.bt")
+	if err != nil {
+		t.Fatalf("expected pkgs/f/ffmpeg/BUILD.bt in refreshed tree: %v", err)
+	}
+	if !strings.Contains(string(data), "ffmpeg") {
+		t.Fatalf("unexpected BUILD.bt content: %q", string(data))
+	}
+
+	// Simulate offline by removing the upstream repo; cached main must still resolve to c3.
+	if err := os.RemoveAll(srcRepo); err != nil {
+		t.Fatal(err)
+	}
+	mgr3 := NewManager(storeDir, map[string]string{"bomtree": srcRepo})
+	r3, err := mgr3.ResolveAndFetch(ctx, "bomtree", "main", "")
+	if err != nil {
+		t.Fatalf("offline ResolveAndFetch(main) error: %v", err)
+	}
+	if r3.CommitSHA != c3 {
+		t.Fatalf("got offline cached SHA %s, want %s", r3.CommitSHA, c3)
+	}
+}
+
+func TestRefreshMirrors(t *testing.T) {
+	ctx := context.Background()
+	srcRepo, _, c2 := initTestRepo(t)
+	storeDir := t.TempDir()
+
+	mgr1 := NewManager(storeDir, map[string]string{"bomtree": srcRepo})
+	r1, err := mgr1.ResolveAndFetch(ctx, "bomtree", "main", "")
+	if err != nil {
+		t.Fatalf("initial ResolveAndFetch error: %v", err)
+	}
+	if r1.CommitSHA != c2 {
+		t.Fatalf("got %s, want %s", r1.CommitSHA, c2)
+	}
+
+	c3 := commitFile(t, srcRepo, "pkgs/f/ffmpeg/BUILD.bt", "package(name = 'ffmpeg')\n", "add ffmpeg")
+
+	mgr2 := NewManager(storeDir, nil)
+	refreshed, errs := mgr2.RefreshMirrors(ctx)
+	if refreshed != 1 || len(errs) != 0 {
+		t.Fatalf("RefreshMirrors() = (%d, %v), want (1, nil)", refreshed, errs)
+	}
+
+	id := repoID("file://" + filepath.ToSlash(srcRepo))
+	mirrorDir := filepath.Join(storeDir, "repos", "_mirrors", id+".git")
+	gotSHA, err := revParseCommit(ctx, mirrorDir, "main")
+	if err != nil {
+		t.Fatalf("revParseCommit(main) after RefreshMirrors error: %v", err)
+	}
+	if gotSHA != c3 {
+		t.Fatalf("mirror main SHA = %s, want %s", gotSHA, c3)
+	}
+}
+
