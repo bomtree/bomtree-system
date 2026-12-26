@@ -42,7 +42,9 @@ type Node struct {
 	Version        string            `json:"version"`
 	License        string            `json:"license"`
 	PURL           string            `json:"purl,omitempty"`
+	HostOS         string            `json:"host_os"`
 	HostArch       string            `json:"host_arch"`
+	TargetOS       string            `json:"target_os"`
 	TargetArch     string            `json:"target_arch"`
 	Features       map[string]bool   `json:"features,omitempty"`
 	Outputs        []string          `json:"outputs,omitempty"`
@@ -65,9 +67,9 @@ type Graph struct {
 }
 
 // MakeNodeID builds the canonical unique identifier for a resolved Node.
-func MakeNodeID(repoURL, commitSHA, pkg, version string, features map[string]bool, targetArch string) string {
-	return fmt.Sprintf("%s@%s#%s:%s%s@%s",
-		repoURL, commitSHA, pkg, version, ref.FormatEnabledFeatures(features), targetArch)
+func MakeNodeID(repoURL, commitSHA, pkg, version string, features map[string]bool, targetOS, targetArch string) string {
+	return fmt.Sprintf("%s@%s#%s:%s%s@%s-%s",
+		repoURL, commitSHA, pkg, version, ref.FormatEnabledFeatures(features), targetOS, targetArch)
 }
 
 // ComputeInputHash deterministically computes the input_hash of a Node from its
@@ -118,24 +120,28 @@ func (n *Node) ComputeInputHash(nodes map[string]*Node) error {
 
 	// encoding/json marshals maps with sorted keys, guaranteeing deterministic bytes.
 	payload := struct {
-		Kind           string            `json:"kind"`
-		Package        string            `json:"package"`
-		Version        string            `json:"version"`
-		HostArch       string            `json:"host_arch"`
-		TargetArch     string            `json:"target_arch"`
-		Features       []string          `json:"features,omitempty"`
-		Outputs        []string          `json:"outputs,omitempty"`
-		Source         SourceSpec        `json:"source"`
-		BuildDeps      []string          `json:"build_deps,omitempty"`
-		RuntimeDeps    []string          `json:"runtime_deps,omitempty"`
-		SourceDeps     []string          `json:"source_deps,omitempty"`
-		BuildCmd       string            `json:"build_cmd,omitempty"`
-		Env            map[string]string `json:"env,omitempty"`
+		Kind        string            `json:"kind"`
+		Package     string            `json:"package"`
+		Version     string            `json:"version"`
+		HostOS      string            `json:"host_os"`
+		HostArch    string            `json:"host_arch"`
+		TargetOS    string            `json:"target_os"`
+		TargetArch  string            `json:"target_arch"`
+		Features    []string          `json:"features,omitempty"`
+		Outputs     []string          `json:"outputs,omitempty"`
+		Source      SourceSpec        `json:"source"`
+		BuildDeps   []string          `json:"build_deps,omitempty"`
+		RuntimeDeps []string          `json:"runtime_deps,omitempty"`
+		SourceDeps  []string          `json:"source_deps,omitempty"`
+		BuildCmd    string            `json:"build_cmd,omitempty"`
+		Env         map[string]string `json:"env,omitempty"`
 	}{
 		Kind:        n.Kind,
 		Package:     n.Package,
 		Version:     n.Version,
+		HostOS:      n.HostOS,
 		HostArch:    n.HostArch,
+		TargetOS:    n.TargetOS,
 		TargetArch:  n.TargetArch,
 		Features:    enabledFeatures,
 		Outputs:     outputs,

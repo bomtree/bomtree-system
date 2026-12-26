@@ -196,6 +196,7 @@ func (b *Builder) buildBinaryNode(
 				EffectiveInputHash: effHash,
 				Package:            node.Package,
 				Version:            node.Version,
+				TargetOS:           node.TargetOS,
 				TargetArch:         node.TargetArch,
 				Outputs:            cached.Outputs,
 			}
@@ -436,6 +437,7 @@ func (b *Builder) buildBinaryNode(
 			Package:    node.Package,
 			Version:    node.Version,
 			Output:     split,
+			TargetOS:   node.TargetOS,
 			TargetArch: node.TargetArch,
 			License:    node.License,
 			PURL:       node.PURL,
@@ -457,6 +459,7 @@ func (b *Builder) buildBinaryNode(
 		EffectiveInputHash: effHash,
 		Package:            node.Package,
 		Version:            node.Version,
+		TargetOS:           node.TargetOS,
 		TargetArch:         node.TargetArch,
 		Outputs:            outputMap,
 	}
@@ -472,6 +475,7 @@ func (b *Builder) buildBinaryNode(
 			EffectiveInputHash: effHash,
 			Package:            node.Package,
 			Version:            node.Version,
+			TargetOS:           node.TargetOS,
 			TargetArch:         node.TargetArch,
 			Outputs:            outputMap,
 		}
@@ -650,6 +654,7 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 	payload := struct {
 		Package     string              `json:"package"`
 		Version     string              `json:"version"`
+		TargetOS    string              `json:"target_os"`
 		TargetArch  string              `json:"target_arch"`
 		Features    []string            `json:"features,omitempty"`
 		Outputs     []string            `json:"outputs,omitempty"`
@@ -662,6 +667,7 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 	}{
 		Package:     node.Package,
 		Version:     node.Version,
+		TargetOS:    node.TargetOS,
 		TargetArch:  node.TargetArch,
 		Features:    feats,
 		Outputs:     outs,

@@ -244,8 +244,10 @@ func (e *Evaluator) resolveTarget(
 	}
 
 	resolvedTarget := target
+	nodeTargetOS := target.OS
 	nodeTargetArch := target.Arch
 	if effectiveKind == "source" {
+		nodeTargetOS = "any"
 		nodeTargetArch = "any"
 	}
 
@@ -254,7 +256,7 @@ func (e *Evaluator) resolveTarget(
 		return "", fmt.Errorf("%s:%s: %w", pkg, def.Version, err)
 	}
 
-	nodeID := MakeNodeID(rr.URL, rr.CommitSHA, def.Name, def.Version, features, nodeTargetArch)
+	nodeID := MakeNodeID(rr.URL, rr.CommitSHA, def.Name, def.Version, features, nodeTargetOS, nodeTargetArch)
 	if _, exists := e.resolved[nodeID]; exists {
 		return nodeID, nil
 	}
@@ -324,7 +326,9 @@ func (e *Evaluator) resolveTarget(
 		Version:     def.Version,
 		License:     def.License,
 		PURL:        def.PURL,
+		HostOS:      host.OS,
 		HostArch:    host.Arch,
+		TargetOS:    nodeTargetOS,
 		TargetArch:  nodeTargetArch,
 		Features:    features,
 		Outputs:     outputs,

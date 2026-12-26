@@ -76,11 +76,15 @@ func EvalCacheConfigSource(filename string, src []byte) (*Config, error) {
 }
 
 // DefaultCacheConfigPaths returns the ordered search paths for cache.bt:
-// user config (~/.config/bomtree/cache.bt) takes precedence over /etc/bomtree/cache.bt.
+// user XDG config ($XDG_CONFIG_HOME/bomtree/cache.bt or ~/.config/bomtree/cache.bt)
+// takes precedence over /etc/bomtree/cache.bt.
+// Explicit XDG resolution is used instead of os.UserConfigDir() so macOS matches Linux.
 func DefaultCacheConfigPaths() []string {
 	var paths []string
-	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
-		paths = append(paths, filepath.Join(cfgDir, "bomtree", "cache.bt"))
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		paths = append(paths, filepath.Join(xdg, "bomtree", "cache.bt"))
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		paths = append(paths, filepath.Join(home, ".config", "bomtree", "cache.bt"))
 	}
 	paths = append(paths, "/etc/bomtree/cache.bt")
 	return paths

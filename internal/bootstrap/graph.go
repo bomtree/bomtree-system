@@ -321,6 +321,7 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 				InputHash:     pkg.InputHash,
 				Package:       pkg.Package,
 				Version:       pkg.Version,
+				TargetOS:      "linux",
 				TargetArch:    arch,
 				Outputs:       pkg.Outputs,
 			}

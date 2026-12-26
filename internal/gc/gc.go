@@ -1,4 +1,4 @@
-//go:build linux
+//go:build linux || darwin
 
 package gc
 
@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -334,11 +333,8 @@ func Run(opts Options) (*Report, error) {
 			return false
 		}
 		t := info.ModTime()
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			ct := time.Unix(st.Ctim.Sec, st.Ctim.Nsec)
-			if ct.After(t) {
-				t = ct
-			}
+		if ct, ok := statCTime(info); ok && ct.After(t) {
+			t = ct
 		}
 		return t.After(cutoff)
 	}

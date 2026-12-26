@@ -46,6 +46,7 @@ type Manifest struct {
 	Package       string  `json:"package"`
 	Version       string  `json:"version"`
 	Output        string  `json:"output"` // "src", "out", "dev", "doc", or "debug"
+	TargetOS      string  `json:"target_os"`
 	TargetArch    string  `json:"target_arch,omitempty"`
 	License       string  `json:"license,omitempty"`
 	PURL          string  `json:"purl,omitempty"`
@@ -70,6 +71,7 @@ type Realisation struct {
 	EffectiveInputHash string            `json:"effective_input_hash,omitempty"`
 	Package            string            `json:"package"`
 	Version            string            `json:"version"`
+	TargetOS           string            `json:"target_os"`
 	TargetArch         string            `json:"target_arch"`
 	Outputs            map[string]string `json:"outputs"` // output name -> sha256:<output_hash>
 	Signatures         []Signature       `json:"signatures,omitempty"`

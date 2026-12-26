@@ -470,6 +470,7 @@ gcc -static -O2 -fno-ident -Wl,--build-id=none -o /out/out/usr/bin/mini-cc /src/
 			Package:       "mini-toolchain",
 			Version:       "0.1.0",
 			Output:        "out",
+			TargetOS:      "linux",
 			TargetArch:    arch,
 			License:       "MIT",
 			Entries:       entries,
@@ -539,6 +540,7 @@ gcc -static -O2 -fno-ident -Wl,--build-id=none -o /out/out/usr/bin/mini-cc /src/
 				InputHash:     pkg.InputHash,
 				Package:       pkg.Package,
 				Version:       pkg.Version,
+				TargetOS:      "linux",
 				TargetArch:    arch,
 				Outputs:       pkg.Outputs,
 			}
