@@ -413,15 +413,26 @@ func (b *Builder) buildBinaryNode(
 
 	// Relocate shared libraries into /usr/lib/bomtree/<pkg>-<libhash>/ proactively.
 	hasDev := false
+	hasDebug := false
 	for _, o := range outputs {
 		if o == "dev" {
 			hasDev = true
-			break
+		}
+		if o == "debug" {
+			hasDebug = true
 		}
 	}
 	libDir, err := sandbox.RelocateSharedLibs(filepath.Join(outRoot, "out"), filepath.Join(outRoot, "dev"), node.Package, hasDev)
 	if err != nil {
 		return nil, fmt.Errorf("relocating shared libs: %w", err)
+	}
+	if hasDebug {
+		if err := sandbox.MoveDSYMs(filepath.Join(outRoot, "out"), filepath.Join(outRoot, "debug")); err != nil {
+			return nil, fmt.Errorf("moving dSYM bundles to debug split: %w", err)
+		}
+	}
+	if err := sandbox.FinalizePlatformArtifacts(filepath.Join(outRoot, "out"), node.Package, node.Version, libDirs); err != nil {
+		return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
 	}
 
 	// Ingest each declared output split and write content-addressed manifests.

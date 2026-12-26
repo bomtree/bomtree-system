@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -261,6 +262,20 @@ func (m *Manifest) ComputeOutputHash() (string, error) {
 	return ComputeEntriesHash(m.Entries)
 }
 
+// CheckCaseCollisions detects manifest entries whose slash-separated paths collide
+// when lowercased (unsafe on default case-insensitive macOS APFS volumes).
+func CheckCaseCollisions(entries []Entry) error {
+	seen := make(map[string]string, len(entries))
+	for _, e := range entries {
+		lower := strings.ToLower(e.Path)
+		if prev, exists := seen[lower]; exists && prev != e.Path {
+			return fmt.Errorf("case-only filename collision between %q and %q; use a case-sensitive APFS volume for the Bomtree store", prev, e.Path)
+		}
+		seen[lower] = e.Path
+	}
+	return nil
+}
+
 // IngestDir walks rootDir, stores every regular file blob in objects/, normalizes modes,
 // omits timestamps, sorts entries, and returns the entries plus canonical sha256:<hex> tree hash.
 func (s *Store) IngestDir(rootDir string) ([]Entry, string, error) {
@@ -278,6 +293,9 @@ func (s *Store) IngestDir(rootDir string) ([]Entry, string, error) {
 			return err
 		}
 		if rel == "." {
+			return nil
+		}
+		if runtime.GOOS == "darwin" && d.Name() == ".DS_Store" {
 			return nil
 		}
 		slashRel := filepath.ToSlash(rel)
@@ -328,6 +346,12 @@ func (s *Store) IngestDir(rootDir string) ([]Entry, string, error) {
 	})
 	if err != nil {
 		return nil, "", err
+	}
+
+	if runtime.GOOS == "darwin" {
+		if err := CheckCaseCollisions(entries); err != nil {
+			return nil, "", err
+		}
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -455,6 +479,12 @@ func (s *Store) MaterializeManifest(m *Manifest, destDir string) error {
 		return err
 	}
 	cleanDest := filepath.Clean(destDir)
+
+	if runtime.GOOS == "darwin" {
+		if err := CheckCaseCollisions(m.Entries); err != nil {
+			return err
+		}
+	}
 
 	// Sort so parent directories are created before children.
 	entries := make([]Entry, len(m.Entries))

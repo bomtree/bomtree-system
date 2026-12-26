@@ -14,66 +14,6 @@ import (
 	"github.com/bomtree/bomtree-system/internal/store"
 )
 
-// GenerateWrappers creates executable compiler/linker wrapper scripts in wrapperBinDir
-// that automatically embed -L<dir> and DT_RUNPATH (-Wl,--enable-new-dtags -Wl,-rpath,<dir>)
-// pointing to every declared runtime library directory.
-func GenerateWrappers(wrapperBinDir string, libDirs []string, targetCC string) error {
-	if err := os.MkdirAll(wrapperBinDir, 0o755); err != nil {
-		return err
-	}
-
-	// Deduplicate preserving order.
-	seen := make(map[string]bool, len(libDirs))
-	var unique []string
-	for _, d := range libDirs {
-		d = strings.TrimSpace(d)
-		if d == "" || seen[d] {
-			continue
-		}
-		seen[d] = true
-		unique = append(unique, d)
-	}
-
-	var ccFlags, ldFlags []string
-	for _, d := range unique {
-		q := shellQuote(d)
-		ccFlags = append(ccFlags, "-L"+q, "-Wl,--enable-new-dtags", "-Wl,-rpath,"+q)
-		ldFlags = append(ldFlags, "-L"+q, "--enable-new-dtags", "-rpath", q)
-	}
-	// Ensure Bomtree /usr/lib (dev *.so symlinks, *.a archives, and self-shipped libs)
-	// is searched before foreign-distro multiarch dirs (e.g. /usr/lib/x86_64-linux-gnu).
-	ccFlags = append(ccFlags, "-L/usr/lib", "-Wl,--enable-new-dtags", "-Wl,-rpath,/usr/lib")
-	ldFlags = append(ldFlags, "-L/usr/lib", "--enable-new-dtags", "-rpath", "/usr/lib")
-	ccFlagStr := strings.Join(ccFlags, " ")
-	ldFlagStr := strings.Join(ldFlags, " ")
-
-	ccTools := []string{"cc", "gcc", "g++", "c++"}
-	if targetCC != "" && !strings.Contains(targetCC, "/") {
-		found := false
-		for _, t := range ccTools {
-			if t == targetCC {
-				found = true
-				break
-			}
-		}
-		if !found {
-			ccTools = append(ccTools, targetCC)
-		}
-	}
-
-	for _, tool := range ccTools {
-		realBin := "/usr/bin/" + tool
-		script := buildCCWrapper(realBin, ccFlagStr)
-		p := filepath.Join(wrapperBinDir, tool)
-		if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
-			return err
-		}
-	}
-
-	ldScript := buildLDWrapper("/usr/bin/ld", ldFlagStr)
-	return os.WriteFile(filepath.Join(wrapperBinDir, "ld"), []byte(ldScript), 0o755)
-}
-
 func buildCCWrapper(realBin, flags string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
@@ -123,43 +63,43 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
-// isSharedLibName reports whether name is a shared object (*.so or *.so.*).
-func isSharedLibName(name string) bool {
-	return strings.HasSuffix(name, ".so") || strings.Contains(name, ".so.")
+func dedupLibDirs(libDirs []string) []string {
+	seen := make(map[string]bool, len(libDirs))
+	var unique []string
+	for _, d := range libDirs {
+		d = strings.TrimSpace(d)
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		unique = append(unique, d)
+	}
+	return unique
 }
 
-// isLinkerSymlink reports whether an entry is an unversioned linker symlink (libfoo.so -> ...).
-func isLinkerSymlink(name string, isSymlink bool) bool {
-	return isSymlink && strings.HasSuffix(name, ".so")
+type libRelocSpec struct {
+	isSharedLib     func(name string) bool
+	isLinkerSymlink func(name string, isSymlink bool, target string) bool
+	skipPackages    map[string]bool
+	defaultLibDir   string
 }
 
-// RelocateSharedLibs implements Bomtree's proactive private RPATH layout:
-//  1. Scans outDir/usr/lib for shared libraries (*.so, *.so.*).
-//  2. Computes a deterministic content hash over those shared library files.
-//  3. Moves runtime shared objects into outDir/usr/lib/bomtree/<pkg>-<hash[:12]>/.
-//  4. If hasDevOutput is true, moves unversioned linker symlinks (*.so) into both
-//     dev/usr/lib/ and dev/<libDir>/ (so pkg-config libdir=<libDir> and wrapper -L<libDir>
-//     flags find them while runtime-only out stays clean), and moves usr/include,
-//     usr/lib/pkgconfig, and usr/lib/*.a into devDir (rewriting libdir=/usr/lib in .pc files).
-//
-// Returns the container-visible libDir (e.g. "/usr/lib/bomtree/libmath-a1b2c3d4e5f6")
-// or "" if the package installs no shared libraries.
-func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (string, error) {
-	if pkgName == "glibc" || pkgName == "gcc" {
+func relocateSharedLibsWithSpec(outDir, devDir, pkgName string, hasDevOutput bool, spec libRelocSpec) (string, []string, error) {
+	if spec.skipPackages[pkgName] {
 		if hasDevOutput {
-			if err := moveDevArtifacts(outDir, devDir, "/usr/lib"); err != nil {
-				return "", err
+			if err := moveDevArtifacts(outDir, devDir, spec.defaultLibDir); err != nil {
+				return "", nil, err
 			}
 		}
-		return "", nil
+		return "", nil, nil
 	}
 	usrLib := filepath.Join(outDir, "usr", "lib")
 	dirEntries, err := os.ReadDir(usrLib)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return "", nil, nil
 		}
-		return "", err
+		return "", nil, err
 	}
 
 	type libItem struct {
@@ -176,26 +116,26 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 		if name == "bomtree" || name == "debug" || name == "pkgconfig" {
 			continue
 		}
-		if !isSharedLibName(name) {
+		if !spec.isSharedLib(name) {
 			continue
 		}
 		full := filepath.Join(usrLib, name)
 		info, err := os.Lstat(full)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		item := libItem{name: name, srcPath: full}
 		if info.Mode()&os.ModeSymlink != 0 {
 			tgt, err := os.Readlink(full)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
 			item.isSymlink = true
 			item.target = tgt
 		} else if info.Mode().IsRegular() {
 			sum, err := sha256File(full)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
 			item.digest = sum
 		} else {
@@ -205,7 +145,7 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 	}
 
 	if len(libs) == 0 {
-		return "", nil
+		return "", nil, nil
 	}
 
 	sort.Slice(libs, func(i, j int) bool {
@@ -223,7 +163,7 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 		return out
 	}())
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	sum := sha256.Sum256(hashInput)
 	shortHash := hex.EncodeToString(sum[:])[:12]
@@ -233,17 +173,15 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 	libDir := "/" + relDir
 	dstLibDir := filepath.Join(outDir, filepath.FromSlash(relDir))
 	if err := os.MkdirAll(dstLibDir, 0o755); err != nil {
-		return "", err
+		return "", nil, err
 	}
 
+	var movedRegular []string
 	for _, l := range libs {
-		if hasDevOutput && isLinkerSymlink(l.name, l.isSymlink) {
-			// Move unversioned linker symlink to dev output pointing into /usr/lib/bomtree/<pkg>-<hash>/<target>,
-			// and also link it under dev/<libDir>/<name> so pkg-config libdir=<libDir> and wrapper -L<libDir>
-			// flags find it before foreign-distro multiarch directories while runtime-only out stays clean.
+		if hasDevOutput && spec.isLinkerSymlink(l.name, l.isSymlink, l.target) {
 			devLib := filepath.Join(devDir, "usr", "lib")
 			if err := os.MkdirAll(devLib, 0o755); err != nil {
-				return "", err
+				return "", nil, err
 			}
 			relTarget := l.target
 			linkTarget := l.target
@@ -254,31 +192,34 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 			devLink := filepath.Join(devLib, l.name)
 			_ = os.Remove(devLink)
 			if err := os.Symlink(linkTarget, devLink); err != nil {
-				return "", err
+				return "", nil, err
 			}
 			devRelLibDir := filepath.Join(devDir, filepath.FromSlash(relDir))
 			if err := os.MkdirAll(devRelLibDir, 0o755); err != nil {
-				return "", err
+				return "", nil, err
 			}
 			devPkgLink := filepath.Join(devRelLibDir, l.name)
 			_ = os.Remove(devPkgLink)
 			if err := os.Symlink(relTarget, devPkgLink); err != nil {
-				return "", err
+				return "", nil, err
 			}
 			if err := os.Remove(l.srcPath); err != nil {
-				return "", err
+				return "", nil, err
 			}
 			continue
 		}
 		dst := filepath.Join(dstLibDir, l.name)
 		if err := os.Rename(l.srcPath, dst); err != nil {
-			return "", err
+			return "", nil, err
+		}
+		if !l.isSymlink {
+			movedRegular = append(movedRegular, dst)
 		}
 	}
 
 	if hasDevOutput {
 		if err := moveDevArtifacts(outDir, devDir, libDir); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 
@@ -286,7 +227,7 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 	if rem, err := os.ReadDir(usrLib); err == nil && len(rem) == 0 {
 		_ = os.Remove(usrLib)
 	}
-	return libDir, nil
+	return libDir, movedRegular, nil
 }
 
 func moveDevArtifacts(outDir, devDir, libDir string) error {
