@@ -93,7 +93,7 @@ func cmdOCI(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("oci", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetFlag := fs.String("target", "", "comma-separated target arch(es): x86_64/amd64, aarch64/arm64")
-	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if no refs given)")
+	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	declName := fs.String("name", "", "image (or fallback shell) name in bomtree.bt")
 	outputsFlag := fs.String("outputs", "", "comma-separated package output splits (default: out)")
 	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://)")
@@ -132,12 +132,7 @@ func cmdOCI(ctx context.Context, args []string) error {
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	cliRefs := fs.Args()
-	effectiveWS := *wsFile
-	if effectiveWS == "" && len(cliRefs) == 0 {
-		if _, err := os.Stat("bomtree.bt"); err == nil {
-			effectiveWS = "bomtree.bt"
-		}
-	}
+	effectiveWS := defaultWorkspaceFile(*wsFile)
 
 	var (
 		refs      = append([]string(nil), cliRefs...)
@@ -171,7 +166,7 @@ func cmdOCI(ctx context.Context, args []string) error {
 			} else if len(refs) == 0 {
 				return fmt.Errorf("workspace %s has no image or shell %q", effectiveWS, name)
 			}
-		} else {
+		} else if len(refs) == 0 {
 			if len(ws.Images) == 1 {
 				for _, id := range ws.Images {
 					cp := id
@@ -180,30 +175,28 @@ func cmdOCI(ctx context.Context, args []string) error {
 			} else if id, ok := ws.Images["default"]; ok {
 				cp := id
 				imgDecl = &cp
-			} else if len(refs) == 0 {
-				if len(ws.Shells) == 1 {
-					for _, sh := range ws.Shells {
-						refs = append(refs, sh.Packages...)
-						for k, v := range sh.Env {
-							env[k] = v
-						}
-					}
-				} else if sh, ok := ws.Shells["dev"]; ok {
+			} else if len(ws.Shells) == 1 {
+				for _, sh := range ws.Shells {
 					refs = append(refs, sh.Packages...)
 					for k, v := range sh.Env {
 						env[k] = v
 					}
-				} else if ws.System != nil {
-					refs = append(refs, ws.System.Packages...)
-					for k, v := range ws.System.Env {
-						env[k] = v
-					}
-				} else if len(ws.Images) > 1 {
-					return fmt.Errorf("workspace %s defines multiple images (%s); pass --name",
-						effectiveWS, strings.Join(ws.SortedImageNames(), ", "))
-				} else {
-					return fmt.Errorf("workspace %s defines no image, shell, or system packages", effectiveWS)
 				}
+			} else if sh, ok := ws.Shells["dev"]; ok {
+				refs = append(refs, sh.Packages...)
+				for k, v := range sh.Env {
+					env[k] = v
+				}
+			} else if ws.System != nil {
+				refs = append(refs, ws.System.Packages...)
+				for k, v := range ws.System.Env {
+					env[k] = v
+				}
+			} else if len(ws.Images) > 1 {
+				return fmt.Errorf("workspace %s defines multiple images (%s); pass --name",
+					effectiveWS, strings.Join(ws.SortedImageNames(), ", "))
+			} else {
+				return fmt.Errorf("workspace %s defines no image, shell, or system packages", effectiveWS)
 			}
 		}
 		if imgDecl != nil && len(refs) == 0 {
@@ -350,6 +343,7 @@ func cmdOCI(ctx context.Context, args []string) error {
 	)
 	for _, target := range targetPlatforms {
 		ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
+		ev.DefaultRevs = defaultImplicitRevs(effectiveWS)
 		g, err := ev.EvalRefs(ctx, refs)
 		if err != nil {
 			return err
