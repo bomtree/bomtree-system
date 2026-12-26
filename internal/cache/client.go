@@ -230,8 +230,10 @@ func (c *Client) PullRealisation(
 	}
 
 	// Verify hybrid PQ quorum BEFORE downloading any manifests or blobs.
+	// Broken known-key signatures wrap store.ErrBrokenSignature; unknown signers
+	// or unmet quorum wrap store.ErrUntrustedSigner.
 	if err := store.VerifyRealisation(&r, policy.Keys, policy.Quorum); err != nil {
-		return nil, nil, fmt.Errorf("untrusted remote realisation: %w", err)
+		return nil, nil, fmt.Errorf("remote realisation rejected: %w", err)
 	}
 
 	dec, err := zstd.NewReader(nil)

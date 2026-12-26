@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -302,8 +303,20 @@ func SignRealisation(r *Realisation, builderID, keyID string, signer *Signer) er
 	return nil
 }
 
+var (
+	// ErrBrokenSignature indicates a signature claiming a known trusted key ID
+	// failed cryptographic verification or used a mismatched/downgraded algorithm.
+	ErrBrokenSignature = errors.New("broken signature")
+
+	// ErrUntrustedSigner indicates no known-key signature was broken, but the
+	// realisation does not have enough valid signatures from trusted keys
+	// (e.g. unknown key ID, unsigned, or insufficient quorum).
+	ErrUntrustedSigner = errors.New("untrusted signer")
+)
+
 // VerifyRealisation verifies that r has at least quorum valid signatures from distinct trusted keys.
-// Algorithm mismatches between a signature record and its trusted Verifier are strictly rejected.
+// A broken signature or algorithm mismatch from a known key returns ErrBrokenSignature.
+// Unknown signers or insufficient quorum (with no broken known-key signatures) return ErrUntrustedSigner.
 func VerifyRealisation(r *Realisation, pubKeys map[string]*Verifier, quorum int) error {
 	if quorum <= 0 {
 		quorum = 1
@@ -319,15 +332,18 @@ func VerifyRealisation(r *Realisation, pubKeys map[string]*Verifier, quorum int)
 			continue
 		}
 		if s.Algorithm != "" && s.Algorithm != verifier.Algorithm() {
-			continue
+			return fmt.Errorf("%w: realisation %s key %q algorithm mismatch (got %q, want %q)",
+				ErrBrokenSignature, r.InputHash, s.KeyID, s.Algorithm, verifier.Algorithm())
 		}
-		if verifier.Verify(payload, s.Sig) {
-			verified[s.KeyID] = true
+		if !verifier.Verify(payload, s.Sig) {
+			return fmt.Errorf("%w: realisation %s key %q failed verification",
+				ErrBrokenSignature, r.InputHash, s.KeyID)
 		}
+		verified[s.KeyID] = true
 	}
 	if len(verified) < quorum {
-		return fmt.Errorf("realisation %s has %d valid signature(s), requires quorum of %d",
-			r.InputHash, len(verified), quorum)
+		return fmt.Errorf("%w: realisation %s has %d valid signature(s), requires quorum of %d",
+			ErrUntrustedSigner, r.InputHash, len(verified), quorum)
 	}
 	return nil
 }

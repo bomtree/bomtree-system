@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -141,14 +142,27 @@ func TestMultiBuilderQuorumPushPullAndTamperRejection(t *testing.T) {
 		t.Fatalf("unexpected push stats 1: %+v", ps1)
 	}
 
-	// Pull with quorum=2 MUST fail while only 1 builder signed.
+	// Pull with quorum=2 returns ErrUntrustedSigner while only 1 builder signed.
 	stConsumer := store.New(t.TempDir())
 	pol2 := &TrustPolicy{
 		Keys:   map[string]*store.Verifier{"ci-eu": pub1, "ci-us": pub2},
 		Quorum: 2,
 	}
-	if _, _, err := client.PullRealisation(ctx, stConsumer, inputHash, pol2); err == nil || !strings.Contains(err.Error(), "quorum") {
-		t.Fatalf("expected quorum error with 1/2 sigs, got: %v", err)
+	if _, _, err := client.PullRealisation(ctx, stConsumer, inputHash, pol2); !errors.Is(err, store.ErrUntrustedSigner) || !strings.Contains(err.Error(), "quorum") {
+		t.Fatalf("expected ErrUntrustedSigner quorum error with 1/2 sigs, got: %v", err)
+	}
+
+	// Pull trusting only an unknown key ID returns ErrUntrustedSigner and stores nothing.
+	stUnknown := store.New(t.TempDir())
+	polUnknown := &TrustPolicy{
+		Keys:   map[string]*store.Verifier{"other-builder": pub2},
+		Quorum: 1,
+	}
+	if _, _, err := client.PullRealisation(ctx, stUnknown, inputHash, polUnknown); !errors.Is(err, store.ErrUntrustedSigner) {
+		t.Fatalf("expected ErrUntrustedSigner for unknown signer, got: %v", err)
+	}
+	if _, err := stUnknown.ReadRealisation(inputHash); !os.IsNotExist(err) {
+		t.Fatalf("expected nothing stored for unknown signer, got err=%v", err)
 	}
 
 	// Builder 2 pushes independently -> merges signature and skips already-uploaded blob/manifest.

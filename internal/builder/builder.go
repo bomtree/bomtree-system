@@ -176,7 +176,7 @@ func (b *Builder) buildBinaryNode(
 				Outputs:            pulled.Outputs,
 			}, nil
 		}
-		if !errors.Is(pullErr, os.ErrNotExist) {
+		if !errors.Is(pullErr, os.ErrNotExist) && !errors.Is(pullErr, store.ErrUntrustedSigner) {
 			return nil, fmt.Errorf("remote cache error for %s: %w", node.InputHash, pullErr)
 		}
 	}

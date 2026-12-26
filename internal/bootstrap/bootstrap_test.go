@@ -9,12 +9,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/bomtree/bomtree-system/internal/builder"
@@ -631,7 +631,37 @@ package(
 		t.Fatalf("expected GC pin after cache pull: %v", err)
 	}
 
-	// 2. Untrusted key MUST fail loudly rather than silently falling back to local build.
+	// 2. Unknown signer key ID skips download and falls back cleanly to local build.
+	otherPub, _, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownPolicy := &cache.TrustPolicy{
+		Keys:   map[string]*store.Verifier{"other-builder": otherPub},
+		Quorum: 1,
+	}
+	fallbackRep, err := RunGraph(ctx, GraphOptions{
+		StoreDir:    t.TempDir(),
+		RepoURL:     repoDir,
+		RepoRev:     "v1.0.0",
+		RepoAlias:   "bomtree",
+		Arch:        "x86_64",
+		MaxStage:    Stage1InitialNative,
+		RemoteCache: remote,
+		TrustPolicy: unknownPolicy,
+		StagePackages: [4][]string{
+			{"bomtree#minitool"},
+			{"bomtree#minitool-s1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected unknown signer to fall back cleanly to local build, got: %v", err)
+	}
+	if fallbackRep.FromCache {
+		t.Fatalf("expected FromCache=false for unknown signer, got: %+v", fallbackRep)
+	}
+
+	// 3. Broken signature (known key ID with mismatched key / failed verification) MUST fail loudly.
 	wrongPub, _, err := store.GenerateHybridKeyPair(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -654,8 +684,8 @@ package(
 			{"bomtree#minitool-s1"},
 		},
 	})
-	if err == nil || !strings.Contains(err.Error(), "untrusted remote realisation") {
-		t.Fatalf("expected untrusted remote realisation error, got: %v", err)
+	if !errors.Is(err, store.ErrBrokenSignature) {
+		t.Fatalf("expected store.ErrBrokenSignature, got: %v", err)
 	}
 }
 

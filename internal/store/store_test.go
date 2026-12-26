@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -242,8 +243,8 @@ func TestHybridTamperDowngradeAndStandaloneAlgos(t *testing.T) {
 			{BuilderID: "evil", KeyID: "k", Algorithm: AlgoEd25519, Sig: AlgoEd25519 + ":" + edB64},
 		},
 	}
-	if err := VerifyRealisation(rDowngrade, map[string]*Verifier{"k": pub}, 1); err == nil {
-		t.Fatal("expected VerifyRealisation to reject downgraded signature")
+	if err := VerifyRealisation(rDowngrade, map[string]*Verifier{"k": pub}, 1); !errors.Is(err, ErrBrokenSignature) {
+		t.Fatalf("expected VerifyRealisation to return ErrBrokenSignature on downgrade, got: %v", err)
 	}
 
 	// Standalone ML-DSA-65 and Ed25519 modes.

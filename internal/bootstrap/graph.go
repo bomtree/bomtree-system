@@ -135,10 +135,10 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			cachedRep.DurationMs = time.Since(start).Milliseconds()
 			return cachedRep, nil
 		}
-		if !errors.Is(pullErr, os.ErrNotExist) {
+		if !errors.Is(pullErr, os.ErrNotExist) && !errors.Is(pullErr, store.ErrUntrustedSigner) {
 			return rep, fmt.Errorf("remote cache bootstrap pull failed: %w", pullErr)
 		}
-		logf("remote cache incomplete (%v); falling back to local bootstrap build", pullErr)
+		logf("remote cache skipped (%v); falling back to local bootstrap build", pullErr)
 	}
 
 	var prevUsrDir string
