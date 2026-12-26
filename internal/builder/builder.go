@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/bomtree/bomtree-system/internal/cache"
 	"github.com/bomtree/bomtree-system/internal/eval"
@@ -332,7 +333,18 @@ func (b *Builder) buildBinaryNode(
 	wrappersUsr := ""
 	if node.Package != "glibc" {
 		wrappersUsr = filepath.Join(stageDir, "wrappers_usr")
-		if err := sandbox.GenerateWrappers(filepath.Join(wrappersUsr, "lib", "bomtree-wrappers", "bin"), libDirs, ""); err != nil {
+		wrapperLibDirs := libDirs
+		if node.TargetOS == "darwin" {
+			wrapperLibDirs = make([]string, len(libDirs))
+			for i, d := range libDirs {
+				if strings.HasPrefix(d, "/usr/") {
+					wrapperLibDirs[i] = filepath.Join(usrStage, filepath.FromSlash(strings.TrimPrefix(d, "/usr/")))
+				} else {
+					wrapperLibDirs[i] = d
+				}
+			}
+		}
+		if err := sandbox.GenerateWrappers(filepath.Join(wrappersUsr, "lib", "bomtree-wrappers", "bin"), wrapperLibDirs, ""); err != nil {
 			return nil, fmt.Errorf("generating RPATH wrappers: %w", err)
 		}
 	}

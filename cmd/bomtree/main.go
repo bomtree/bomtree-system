@@ -788,7 +788,7 @@ func buildClosureHelper(
 		pkgHashes = append(pkgHashes, outHash)
 	}
 
-	if ensureInteractiveShell && !hostToolchain {
+	if ensureInteractiveShell && !hostToolchain && target.OS == "linux" {
 		manifests, pkgHashes = appendInteractiveShellFallback(st, target.Arch, manifests, pkgHashes)
 	}
 
