@@ -461,3 +461,74 @@ image(name = "bad", packages = ["a"], targets = ["riscv99"])
 		t.Fatalf("expected unsupported architecture error, got %v", err)
 	}
 }
+
+func TestImplicitDefaultRevs(t *testing.T) {
+	ctx := context.Background()
+	host, _ := ParseArch("x86_64")
+	mainDir, sha1 := commitRepo(t, testMainRepoFiles(), "v0.1.0")
+	// Add a second commit tagged v0.2.0.
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", mainDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.WriteFile(filepath.Join(mainDir, "MARKER"), []byte("v0.2.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "MARKER")
+	run("commit", "-m", "v0.2.0")
+	sha2 := run("rev-parse", "HEAD")
+	run("tag", "-a", "v0.2.0", "-m", "v0.2.0")
+
+	acmeDir, _ := commitRepo(t, map[string]string{"REPO.bt": "name = \"acme\"\n"}, "v1.0.0")
+
+	mgr := repo.NewManager(t.TempDir(), map[string]string{
+		"bomtree": mainDir,
+		"acme":    acmeDir,
+	})
+	ev := NewEvaluator(mgr, host, host, nil, nil)
+	ev.DefaultRevs = map[string]string{"bomtree": "v0.2.0"}
+
+	// Implicit resolution uses DefaultRevs and caches into RepoPins.
+	g, err := ev.EvalRefs(ctx, []string{"bomtree#nginx"})
+	if err != nil {
+		t.Fatalf("EvalRefs(bomtree#nginx) failed: %v", err)
+	}
+	if len(g.Roots) != 1 {
+		t.Fatalf("expected 1 root, got %d", len(g.Roots))
+	}
+	pinned, ok := ev.RepoPins["bomtree"]
+	if !ok || pinned.CommitSHA != sha2 || pinned.Rev != "v0.2.0" || pinned.Alias != "bomtree" {
+		t.Fatalf("expected bomtree cached at v0.2.0 (%s), got %+v (ok=%v)", sha2, pinned, ok)
+	}
+
+	// Explicit @rev bypasses DefaultRevs.
+	gOld, err := ev.EvalRefs(ctx, []string{"bomtree@v0.1.0#nginx"})
+	if err != nil {
+		t.Fatalf("EvalRefs(bomtree@v0.1.0#nginx) failed: %v", err)
+	}
+	foundOld := false
+	for _, rr := range gOld.Repos {
+		if rr.CommitSHA == sha1 && rr.Rev == "v0.1.0" {
+			foundOld = true
+		}
+	}
+	if !foundOld {
+		t.Fatalf("expected explicit v0.1.0 commit %s in graph repos: %+v", sha1, gOld.Repos)
+	}
+
+	// Other repos without DefaultRevs or pins still fail loudly.
+	if _, err := ev.EvalRefs(ctx, []string{"acme#openssl-fips"}); err == nil || !strings.Contains(err.Error(), "has no revision and no pin") {
+		t.Fatalf("expected missing revision/pin error for acme, got: %v", err)
+	}
+}

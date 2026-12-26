@@ -458,6 +458,7 @@ func evalGraphHelper(ctx context.Context, storeDir, targetArch, wsFile string, r
 		mgr = repo.NewManager(storeDir, nil)
 	}
 	ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
+	ev.DefaultRevs = defaultImplicitRevs(wsFile)
 	return ev.EvalRefs(ctx, refs)
 }
 
@@ -699,6 +700,7 @@ func buildClosureHelper(
 		}
 	}
 	ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
+	ev.DefaultRevs = defaultImplicitRevs(wsFile)
 	g, err := ev.EvalRefs(ctx, refs)
 	if err != nil {
 		return nil, "", "", nil, nil, nil, err
@@ -1155,6 +1157,15 @@ func defaultWorkspaceFile(explicit string) string {
 		return "bomtree.bt"
 	}
 	return ""
+}
+
+func defaultImplicitRevs(wsFile string) map[string]string {
+	if wsFile != "" {
+		return nil
+	}
+	return map[string]string{
+		"bomtree": repo.DefaultBomtreeRepoRev,
+	}
 }
 
 func resolveWorkspaceRepos(ctx context.Context, mgr *repo.Manager, ws *eval.WorkspaceConfig) (map[string]repo.ResolvedRepo, error) {

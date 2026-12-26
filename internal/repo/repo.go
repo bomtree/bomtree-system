@@ -21,6 +21,7 @@ import (
 )
 
 const DefaultBomtreeRepoURL = "https://github.com/bomtree/bomtree.git"
+const DefaultBomtreeRepoRev = "main"
 
 // ResolvedRepo represents a pinned, locally materialized Git repository tree.
 type ResolvedRepo struct {

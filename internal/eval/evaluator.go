@@ -44,7 +44,10 @@ type Evaluator struct {
 	Host      Platform
 	Target    Platform
 	Overrides []OverrideRule
-	RepoPins  map[string]repo.ResolvedRepo
+	RepoPins    map[string]repo.ResolvedRepo
+	// DefaultRevs maps repo aliases to fallback revisions used lazily when a
+	// reference specifies no explicit @rev and no RepoPins entry exists.
+	DefaultRevs map[string]string
 
 	moduleCache map[string]starlark.StringDict // key: "<commitSHA>:<cleanPath>"
 	fileCache   map[string][]*PackageDef       // key: "<commitSHA>:<filePath>"
@@ -130,6 +133,19 @@ func (e *Evaluator) resolveRepo(ctx context.Context, repoSpec, rev, commitPrefix
 				e.recordRepo(pinned)
 				return pinned, nil
 			}
+		}
+		if defRev, ok := e.DefaultRevs[repoSpec]; ok && defRev != "" {
+			rr, err := e.Repos.ResolveAndFetch(ctx, repoSpec, defRev, "")
+			if err != nil {
+				return repo.ResolvedRepo{}, err
+			}
+			rr.Alias = repoSpec
+			if e.RepoPins == nil {
+				e.RepoPins = make(map[string]repo.ResolvedRepo)
+			}
+			e.RepoPins[repoSpec] = rr
+			e.recordRepo(rr)
+			return rr, nil
 		}
 		return repo.ResolvedRepo{}, fmt.Errorf("repository %q has no revision and no pin in workspace/lockfile", repoSpec)
 	}
