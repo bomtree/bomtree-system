@@ -23,11 +23,15 @@ func cmdCVECheck(ctx context.Context, args []string) error {
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	includeSources := fs.Bool("include-sources", true, "include sources/**/*.bt packages in addition to pkgs/*/*/BUILD.bt")
 	listOnly := fs.Bool("list-packages", false, "list discovered packages and versions and exit")
-	date := fs.String("date", "", "specific UTC date (YYYY-MM-DD) for CVEProject/cvelistV5 daily release")
+	deltaOnly := fs.Bool("delta", false, "check only the daily delta CVE feed instead of the full CVE archive")
+	date := fs.String("date", "", "specific UTC date (YYYY-MM-DD) for CVEProject/cvelistV5 release")
 	feedURL := fs.String("feed-url", "", "custom CVE JSON 5.0 zip feed URL")
 	feedZip := fs.String("feed-zip", "", "local CVE JSON 5.0 zip file")
 	feedDir := fs.String("feed-dir", "", "local directory containing CVE JSON 5.0 files")
-	asJSON := fs.Bool("json", false, "emit JSON output")
+	asJSON := fs.Bool("json", false, "emit JSON report to stdout")
+	asMarkdown := fs.Bool("markdown", false, "emit Markdown severity overview to stdout")
+	summaryFile := fs.String("summary-file", "", "write Markdown severity overview to FILE (e.g. $GITHUB_STEP_SUMMARY)")
+	jsonOut := fs.String("json-out", "", "write full JSON report to FILE")
 	emitAdvisories := fs.String("emit-advisories", "", "write matched CVEs as lockfile.Advisory JSON to FILE")
 	failOnMatch := fs.Bool("fail-on-match", false, "exit non-zero if any CVE matches")
 	if err := fs.Parse(args); err != nil {
@@ -82,29 +86,42 @@ func cmdCVECheck(ctx context.Context, args []string) error {
 		return nil
 	}
 
-	feed, err := cve.LoadFeed(ctx, cve.FeedOptions{
-		Date:    *date,
-		FeedURL: *feedURL,
-		FeedZip: *feedZip,
-		FeedDir: *feedDir,
+	scanRes, err := cve.ScanFeed(ctx, pkgs, cve.FeedOptions{
+		DeltaOnly: *deltaOnly,
+		Date:      *date,
+		FeedURL:   *feedURL,
+		FeedZip:   *feedZip,
+		FeedDir:   *feedDir,
 	})
 	if err != nil {
-		return fmt.Errorf("loading CVE feed: %w", err)
+		return fmt.Errorf("scanning CVE feed: %w", err)
 	}
 
-	matches := cve.Check(pkgs, feed)
+	matches := scanRes.Matches
 	if matches == nil {
 		matches = []cve.Match{}
 	}
 
 	report := cve.Report{
 		CheckedAt:       time.Now().UTC(),
-		FeedSources:     feed.Sources,
+		FeedSources:     scanRes.Sources,
 		RepoURL:         repoURL,
 		CommitSHA:       commitSHA,
 		PackagesChecked: len(pkgs),
-		CVEsScanned:     len(feed.Records),
+		CVEsScanned:     scanRes.CVEsScanned,
+		Summary:         cve.ComputeSeveritySummary(matches),
 		Matches:         matches,
+	}
+
+	if *jsonOut != "" {
+		data, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		if err := os.WriteFile(*jsonOut, data, 0o644); err != nil {
+			return fmt.Errorf("writing JSON report to %s: %w", *jsonOut, err)
+		}
 	}
 
 	if *emitAdvisories != "" {
@@ -119,13 +136,29 @@ func cmdCVECheck(ctx context.Context, args []string) error {
 		}
 	}
 
-	if *asJSON {
+	var markdown string
+	if *asMarkdown || *summaryFile != "" {
+		markdown = cve.FormatMarkdownSummary(report)
+	}
+	if *summaryFile != "" {
+		if err := os.WriteFile(*summaryFile, []byte(markdown), 0o644); err != nil {
+			return fmt.Errorf("writing Markdown summary to %s: %w", *summaryFile, err)
+		}
+	}
+
+	switch {
+	case *asJSON:
 		if err := printJSON(report); err != nil {
 			return err
 		}
-	} else {
+	case *asMarkdown:
+		fmt.Print(markdown)
+	default:
 		fmt.Printf("Checked %d packages against %d CVEs from %s\n",
 			report.PackagesChecked, report.CVEsScanned, strings.Join(report.FeedSources, ", "))
+		fmt.Printf("Severity overview: CRITICAL=%d HIGH=%d MEDIUM=%d LOW=%d UNKNOWN=%d (total=%d)\n",
+			report.Summary.Critical, report.Summary.High, report.Summary.Medium,
+			report.Summary.Low, report.Summary.Unknown, report.Summary.Total)
 		if len(report.Matches) == 0 {
 			fmt.Println("No matching CVEs found.")
 		} else {

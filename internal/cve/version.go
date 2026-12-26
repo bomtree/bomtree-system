@@ -240,10 +240,29 @@ func matchInlineExpression(pkgVer, expr string) (bool, bool) {
 	return matched, true
 }
 
+func isGitCommitHash(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func versionEntryBoundsMatch(pkgVer string, ve VersionEntry) (bool, string) {
+	if strings.EqualFold(strings.TrimSpace(ve.VersionType), "git") {
+		return false, ""
+	}
 	ver := strings.TrimSpace(ve.Version)
 	lt := strings.TrimSpace(ve.LessThan)
 	lte := strings.TrimSpace(ve.LessThanOrEqual)
+	if isGitCommitHash(ver) || isGitCommitHash(lt) || isGitCommitHash(lte) {
+		return false, ""
+	}
 
 	if lt != "" && !isUnboundedUpper(lt) {
 		if !isUnboundedLower(ver) && CompareVersions(pkgVer, ver) < 0 {

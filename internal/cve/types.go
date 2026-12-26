@@ -1,6 +1,7 @@
 package cve
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -230,15 +231,236 @@ type Match struct {
 	References     []string `json:"references,omitempty"`
 }
 
+// SeveritySummary counts CVE matches grouped by severity.
+type SeveritySummary struct {
+	Critical int `json:"critical"`
+	High     int `json:"high"`
+	Medium   int `json:"medium"`
+	Low      int `json:"low"`
+	Unknown  int `json:"unknown"`
+	Total    int `json:"total"`
+}
+
 // Report is the structured result returned by bomtree cve-check.
 type Report struct {
-	CheckedAt       time.Time `json:"checked_at"`
-	FeedSources     []string  `json:"feed_sources"`
-	RepoURL         string    `json:"repo_url,omitempty"`
-	CommitSHA       string    `json:"commit_sha,omitempty"`
-	PackagesChecked int       `json:"packages_checked"`
-	CVEsScanned     int       `json:"cves_scanned"`
-	Matches         []Match   `json:"matches"`
+	CheckedAt       time.Time       `json:"checked_at"`
+	FeedSources     []string        `json:"feed_sources"`
+	RepoURL         string          `json:"repo_url,omitempty"`
+	CommitSHA       string          `json:"commit_sha,omitempty"`
+	PackagesChecked int             `json:"packages_checked"`
+	CVEsScanned     int             `json:"cves_scanned"`
+	Summary         SeveritySummary `json:"summary"`
+	Matches         []Match         `json:"matches"`
+}
+
+// SeverityRank maps a severity label to a numeric rank for sorting (higher is more severe).
+func SeverityRank(sev string) int {
+	switch strings.ToUpper(strings.TrimSpace(sev)) {
+	case "CRITICAL":
+		return 4
+	case "HIGH":
+		return 3
+	case "MEDIUM":
+		return 2
+	case "LOW":
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ComputeSeveritySummary aggregates match counts by severity.
+func ComputeSeveritySummary(matches []Match) SeveritySummary {
+	var s SeveritySummary
+	s.Total = len(matches)
+	for _, m := range matches {
+		switch strings.ToUpper(strings.TrimSpace(m.Severity)) {
+		case "CRITICAL":
+			s.Critical++
+		case "HIGH":
+			s.High++
+		case "MEDIUM":
+			s.Medium++
+		case "LOW":
+			s.Low++
+		default:
+			s.Unknown++
+		}
+	}
+	return s
+}
+
+func escapeMarkdownCell(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	s = strings.ReplaceAll(s, "|", "\\|")
+	return s
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-3]) + "..."
+}
+
+// FormatMarkdownSummary renders report as a GitHub-Flavored Markdown overview.
+func FormatMarkdownSummary(report Report) string {
+	summary := report.Summary
+	if summary.Total == 0 && len(report.Matches) > 0 {
+		summary = ComputeSeveritySummary(report.Matches)
+	}
+
+	var b strings.Builder
+	b.WriteString("# Bomtree CVE Report\n\n")
+	fmt.Fprintf(&b, "- **Checked at:** %s\n", report.CheckedAt.UTC().Format(time.RFC3339))
+	if report.RepoURL != "" {
+		repoLabel := report.RepoURL
+		if report.CommitSHA != "" && report.CommitSHA != "working-tree" {
+			short := report.CommitSHA
+			if len(short) > 12 {
+				short = short[:12]
+			}
+			repoLabel = fmt.Sprintf("%s@%s", report.RepoURL, short)
+		}
+		fmt.Fprintf(&b, "- **Repository:** `%s`\n", repoLabel)
+	}
+	fmt.Fprintf(&b, "- **Packages checked:** %d\n", report.PackagesChecked)
+	fmt.Fprintf(&b, "- **CVEs scanned:** %d\n", report.CVEsScanned)
+	if len(report.FeedSources) > 0 {
+		fmt.Fprintf(&b, "- **Feed sources:** %s\n", strings.Join(report.FeedSources, ", "))
+	}
+
+	b.WriteString("\n## Severity Overview\n\n")
+	b.WriteString("| Critical | High | Medium | Low | Unknown | Total |\n")
+	b.WriteString("| ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	fmt.Fprintf(&b, "| %d | %d | %d | %d | %d | %d |\n",
+		summary.Critical, summary.High, summary.Medium, summary.Low, summary.Unknown, summary.Total)
+
+	if len(report.Matches) == 0 {
+		b.WriteString("\nNo matching CVEs found.\n")
+		return b.String()
+	}
+
+	type pkgKey struct {
+		pkg  string
+		ver  string
+		kind string
+	}
+	type pkgRow struct {
+		key    pkgKey
+		counts SeveritySummary
+		maxSev int
+	}
+	pkgMap := make(map[pkgKey]*pkgRow)
+	for _, m := range report.Matches {
+		k := pkgKey{pkg: m.Package, ver: m.Version, kind: m.Kind}
+		row, ok := pkgMap[k]
+		if !ok {
+			row = &pkgRow{key: k}
+			pkgMap[k] = row
+		}
+		row.counts.Total++
+		rank := SeverityRank(m.Severity)
+		if rank > row.maxSev {
+			row.maxSev = rank
+		}
+		switch rank {
+		case 4:
+			row.counts.Critical++
+		case 3:
+			row.counts.High++
+		case 2:
+			row.counts.Medium++
+		case 1:
+			row.counts.Low++
+		default:
+			row.counts.Unknown++
+		}
+	}
+	rows := make([]*pkgRow, 0, len(pkgMap))
+	for _, r := range pkgMap {
+		rows = append(rows, r)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].maxSev != rows[j].maxSev {
+			return rows[i].maxSev > rows[j].maxSev
+		}
+		if rows[i].counts.Total != rows[j].counts.Total {
+			return rows[i].counts.Total > rows[j].counts.Total
+		}
+		if rows[i].key.pkg != rows[j].key.pkg {
+			return rows[i].key.pkg < rows[j].key.pkg
+		}
+		if rows[i].key.ver != rows[j].key.ver {
+			return rows[i].key.ver < rows[j].key.ver
+		}
+		return rows[i].key.kind < rows[j].key.kind
+	})
+
+	b.WriteString("\n## Affected Packages\n\n")
+	b.WriteString("| Package | Version | Kind | Critical | High | Medium | Low | Unknown | Total |\n")
+	b.WriteString("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+	for _, r := range rows {
+		fmt.Fprintf(&b, "| `%s` | `%s` | %s | %d | %d | %d | %d | %d | %d |\n",
+			escapeMarkdownCell(r.key.pkg),
+			escapeMarkdownCell(r.key.ver),
+			escapeMarkdownCell(r.key.kind),
+			r.counts.Critical,
+			r.counts.High,
+			r.counts.Medium,
+			r.counts.Low,
+			r.counts.Unknown,
+			r.counts.Total,
+		)
+	}
+
+	const maxDetailRows = 300
+	sorted := append([]Match(nil), report.Matches...)
+	SortMatches(sorted)
+
+	b.WriteString("\n## Matched CVEs\n\n")
+	b.WriteString("| Severity | Score | CVE | Package | Version | Affected Range | Summary |\n")
+	b.WriteString("| :--- | ---: | :--- | :--- | :--- | :--- | :--- |\n")
+	limit := len(sorted)
+	if limit > maxDetailRows {
+		limit = maxDetailRows
+	}
+	for _, m := range sorted[:limit] {
+		sev := strings.ToUpper(strings.TrimSpace(m.Severity))
+		if sev == "" {
+			sev = "UNKNOWN"
+		}
+		scoreStr := "-"
+		if m.Score > 0 {
+			scoreStr = fmt.Sprintf("%.1f", m.Score)
+		}
+		rng := escapeMarkdownCell(m.AffectedRange)
+		if rng == "" {
+			rng = "-"
+		}
+		desc := escapeMarkdownCell(truncateRunes(m.Summary, 160))
+		if desc == "" {
+			desc = "-"
+		}
+		fmt.Fprintf(&b, "| %s | %s | [%s](https://www.cve.org/CVERecord?id=%s) | `%s` | `%s` | %s | %s |\n",
+			sev,
+			scoreStr,
+			m.CVEID, m.CVEID,
+			escapeMarkdownCell(m.Package),
+			escapeMarkdownCell(m.Version),
+			rng,
+			desc,
+		)
+	}
+	if len(sorted) > maxDetailRows {
+		fmt.Fprintf(&b, "\n*Showing top %d of %d matches; see the full JSON report artifact for the remaining %d entries.*\n",
+			maxDetailRows, len(sorted), len(sorted)-maxDetailRows)
+	}
+	return b.String()
 }
 
 // ToAdvisories converts CVE matches into lockfile.Advisory records compatible with bomtree audit.

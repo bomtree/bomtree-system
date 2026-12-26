@@ -30,6 +30,7 @@ var knownPackages = map[string]pkgRule{
 	"glibc":           {products: []string{"glibc", "gnu c library"}, vendors: []string{"gnu", "glibc"}},
 	"go":              {products: []string{"go", "golang"}, vendors: []string{"golang", "go", "google", "go standard library", "go project"}, requireVendor: true, goStdlib: true},
 	"libmaxminddb":    {products: []string{"libmaxminddb"}, vendors: []string{"maxmind"}},
+	"libpng":          {products: []string{"libpng"}, vendors: []string{"libpng", "png", "glennrp"}},
 	"m4":              {products: []string{"m4", "gnu m4"}, vendors: []string{"gnu"}, requireVendor: true},
 	"make":            {products: []string{"make", "gnu make"}, vendors: []string{"gnu"}, requireVendor: true},
 	"nginx":           {products: []string{"nginx"}, vendors: []string{"f5", "nginx"}},
@@ -38,15 +39,85 @@ var knownPackages = map[string]pkgRule{
 	"perl":            {products: []string{"perl"}, vendors: []string{"perl"}},
 	"pkg-config":      {products: []string{"pkg-config", "pkgconf"}, vendors: []string{"freedesktop", "pkg-config", "pkgconf"}},
 	"python":          {products: []string{"python", "cpython"}, vendors: []string{"python", "python software foundation"}, requireVendor: true},
+	"sqlite":          {products: []string{"sqlite", "sqlite3"}, vendors: []string{"sqlite"}},
 	"zlib":            {products: []string{"zlib"}, vendors: []string{"zlib", "madler", "gnu"}},
 	"gmp":             {products: []string{"gmp", "gnu mp"}, vendors: []string{"gnu", "gmplib"}, requireVendor: true},
 	"mpfr":            {products: []string{"mpfr"}, vendors: []string{"gnu", "mpfr"}, requireVendor: true},
 	"mpc":             {products: []string{"mpc", "gnu mpc"}, vendors: []string{"gnu"}, requireVendor: true},
 }
 
-// Check evaluates all pkgs against feed and returns deterministic, deduplicated CVE matches.
-func Check(pkgs []eval.PackageSummary, feed *Feed) []Match {
-	if feed == nil || len(pkgs) == 0 || len(feed.Records) == 0 {
+type indexedPkg struct {
+	pkg      eval.PackageSummary
+	rule     pkgRule
+	hasRule  bool
+	eco      string
+	coord    string
+	homeRepo string
+	base     string
+}
+
+// Matcher pre-indexes Bomtree packages so scanning hundreds of thousands of CVEs is fast.
+type Matcher struct {
+	pkgs         []indexedPkg
+	goStdlibPkgs []int
+	byRepo       map[string][]int
+	byEco        map[string][]int
+	byProduct    map[string][]int
+}
+
+// NewMatcher builds an indexed Matcher for pkgs.
+func NewMatcher(pkgs []eval.PackageSummary) *Matcher {
+	m := &Matcher{
+		pkgs:      make([]indexedPkg, len(pkgs)),
+		byRepo:    make(map[string][]int),
+		byEco:     make(map[string][]int),
+		byProduct: make(map[string][]int),
+	}
+	for i, pkg := range pkgs {
+		base := normalizeToken(lookupBaseName(pkg.Name))
+		rule, hasRule := knownPackages[lookupBaseName(pkg.Name)]
+		eco, coord := parseEcosystemTarget(pkg)
+		homeRepo := normalizeRepoURL(pkg.Homepage)
+
+		m.pkgs[i] = indexedPkg{
+			pkg:      pkg,
+			rule:     rule,
+			hasRule:  hasRule,
+			eco:      eco,
+			coord:    coord,
+			homeRepo: homeRepo,
+			base:     base,
+		}
+
+		if hasRule && rule.goStdlib {
+			m.goStdlibPkgs = append(m.goStdlibPkgs, i)
+		}
+		if homeRepo != "" {
+			m.byRepo[homeRepo] = append(m.byRepo[homeRepo], i)
+		}
+		if eco != "" && coord != "" {
+			key := eco + ":" + coord
+			m.byEco[key] = append(m.byEco[key], i)
+		}
+		if hasRule {
+			seen := make(map[string]bool, len(rule.products))
+			for _, p := range rule.products {
+				np := normalizeToken(p)
+				if np != "" && !seen[np] {
+					seen[np] = true
+					m.byProduct[np] = append(m.byProduct[np], i)
+				}
+			}
+		} else if !(pkg.Kind == "source" && strings.Contains(base, "/")) && len(base) > 3 {
+			m.byProduct[base] = append(m.byProduct[base], i)
+		}
+	}
+	return m
+}
+
+// MatchRecord evaluates a single CVE record against the indexed packages.
+func (m *Matcher) MatchRecord(rec *Record) []Match {
+	if m == nil || rec == nil || rec.IsRejected() || len(m.pkgs) == 0 {
 		return nil
 	}
 
@@ -59,68 +130,234 @@ func Check(pkgs []eval.PackageSummary, feed *Feed) []Match {
 		match Match
 		rank  int
 	}
-	best := make(map[matchKey]rankedMatch)
 
-	for _, pkg := range pkgs {
-		rule, hasRule := knownPackages[lookupBaseName(pkg.Name)]
-		for _, rec := range feed.Records {
-			if rec.IsRejected() {
+	var best map[matchKey]rankedMatch
+	var sev string
+	var score float64
+	var summary string
+	var refs []string
+	metaLoaded := false
+
+	for _, aff := range rec.AllAffected() {
+		candidates := m.candidateIndices(aff)
+		if len(candidates) == 0 {
+			continue
+		}
+		for _, idx := range candidates {
+			ip := m.pkgs[idx]
+			matchedBy, rank := matchAffected(ip.pkg, ip.rule, ip.hasRule, aff)
+			if matchedBy == "" {
 				continue
 			}
-			sev, score := rec.SeverityAndScore()
-			summary := rec.Summary()
-			refs := rec.ReferenceURLs()
-
-			for _, aff := range rec.AllAffected() {
-				matchedBy, rank := matchAffected(pkg, rule, hasRule, aff)
-				if matchedBy == "" {
-					continue
-				}
-				affected, rng := IsVersionAffected(pkg.Version, aff)
-				if !affected {
-					continue
-				}
-
-				m := Match{
-					CVEID:          rec.ID(),
-					State:          rec.CVEMetadata.State,
-					DatePublished:  rec.CVEMetadata.DatePublished,
-					DateUpdated:    rec.CVEMetadata.DateUpdated,
-					Severity:       sev,
-					Score:          score,
-					Package:        pkg.Name,
-					Version:        pkg.Version,
-					Kind:           pkg.Kind,
-					PURL:           pkg.PURL,
-					Homepage:       pkg.Homepage,
-					MatchedVendor:  aff.Vendor,
-					MatchedProduct: firstNonEmpty(aff.PackageName, aff.Product),
-					MatchedBy:      matchedBy,
-					AffectedRange:  rng,
-					Summary:        summary,
-					References:     refs,
-				}
-				k := matchKey{cveID: m.CVEID, pkg: m.Package, version: m.Version}
-				if prev, ok := best[k]; !ok || rank > prev.rank {
-					best[k] = rankedMatch{match: m, rank: rank}
-				}
+			affected, rng := IsVersionAffected(ip.pkg.Version, aff)
+			if !affected {
+				continue
+			}
+			if !metaLoaded {
+				sev, score = rec.SeverityAndScore()
+				summary = rec.Summary()
+				refs = rec.ReferenceURLs()
+				metaLoaded = true
+			}
+			if best == nil {
+				best = make(map[matchKey]rankedMatch)
+			}
+			match := Match{
+				CVEID:          rec.ID(),
+				State:          rec.CVEMetadata.State,
+				DatePublished:  rec.CVEMetadata.DatePublished,
+				DateUpdated:    rec.CVEMetadata.DateUpdated,
+				Severity:       sev,
+				Score:          score,
+				Package:        ip.pkg.Name,
+				Version:        ip.pkg.Version,
+				Kind:           ip.pkg.Kind,
+				PURL:           ip.pkg.PURL,
+				Homepage:       ip.pkg.Homepage,
+				MatchedVendor:  aff.Vendor,
+				MatchedProduct: firstNonEmpty(aff.PackageName, aff.Product),
+				MatchedBy:      matchedBy,
+				AffectedRange:  rng,
+				Summary:        summary,
+				References:     refs,
+			}
+			k := matchKey{cveID: match.CVEID, pkg: match.Package, version: match.Version}
+			if prev, ok := best[k]; !ok || rank > prev.rank {
+				best[k] = rankedMatch{match: match, rank: rank}
 			}
 		}
 	}
 
+	if len(best) == 0 {
+		return nil
+	}
 	out := make([]Match, 0, len(best))
 	for _, rm := range best {
 		out = append(out, rm.match)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Package != out[j].Package {
-			return out[i].Package < out[j].Package
+	return out
+}
+
+func (m *Matcher) candidateIndices(aff Affected) []int {
+	var out []int
+	var seen map[int]bool
+	addSlice := func(idxs []int) {
+		if len(idxs) == 0 {
+			return
 		}
-		if out[i].Version != out[j].Version {
-			return out[i].Version < out[j].Version
+		if len(out) == 0 && len(idxs) == 1 {
+			out = append(out, idxs[0])
+			return
 		}
-		return out[i].CVEID < out[j].CVEID
+		if seen == nil {
+			seen = make(map[int]bool, len(out)+len(idxs))
+			for _, existing := range out {
+				seen[existing] = true
+			}
+		}
+		for _, idx := range idxs {
+			if !seen[idx] {
+				seen[idx] = true
+				out = append(out, idx)
+			}
+		}
+	}
+
+	// Go stdlib candidates.
+	if len(m.goStdlibPkgs) > 0 &&
+		(strings.EqualFold(strings.TrimSpace(aff.Vendor), "Go standard library") ||
+			strings.EqualFold(strings.TrimSpace(aff.PackageName), "stdlib")) {
+		addSlice(m.goStdlibPkgs)
+	}
+
+	// Repo URL candidates.
+	if len(m.byRepo) > 0 || len(m.byEco) > 0 {
+		if affRepo := normalizeRepoURL(aff.Repo); affRepo != "" {
+			if idxs, ok := m.byRepo[affRepo]; ok {
+				addSlice(idxs)
+			}
+			if len(m.byEco) > 0 {
+				addSlice(m.byEco["golang:"+affRepo])
+				addSlice(m.byEco["cargo:"+affRepo])
+				addSlice(m.byEco["pypi:"+affRepo])
+				for i := strings.IndexByte(affRepo, '/'); i >= 0; {
+					prefix := affRepo[:i]
+					addSlice(m.byEco["golang:"+prefix])
+					next := strings.IndexByte(affRepo[i+1:], '/')
+					if next < 0 {
+						break
+					}
+					i = i + 1 + next
+				}
+			}
+		}
+	}
+
+	// Ecosystem (PURL) candidates.
+	if len(m.byEco) > 0 {
+		for _, raw := range [2]string{aff.PackageName, aff.Product} {
+			c := strings.ToLower(strings.TrimSpace(raw))
+			if c == "" {
+				continue
+			}
+			addSlice(m.byEco["cargo:"+c])
+			addSlice(m.byEco["pypi:"+c])
+			addSlice(m.byEco["golang:"+c])
+			// Go subpackages like golang.org/x/crypto/ssh match parent module golang.org/x/crypto.
+			for slash := strings.LastIndexByte(c, '/'); slash > 0; slash = strings.LastIndexByte(c[:slash], '/') {
+				addSlice(m.byEco["golang:"+c[:slash]])
+			}
+		}
+		// Match golang modules whose coord is a subpath of affRepo (handled above via prefix) or vice versa.
+		if affRepo := normalizeRepoURL(aff.Repo); affRepo != "" {
+			for key, idxs := range m.byEco {
+				if strings.HasPrefix(key, "golang:") {
+					coord := strings.TrimPrefix(key, "golang:")
+					if coord == affRepo || strings.HasPrefix(coord, affRepo+"/") {
+						addSlice(idxs)
+					}
+				}
+			}
+		}
+	}
+
+	// Normalized product / packageName candidates.
+	if normProd := normalizeToken(aff.Product); normProd != "" {
+		addSlice(m.byProduct[normProd])
+	}
+	if normPkg := normalizeToken(aff.PackageName); normPkg != "" {
+		addSlice(m.byProduct[normPkg])
+	}
+
+	// CPE 2.3 product candidates.
+	for _, cpe := range aff.CPEs {
+		parts := strings.Split(cpe, ":")
+		if len(parts) < 5 || parts[0] != "cpe" || parts[1] != "2.3" {
+			continue
+		}
+		part := parts[2]
+		if part != "a" && part != "o" && part != "*" {
+			continue
+		}
+		product := normalizeToken(parts[4])
+		if product != "" && product != "*" && product != "-" {
+			addSlice(m.byProduct[product])
+		}
+	}
+
+	return out
+}
+
+// SortMatches orders matches by severity descending, score descending, package, version, and CVE ID.
+func SortMatches(matches []Match) {
+	sort.Slice(matches, func(i, j int) bool {
+		ri, rj := SeverityRank(matches[i].Severity), SeverityRank(matches[j].Severity)
+		if ri != rj {
+			return ri > rj
+		}
+		if matches[i].Score != matches[j].Score {
+			return matches[i].Score > matches[j].Score
+		}
+		if matches[i].Package != matches[j].Package {
+			return matches[i].Package < matches[j].Package
+		}
+		if matches[i].Version != matches[j].Version {
+			return matches[i].Version < matches[j].Version
+		}
+		return matches[i].CVEID < matches[j].CVEID
 	})
+}
+
+// Check evaluates all pkgs against feed and returns deterministic, deduplicated CVE matches
+// sorted by severity descending, score descending, package, version, and CVE ID.
+func Check(pkgs []eval.PackageSummary, feed *Feed) []Match {
+	if feed == nil || len(pkgs) == 0 || len(feed.Records) == 0 {
+		return nil
+	}
+
+	matcher := NewMatcher(pkgs)
+
+	type matchKey struct {
+		cveID   string
+		pkg     string
+		version string
+	}
+	best := make(map[matchKey]Match)
+	for _, rec := range feed.Records {
+		for _, match := range matcher.MatchRecord(rec) {
+			k := matchKey{cveID: match.CVEID, pkg: match.Package, version: match.Version}
+			best[k] = match
+		}
+	}
+
+	if len(best) == 0 {
+		return nil
+	}
+	out := make([]Match, 0, len(best))
+	for _, match := range best {
+		out = append(out, match)
+	}
+	SortMatches(out)
 	return out
 }
 
@@ -190,9 +427,15 @@ func parseEcosystemTarget(pkg eval.PackageSummary) (ecosystem, coord string) {
 				if decoded, err := url.PathUnescape(pathPart); err == nil {
 					pathPart = decoded
 				}
+				coordVal := strings.ToLower(strings.Trim(pathPart, "/"))
 				switch eco {
-				case "golang", "cargo", "pypi":
-					return eco, strings.ToLower(strings.Trim(pathPart, "/"))
+				case "golang":
+					// Exclude bootstrap/toolchain PURLs like pkg:golang/go@1.22.6.
+					if strings.Contains(coordVal, ".") {
+						return eco, coordVal
+					}
+				case "cargo", "pypi":
+					return eco, coordVal
 				}
 			}
 		}
@@ -200,7 +443,10 @@ func parseEcosystemTarget(pkg eval.PackageSummary) (ecosystem, coord string) {
 	lowerName := strings.ToLower(pkg.Name)
 	switch {
 	case strings.HasPrefix(lowerName, "go-mod/"):
-		return "golang", strings.TrimPrefix(lowerName, "go-mod/")
+		coordVal := strings.TrimPrefix(lowerName, "go-mod/")
+		if strings.Contains(coordVal, ".") {
+			return "golang", coordVal
+		}
 	case strings.HasPrefix(lowerName, "cargo/"):
 		return "cargo", strings.TrimPrefix(lowerName, "cargo/")
 	}
