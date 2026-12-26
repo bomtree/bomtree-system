@@ -80,6 +80,8 @@ jobs:
           ln -s libgreet.1.dylib "$WORK/out/usr/lib/libgreet.dylib"
           mkdir -p "$WORK/out/usr/lib/bomtree/libgreet-test"
           mv "$WORK/out/usr/lib/libgreet.1.dylib" "$WORK/out/usr/lib/bomtree/libgreet-test/libgreet.1.dylib"
+          rm -f "$WORK/out/usr/lib/libgreet.dylib"
+          ln -s libgreet.1.dylib "$WORK/out/usr/lib/bomtree/libgreet-test/libgreet.dylib"
           clang "$WORK/main.c" \
             -L"$WORK/out/usr/lib/bomtree/libgreet-test" -lgreet \
             -Wl,-rpath,"@loader_path/../lib/bomtree/libgreet-test" \
