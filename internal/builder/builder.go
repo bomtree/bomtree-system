@@ -912,7 +912,38 @@ func topoSort(nodes map[string]*eval.Node) ([]string, error) {
 	return order, nil
 }
 
+func ensureParentWithinRoot(root, absRoot, target string) error {
+	parent := filepath.Dir(target)
+	cur := parent
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return fmt.Errorf("resolving %s: %w", cur, rerr)
+			}
+			if resolved != absRoot && !strings.HasPrefix(resolved, absRoot+string(os.PathSeparator)) {
+				return fmt.Errorf("refusing symlink escape %s -> %s outside %s", cur, resolved, root)
+			}
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			return fmt.Errorf("parent %s escapes root %s", parent, root)
+		}
+		cur = next
+	}
+}
+
 func mergeCopyDir(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	absDst, err := filepath.EvalSymlinks(dst)
+	if err != nil {
+		return err
+	}
 	return filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -925,6 +956,9 @@ func mergeCopyDir(src, dst string) error {
 			return nil
 		}
 		target := filepath.Join(dst, rel)
+		if err := ensureParentWithinRoot(dst, absDst, target); err != nil {
+			return err
+		}
 		linfo, err := os.Lstat(p)
 		if err != nil {
 			return err
@@ -941,6 +975,16 @@ func mergeCopyDir(src, dst string) error {
 			_ = os.Remove(target)
 			return os.Symlink(lnk, target)
 		case linfo.IsDir():
+			if tinfo, terr := os.Lstat(target); terr == nil && tinfo.Mode()&os.ModeSymlink != 0 {
+				resolved, rerr := filepath.EvalSymlinks(target)
+				if rerr != nil {
+					return fmt.Errorf("resolving %s: %w", target, rerr)
+				}
+				if resolved != absDst && !strings.HasPrefix(resolved, absDst+string(os.PathSeparator)) {
+					return fmt.Errorf("refusing symlink escape %s -> %s outside %s", target, resolved, dst)
+				}
+				return nil
+			}
 			return os.MkdirAll(target, 0o755)
 		case linfo.Mode().IsRegular():
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {

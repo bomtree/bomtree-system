@@ -167,7 +167,7 @@ Commands:
   image stage [flags]              Ingest a staged /usr tree into a bootable generation
   gc [flags]                       Run mark-and-sweep garbage collection
   keygen [flags]                   Generate hybrid PQ (ed25519+ml-dsa-65) builder keypair
-  cache push|pull [flags] <hash>   Push/pull signed artifacts to a static HTTP/S3/file cache
+  cache push|pull|sign-and-push    Push/pull or verify+sign+push cached artifacts
   sbom [flags] [<ref>...|--system] Export exact SPDX 3.0 or CycloneDX 1.6 SBOM JSON
   import [flags] <lockfile>        Import go.sum or Cargo.lock into sources/ via AST merge
   store ls [--store DIR]           List cached src, pkg, and realisations in /bomtree
@@ -1120,7 +1120,7 @@ func cmdKeygen(args []string) error {
 
 func cmdCache(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: bomtree cache <push|pull> [flags] <input-hash>...")
+		return fmt.Errorf("usage: bomtree cache <push|pull|sign-and-push> [flags] ...")
 	}
 	switch args[0] {
 	case "push":
@@ -1193,8 +1193,60 @@ func cmdCache(ctx context.Context, args []string) error {
 			r.InputHash, r.Package, r.Version, stats.DownloadedBlobs, stats.SkippedBlobs, stats.DownloadedManifests, stats.SkippedManifests)
 		return nil
 
+	case "sign-and-push":
+		fs := flag.NewFlagSet("cache sign-and-push", flag.ContinueOnError)
+		fromDir := fs.String("from", "", "local directory cache containing unsigned realisations/ and pkg/")
+		cacheURL := fs.String("cache", "", "remote cache URL (file://, http(s)://, s3://)")
+		signKeyPath := fs.String("sign-key", "", "path to private signing key file (required)")
+		builderID := fs.String("builder-id", "local", "builder identifier recorded in signature")
+		keyID := fs.String("key-id", "local", "key identifier matching keys.bt")
+		allowHashesFile := fs.String("allow-hashes", "", "optional file listing allowed input hashes (one per line)")
+		asJSON := fs.Bool("json", false, "print signed/pushed results as JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *fromDir == "" || *cacheURL == "" || *signKeyPath == "" || fs.NArg() != 0 {
+			return fmt.Errorf("usage: bomtree cache sign-and-push --from <dir> --cache <url> --sign-key <file> [--builder-id ID] [--key-id ID] [--allow-hashes FILE] [--json]")
+		}
+		var allowHashes map[string]bool
+		if *allowHashesFile != "" {
+			raw, err := os.ReadFile(*allowHashesFile)
+			if err != nil {
+				return fmt.Errorf("reading --allow-hashes %s: %w", *allowHashesFile, err)
+			}
+			allowHashes = make(map[string]bool)
+			for _, line := range strings.Split(string(raw), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				allowHashes["sha256:"+store.TrimHashPrefix(line)] = true
+			}
+		}
+		signer, err := store.LoadPrivateKeyFile(*signKeyPath)
+		if err != nil {
+			return err
+		}
+		client, err := cache.NewClient(*cacheURL)
+		if err != nil {
+			return err
+		}
+		results, err := client.SignAndPushFromDir(ctx, *fromDir, signer, *builderID, *keyID, allowHashes)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(results)
+		}
+		for _, res := range results {
+			fmt.Printf("signed & pushed %s (%s:%s, blobs=%d skipped=%d manifests=%d merged_sigs=%d)\n",
+				res.InputHash, res.Package, res.Version,
+				res.Stats.UploadedBlobs, res.Stats.SkippedBlobs, res.Stats.UploadedManifests, res.Stats.MergedSignatures)
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("unknown cache subcommand %q (expected push or pull)", args[0])
+		return fmt.Errorf("unknown cache subcommand %q (expected push, pull, or sign-and-push)", args[0])
 	}
 }
 
