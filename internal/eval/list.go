@@ -13,18 +13,19 @@ import (
 
 // PackageSummary captures the evaluated metadata of a single declared package version.
 type PackageSummary struct {
-	Name     string            `json:"name"`
-	Version  string            `json:"version"`
-	Kind     string            `json:"kind"`
-	License  string            `json:"license,omitempty"`
-	PURL     string            `json:"purl,omitempty"`
-	Homepage string            `json:"homepage,omitempty"`
-	Default  bool              `json:"default,omitempty"`
-	Aliases  map[string]string `json:"aliases,omitempty"`
-	Source   *SourceSpec       `json:"source,omitempty"`
-	Outputs  []string          `json:"outputs,omitempty"`
-	Features []string          `json:"features,omitempty"`
-	FilePath string            `json:"file_path"`
+	Name       string            `json:"name"`
+	Version    string            `json:"version"`
+	Kind       string            `json:"kind"`
+	License    string            `json:"license,omitempty"`
+	PURL       string            `json:"purl,omitempty"`
+	Homepage   string            `json:"homepage,omitempty"`
+	Maintainer string            `json:"maintainer,omitempty"`
+	Default    bool              `json:"default,omitempty"`
+	Aliases    map[string]string `json:"aliases,omitempty"`
+	Source     *SourceSpec       `json:"source,omitempty"`
+	Outputs    []string          `json:"outputs,omitempty"`
+	Features   []string          `json:"features,omitempty"`
+	FilePath   string            `json:"file_path"`
 }
 
 // ListOptions controls which package trees are walked by ListPackages / ListDirPackages.
@@ -101,14 +102,15 @@ func (e *Evaluator) ListPackages(rr repo.ResolvedRepo, opts ListOptions) ([]Pack
 		}
 		for _, def := range defs {
 			summary := PackageSummary{
-				Name:     def.Name,
-				Version:  def.Version,
-				Kind:     def.Kind,
-				License:  def.License,
-				PURL:     def.PURL,
-				Homepage: def.Homepage,
-				Default:  def.Default,
-				FilePath: relPath,
+				Name:       def.Name,
+				Version:    def.Version,
+				Kind:       def.Kind,
+				License:    def.License,
+				PURL:       def.PURL,
+				Homepage:   def.Homepage,
+				Maintainer: def.Maintainer,
+				Default:    def.Default,
+				FilePath:   relPath,
 			}
 			if len(def.Aliases) > 0 {
 				aliases := make(map[string]string, len(def.Aliases))

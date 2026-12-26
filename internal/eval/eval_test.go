@@ -985,3 +985,66 @@ func TestPackageExtraSrcs(t *testing.T) {
 		}
 	}
 }
+
+func TestPackageMaintainer(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{
+		"REPO.bt": `name = "bomtree"` + "\n",
+		"lib/fetch.bt": `def https_tarball(url, hash, strip_prefix = ""):
+    return source_spec(handler = "https_tarball", url = url, hash = hash, strip_prefix = strip_prefix)
+`,
+		"pkgs/a/alpha/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+package(
+    name = "alpha",
+    version = "1.0.0",
+    license = "MIT",
+    maintainer = "Alice <alice@example.com>",
+    src = https_tarball(
+        url = "https://example.invalid/alpha-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/beta/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+package(
+    name = "beta",
+    version = "1.0.0",
+    license = "MIT",
+    src = https_tarball(
+        url = "https://example.invalid/beta-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+    ),
+    build_cmd = "true",
+)
+`,
+	}
+	repoDir, sha := commitRepo(t, files, "")
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": "file://" + filepath.ToSlash(repoDir)})
+	host, _ := ParseArch("x86_64")
+	ev := NewEvaluator(mgr, host, host, nil, nil)
+
+	g, err := ev.EvalRefs(ctx, []string{"bomtree@" + sha + "#alpha", "bomtree@" + sha + "#beta"})
+	if err != nil {
+		t.Fatalf("EvalRefs failed: %v", err)
+	}
+	alpha := g.Nodes[g.Roots[0]]
+	beta := g.Nodes[g.Roots[1]]
+	if alpha.Maintainer != "Alice <alice@example.com>" {
+		t.Fatalf("alpha.Maintainer = %q, want %q", alpha.Maintainer, "Alice <alice@example.com>")
+	}
+	if beta.Maintainer != "" {
+		t.Fatalf("beta.Maintainer = %q, want empty", beta.Maintainer)
+	}
+
+	// Maintainer is metadata only and must not affect InputHash.
+	alphaNoMaint := *alpha
+	alphaNoMaint.Maintainer = ""
+	alphaNoMaint.InputHash = ""
+	if err := alphaNoMaint.ComputeInputHash(nil); err != nil {
+		t.Fatal(err)
+	}
+	if alphaNoMaint.InputHash != alpha.InputHash {
+		t.Fatalf("maintainer must not change InputHash: got %s, want %s", alphaNoMaint.InputHash, alpha.InputHash)
+	}
+}

@@ -45,6 +45,7 @@ package(
     license = "MIT",
     purl = "pkg:bomtree/curl@8.24.0",
     homepage = "https://curl.se/",
+    maintainer = "Alice <alice@example.com>",
     aliases = {"8": "8.24.0"},
     outputs = ["out", "dev", "doc"],
     features = {
@@ -104,7 +105,7 @@ package(
 		t.Fatalf("expected 3 binary packages, got %d: %+v", len(binOnly), binOnly)
 	}
 	c := binOnly[0]
-	if c.Name != "curl" || c.Version != "8.24.0" || c.Homepage != "https://curl.se/" {
+	if c.Name != "curl" || c.Version != "8.24.0" || c.Homepage != "https://curl.se/" || c.Maintainer != "Alice <alice@example.com>" {
 		t.Errorf("unexpected first package: %+v", c)
 	}
 	if c.Source == nil || c.Source.Handler != "https_tarball" ||
