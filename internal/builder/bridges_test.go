@@ -3,6 +3,7 @@
 package builder
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -155,3 +156,75 @@ func TestOfflineGoBridgeBuildInSandbox(t *testing.T) {
 		t.Fatalf("unexpected output: %q", string(out))
 	}
 }
+
+func TestGoBridgePrebuiltModuleZip(t *testing.T) {
+	srcDir := t.TempDir()
+	zipPath := filepath.Join(srcDir, "v1.2.3.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	wantMod := "module example.com/MyMod\n\ngo 1.22\n"
+	entries := map[string]string{
+		"example.com/MyMod@v1.2.3/go.mod": wantMod,
+		"example.com/MyMod@v1.2.3/mod.go": "package mymod\n\nfunc Answer() int { return 42 }\n",
+	}
+	for name, body := range entries {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := zf.Close(); err != nil {
+		t.Fatal(err)
+	}
+	origBytes, err := os.ReadFile(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bridgesDir := t.TempDir()
+	env, has, err := PrepareLanguageBridges(bridgesDir, map[string]string{
+		"go-mod/example.com/MyMod@1.2.3": srcDir,
+	})
+	if err != nil {
+		t.Fatalf("PrepareLanguageBridges: %v", err)
+	}
+	if !has {
+		t.Fatalf("expected hasBridges=true")
+	}
+	if env["GOTOOLCHAIN"] != "local" {
+		t.Fatalf("expected GOTOOLCHAIN=local, got %q", env["GOTOOLCHAIN"])
+	}
+
+	vDir := filepath.Join(bridgesDir, "goproxy", "example.com", "!my!mod", "@v")
+	gotZip, err := os.ReadFile(filepath.Join(vDir, "v1.2.3.zip"))
+	if err != nil {
+		t.Fatalf("reading proxy zip: %v", err)
+	}
+	if string(gotZip) != string(origBytes) {
+		t.Fatalf("expected prebuilt zip to be copied byte-for-byte without double-zipping")
+	}
+	gotMod, err := os.ReadFile(filepath.Join(vDir, "v1.2.3.mod"))
+	if err != nil {
+		t.Fatalf("reading proxy mod: %v", err)
+	}
+	if string(gotMod) != wantMod {
+		t.Fatalf("got go.mod %q, want %q", string(gotMod), wantMod)
+	}
+	if _, err := os.ReadFile(filepath.Join(vDir, "v1.2.3.info")); err != nil {
+		t.Fatalf("missing v1.2.3.info: %v", err)
+	}
+	listBytes, err := os.ReadFile(filepath.Join(vDir, "list"))
+	if err != nil || strings.TrimSpace(string(listBytes)) != "v1.2.3" {
+		t.Fatalf("unexpected list file: %q err=%v", string(listBytes), err)
+	}
+}
+

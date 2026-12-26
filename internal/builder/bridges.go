@@ -48,6 +48,7 @@ func PrepareLanguageBridges(bridgesDir string, srcDeps map[string]string) (extra
 		}
 		extraEnv["GOPROXY"] = "file:///src/bridges/goproxy"
 		extraEnv["GOSUMDB"] = "off"
+		extraEnv["GOTOOLCHAIN"] = "local"
 		extraEnv["GOFLAGS"] = "-mod=mod"
 		extraEnv["GOCACHE"] = "/tmp/gocache"
 		extraEnv["GOMODCACHE"] = "/tmp/gomodcache"
@@ -121,6 +122,7 @@ func addGoModuleToProxy(proxyRoot, modPath, rawVer, srcDir string) error {
 		ver = "v" + ver
 	}
 	escapedMod := escapeGoModulePath(modPath)
+	escapedVer := escapeGoModulePath(ver)
 	vDir := filepath.Join(proxyRoot, filepath.FromSlash(escapedMod), "@v")
 	if err := os.MkdirAll(vDir, 0o755); err != nil {
 		return err
@@ -142,27 +144,42 @@ func addGoModuleToProxy(proxyRoot, modPath, rawVer, srcDir string) error {
 		return err
 	}
 
-	// Write <ver>.info.
+	// Write <escapedVer>.info.
 	infoBytes, _ := json.Marshal(struct {
 		Version string `json:"Version"`
 		Time    string `json:"Time"`
 	}{Version: ver, Time: "1970-01-01T00:00:00Z"})
-	if err := os.WriteFile(filepath.Join(vDir, ver+".info"), append(infoBytes, '\n'), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(vDir, escapedVer+".info"), append(infoBytes, '\n'), 0o644); err != nil {
 		return err
 	}
 
-	// Write <ver>.mod (copy from source tree or synthesize minimal go.mod).
+	zipPath := filepath.Join(vDir, escapedVer+".zip")
+	modPathDst := filepath.Join(vDir, escapedVer+".mod")
+
+	// If srcDir contains a single regular .zip file (as materialized by https() from proxy.golang.org),
+	// copy it directly instead of double-zipping and extract its go.mod into <escapedVer>.mod.
+	if prebuiltZip, ok := findSingleZipFile(srcDir); ok {
+		if err := copyFileExact(prebuiltZip, zipPath); err != nil {
+			return err
+		}
+		modBytes, err := readGoModFromZip(prebuiltZip, modPath, ver)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(modPathDst, modBytes, 0o644)
+	}
+
+	// Write <escapedVer>.mod (copy from source tree or synthesize minimal go.mod).
 	modFileSrc := filepath.Join(srcDir, "go.mod")
 	modBytes, err := os.ReadFile(modFileSrc)
 	if err != nil {
 		modBytes = []byte(fmt.Sprintf("module %s\n\ngo 1.22\n", modPath))
 	}
-	if err := os.WriteFile(filepath.Join(vDir, ver+".mod"), modBytes, 0o644); err != nil {
+	if err := os.WriteFile(modPathDst, modBytes, 0o644); err != nil {
 		return err
 	}
 
-	// Write deterministic <ver>.zip with prefix "<mod>@<ver>/" and fixed epoch.
-	zipPath := filepath.Join(vDir, ver+".zip")
+	// Write deterministic <escapedVer>.zip with prefix "<mod>@<ver>/" and fixed epoch.
 	zf, err := os.Create(zipPath)
 	if err != nil {
 		return err
@@ -234,6 +251,70 @@ func addGoModuleToProxy(proxyRoot, modPath, rawVer, srcDir string) error {
 		return err
 	}
 	return zf.Close()
+}
+
+func findSingleZipFile(srcDir string) (string, bool) {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil || len(entries) != 1 {
+		return "", false
+	}
+	entry := entries[0]
+	if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".zip") {
+		return "", false
+	}
+	return filepath.Join(srcDir, entry.Name()), true
+}
+
+func copyFileExact(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func readGoModFromZip(zipPath, modPath, ver string) ([]byte, error) {
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+
+	exact := modPath + "@" + ver + "/go.mod"
+	var fallback *zip.File
+	for _, f := range zr.File {
+		if f.Name == exact {
+			rc, err := f.Open()
+			if err != nil {
+				return nil, err
+			}
+			data, readErr := io.ReadAll(rc)
+			_ = rc.Close()
+			return data, readErr
+		}
+		if fallback == nil && strings.HasSuffix(f.Name, "/go.mod") && strings.Count(f.Name, "/") == 1 {
+			fallback = f
+		}
+	}
+	if fallback != nil {
+		rc, err := fallback.Open()
+		if err != nil {
+			return nil, err
+		}
+		data, readErr := io.ReadAll(rc)
+		_ = rc.Close()
+		return data, readErr
+	}
+	return []byte(fmt.Sprintf("module %s\n", modPath)), nil
 }
 
 func addCrateToVendor(vendorRoot, crateName, ver, srcDir string) error {
