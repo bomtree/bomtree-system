@@ -28,8 +28,8 @@ func cmdApply(ctx context.Context, args []string) error {
 	bootDir := fs.String("boot", "/boot", "path to ESP/systemd-boot directory (empty to skip)")
 	wsFile := fs.String("f", "/etc/bomtree/system.bt", "path to system.bt manifest")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
-	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (env BOMTREE_CACHE)")
-	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
+	cacheURL := fs.String("cache", "", "optional remote binary cache URL (env BOMTREE_CACHE or cache.bt)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS or cache.bt)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	kernelPath := fs.String("kernel", "", "optional kernel image path to hash & copy to ESP")
@@ -61,7 +61,7 @@ func cmdApply(ctx context.Context, args []string) error {
 		}
 	}
 
-	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	remote, policy, err := resolveRemoteCache(fs, *cacheURL, *keysFile)
 	if err != nil {
 		return err
 	}
@@ -354,8 +354,8 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	runFull := fs.Bool("run", false, "execute full-repository Stage 0->3 bootstrap against --repo / --rev")
 	repoURL := fs.String("repo", "", "package repository URL or local path (used with --run)")
 	repoRev := fs.String("rev", "", "package repository tag or commit SHA (used with --run)")
-	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL to pull signed base (env BOMTREE_CACHE)")
-	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
+	cacheURL := fs.String("cache", "", "optional remote binary cache URL to pull signed base (env BOMTREE_CACHE or cache.bt)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS or cache.bt)")
 	pushCacheURL := fs.String("push-cache", "", "optional remote cache URL to push committed realisations after bootstrap")
 	signKeyPath := fs.String("sign-key", "", "optional private key file to sign verified Stage 2/3 realisations")
 	builderID := fs.String("builder-id", "bootstrap-local", "builder ID recorded in signatures")
@@ -390,7 +390,7 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 		}
 	}
 
-	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	remote, policy, err := resolveRemoteCache(fs, *cacheURL, *keysFile)
 	if err != nil {
 		return err
 	}

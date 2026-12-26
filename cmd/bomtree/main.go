@@ -521,13 +521,53 @@ func openRemoteCache(cacheURL, keysFile string) (*cache.Client, *cache.TrustPoli
 	return remote, policy, nil
 }
 
+func resolveCacheArgs(fs *flag.FlagSet, cacheURL, keysFile string) (string, string, error) {
+	var cacheSet, keysSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "cache":
+			cacheSet = true
+		case "keys":
+			keysSet = true
+		}
+	})
+	if !cacheSet {
+		if envCache := os.Getenv("BOMTREE_CACHE"); envCache != "" {
+			cacheURL = envCache
+		} else {
+			cfg, _, err := cache.LoadDefaultCacheConfig()
+			if err != nil {
+				return "", "", err
+			}
+			if cfg != nil {
+				cacheURL = cfg.URL
+				if !keysSet && os.Getenv("BOMTREE_KEYS") == "" {
+					keysFile = cfg.Keys
+				}
+			}
+		}
+	}
+	if !keysSet && keysFile == "" {
+		keysFile = os.Getenv("BOMTREE_KEYS")
+	}
+	return cacheURL, keysFile, nil
+}
+
+func resolveRemoteCache(fs *flag.FlagSet, cacheURL, keysFile string) (*cache.Client, *cache.TrustPolicy, error) {
+	u, k, err := resolveCacheArgs(fs, cacheURL, keysFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	return openRemoteCache(u, k)
+}
+
 func cmdBuild(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
-	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE)")
-	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
+	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE or cache.bt)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS or cache.bt)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	extraUsr := fs.String("extra-usr", "", "optional prebuilt /usr dir overlaid underneath dep outputs (pure native builds)")
@@ -540,7 +580,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.bt] [--cache URL --keys keys.bt] [--host-toolchain] [--host-pkgs LIST] [--extra-usr DIR] [--json] <ref>...")
 	}
 
-	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	remote, policy, err := resolveRemoteCache(fs, *cacheURL, *keysFile)
 	if err != nil {
 		return err
 	}
@@ -892,8 +932,8 @@ func cmdShell(ctx context.Context, args []string) error {
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
 	shellName := fs.String("name", "dev", "shell name in bomtree.bt")
-	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE)")
-	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
+	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE or cache.bt)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS or cache.bt)")
 	withUserTools := fs.Bool("with-user-tools", false, "layer personal CLI tools from ~/.config/bomtree/shell.bt")
 	userToolsFile := fs.String("user-tools", "", "explicit path to user tools Starlark file")
 	pinName := fs.String("pin", "", "persist closure as a GC root pin under this name")
@@ -901,7 +941,7 @@ func cmdShell(ctx context.Context, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	remote, policy, err := resolveRemoteCache(fs, *cacheURL, *keysFile)
 	if err != nil {
 		return err
 	}
@@ -952,13 +992,13 @@ func cmdRun(ctx context.Context, args []string) error {
 	socketPath := fs.String("socket", daemon.DefaultSocketPath, "path to bomtreed Unix socket")
 	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
 	wsFile := fs.String("f", "", "workspace Starlark file (defaults to ./bomtree.bt if present)")
-	cacheURL := fs.String("cache", os.Getenv("BOMTREE_CACHE"), "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE)")
-	keysFile := fs.String("keys", os.Getenv("BOMTREE_KEYS"), "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS)")
+	cacheURL := fs.String("cache", "", "optional remote binary cache URL (file://, http(s)://, s3://; env BOMTREE_CACHE or cache.bt)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS or cache.bt)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox/shell /usr")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	remote, policy, err := openRemoteCache(*cacheURL, *keysFile)
+	remote, policy, err := resolveRemoteCache(fs, *cacheURL, *keysFile)
 	if err != nil {
 		return err
 	}

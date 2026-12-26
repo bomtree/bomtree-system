@@ -40,7 +40,7 @@ Installs `bomtree` to `~/.local/bin/bomtree` and initializes `~/.local/share/bom
 ./install/install-user.sh --version latest
 ```
 
-Optional flags: `--from-source`, `--bin-dir DIR`, `--store DIR`, `--full-bootstrap` (Stage 0 → Stage 3 bit-identical verification), `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`.
+Optional flags: `--from-source`, `--bin-dir DIR`, `--store DIR`, `--full-bootstrap` (Stage 0 → Stage 3 bit-identical verification), `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`, `--cache URL`, `--no-cache`, `--keys FILE`.
 
 By default, `install-user.sh` runs a **Stage 0 → Stage 1** native bootstrap (17 core packages, ~20–30 min on first run; skipped on re-runs if already bootstrapped) so `bomtree shell <pkg>` works immediately without `--host-toolchain`. On Ubuntu 24.04+, `install-user.sh` never invokes `sudo` — if AppArmor blocks unprivileged user namespaces, it prints the exact `/etc/apparmor.d/bomtree` profile command and exits so you can apply it and re-run.
 
@@ -62,23 +62,30 @@ sudo ./install/install-daemon.sh --version latest
 sudo usermod -aG bomtree "$USER"
 ```
 
-Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`, `--full-bootstrap`, `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`, `--cache URL`, `--keys FILE`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
+Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`, `--full-bootstrap`, `--skip-bootstrap`, `--bootstrap-repo URL`, `--bootstrap-rev REV`, `--cache URL`, `--no-cache`, `--keys FILE`. For optimal `composefs` support, use Linux >= 5.19 with `erofs` and `overlay` available. On non-systemd init systems (OpenRC/runit/s6), the script prints the `bomtreed` command to supervise.
 
 ### Using a Binary Cache
 
-A static HTTP(S), S3/R2, or `file://` binary cache lets installers pull the signed native base in seconds instead of compiling Stage 0 → 1 locally:
+A static HTTP(S), S3/R2, or `file://` binary cache lets installers pull the signed native base in seconds instead of compiling Stage 0 → 1 locally. By default, installers use the cache (`https://cache.bomtree.org` when a `keys.bt` is available) **only during bootstrap** and leave post-bootstrap caching off:
 
 ```bash
 # On the builder: generate a hybrid PQ keypair, bootstrap Stage 0 -> 3, and push
 bomtree keygen -o builder.key
 bomtree bootstrap --run --stage 3 --sign-key builder.key --push-cache s3://my-bomtree-cache
 
-# On user machines (or export BOMTREE_CACHE / BOMTREE_KEYS)
+# Default: use cache during bootstrap only (no cache configured after install)
+./install/install-user.sh --keys ./keys.bt
+
+# Disable cache even during bootstrap
+./install/install-user.sh --no-cache
+
+# Use cache during bootstrap AND persist it after install (~/.config/bomtree/cache.bt or /etc/bomtree/cache.bt)
 ./install/install-user.sh --cache https://cache.example.org --keys ./keys.bt
 sudo ./install/install-daemon.sh --cache https://cache.example.org --keys ./keys.bt
 
-# Commands supporting --cache / --keys (also via BOMTREE_CACHE / BOMTREE_KEYS)
+# Override per command or disable persisted cache.bt with --cache ""
 bomtree shell --cache https://cache.example.org --keys ./keys.bt bomtree#curl
+bomtree shell --cache "" bomtree#curl
 ```
 
 ### Ubuntu 24.04+ AppArmor

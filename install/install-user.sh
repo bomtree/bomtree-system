@@ -15,9 +15,27 @@ BOOTSTRAP_STAGE=1
 SKIP_BOOTSTRAP=0
 BOOTSTRAP_REPO=""
 BOOTSTRAP_REV="main"
+DEFAULT_CACHE_URL="https://cache.bomtree.org"
 CACHE_URL="${BOMTREE_CACHE:-}"
+CACHE_EXPLICIT=0
+NO_CACHE=0
 KEYS_FILE="${BOMTREE_KEYS:-}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/bomtree"
 REPO="bomtree/bomtree-system"
+
+escape_starlark() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+find_keys_file() {
+  for candidate in "$KEYS_FILE" "${repo_root:+${repo_root}/keys.bt}" "${repo_root:+${repo_root}/install/keys.bt}" "${CONFIG_DIR}/keys.bt" "/etc/bomtree/keys.bt"; do
+    if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
 
 find_go() {
   if command -v go >/dev/null 2>&1; then
@@ -74,14 +92,22 @@ while [ "$#" -gt 0 ]; do
       ;;
     --cache)
       CACHE_URL="$2"
+      CACHE_EXPLICIT=1
+      NO_CACHE=0
       shift 2
+      ;;
+    --no-cache)
+      CACHE_URL=""
+      CACHE_EXPLICIT=0
+      NO_CACHE=1
+      shift
       ;;
     --keys)
       KEYS_FILE="$2"
       shift 2
       ;;
     -h|--help)
-      echo "Usage: install-user.sh [--from-source | --from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV] [--cache URL --keys FILE]"
+      echo "Usage: install-user.sh [--from-source | --from-dir DIR | --version VER] [--bin-dir DIR] [--store DIR] [--full-bootstrap | --skip-bootstrap] [--bootstrap-repo URL] [--bootstrap-rev REV] [--cache URL | --no-cache] [--keys FILE]"
       exit 0
       ;;
     *)
@@ -160,14 +186,33 @@ else
   echo "Note: erofsfuse not found; rootless shells will use the materialized symlink/hardlink /usr fallback."
 fi
 
+# Resolve cache mode:
+#   - default: use DEFAULT_CACHE_URL (or BOMTREE_CACHE) during bootstrap only; no cache.bt written
+#   - --cache URL: use URL during bootstrap AND persist cache.bt + keys.bt for future commands
+#   - --no-cache: disable cache during bootstrap and after bootstrap
+BOOTSTRAP_CACHE_URL=""
+FOUND_KEYS=""
+if [ "$NO_CACHE" -eq 0 ]; then
+  if [ -n "$CACHE_URL" ]; then
+    BOOTSTRAP_CACHE_URL="$CACHE_URL"
+  else
+    BOOTSTRAP_CACHE_URL="$DEFAULT_CACHE_URL"
+  fi
+  FOUND_KEYS="$(find_keys_file || true)"
+  if [ -z "$FOUND_KEYS" ]; then
+    if [ "$CACHE_EXPLICIT" -eq 1 ] || [ -n "$CACHE_URL" ]; then
+      echo "install-user: --keys <keys.bt> (or BOMTREE_KEYS) is required when --cache is specified" >&2
+      exit 1
+    fi
+    echo "install-user: no keys.bt found for default cache ${DEFAULT_CACHE_URL}; bootstrapping locally (pass --keys FILE or --no-cache)." >&2
+    BOOTSTRAP_CACHE_URL=""
+  fi
+fi
+
 # Run native Stage 0 -> Stage 1 bootstrap (or full Stage 0 -> 3 with --full-bootstrap)
 # unless skipped or already bootstrapped at the requested level.
 base_meta="${STORE_DIR}/bootstrap/${boot_arch}/base.json"
 if [ "$SKIP_BOOTSTRAP" -eq 0 ]; then
-  if [ -n "$CACHE_URL" ] && [ -z "$KEYS_FILE" ]; then
-    echo "install-user: --keys <keys.bt> (or BOMTREE_KEYS) is required when --cache is specified" >&2
-    exit 1
-  fi
   already_done=0
   if [ -f "$base_meta" ]; then
     if [ "$BOOTSTRAP_STAGE" -eq 1 ] || grep -q '"verified":[[:space:]]*true' "$base_meta" || grep -q '"from_cache":[[:space:]]*true' "$base_meta"; then
@@ -194,15 +239,15 @@ profile bomtree ${resolved_bin} flags=(unconfined) {
 APPEOF
   sudo apparmor_parser -r /etc/apparmor.d/bomtree
 EOF
-        if [ -z "$CACHE_URL" ]; then
+        if [ -z "$BOOTSTRAP_CACHE_URL" ]; then
           echo "Then re-run ./install/install-user.sh (or pass --skip-bootstrap or --cache URL --keys FILE)." >&2
           exit 1
         fi
-        echo "Note: proceeding with --cache pull; apply the profile above before running 'bomtree shell'." >&2
+        echo "Note: proceeding with cache pull; apply the profile above before running 'bomtree shell'." >&2
       fi
     elif command -v unshare >/dev/null 2>&1; then
       if ! unshare --user --map-root-user --mount true >/dev/null 2>&1; then
-        if [ -z "$CACHE_URL" ]; then
+        if [ -z "$BOOTSTRAP_CACHE_URL" ]; then
           echo "install-user: unprivileged user namespaces appear restricted on this host; enable them or pass --skip-bootstrap" >&2
           exit 1
         fi
@@ -211,15 +256,15 @@ EOF
     fi
 
     if ! command -v gcc >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
-      if [ -z "$CACHE_URL" ]; then
+      if [ -z "$BOOTSTRAP_CACHE_URL" ]; then
         echo "install-user: gcc and make are required for Stage 0 bootstrap (e.g. sudo apt-get install build-essential bison gawk m4 perl), or pass --skip-bootstrap" >&2
         exit 1
       fi
-      echo "install-user: note: gcc/make not found; relying on remote binary cache (${CACHE_URL})." >&2
+      echo "install-user: note: gcc/make not found; relying on remote binary cache (${BOOTSTRAP_CACHE_URL})." >&2
     fi
 
-    if [ -n "$CACHE_URL" ]; then
-      echo "Fetching signed bootstrap base (${boot_arch}) from ${CACHE_URL} into ${STORE_DIR}..."
+    if [ -n "$BOOTSTRAP_CACHE_URL" ]; then
+      echo "Fetching signed bootstrap base (${boot_arch}) from ${BOOTSTRAP_CACHE_URL} into ${STORE_DIR}..."
     else
       echo "Running Stage 0 -> Stage ${BOOTSTRAP_STAGE} bootstrap (${boot_arch}) into ${STORE_DIR}..."
     fi
@@ -235,14 +280,35 @@ EOF
       if [ -n "$BOOTSTRAP_REPO" ]; then
         set -- "$@" --repo "$BOOTSTRAP_REPO"
       fi
-      if [ -n "$CACHE_URL" ]; then
-        set -- "$@" --cache "$CACHE_URL" --keys "$KEYS_FILE"
+      if [ -n "$BOOTSTRAP_CACHE_URL" ]; then
+        set -- "$@" --cache "$BOOTSTRAP_CACHE_URL" --keys "$FOUND_KEYS"
       fi
       "$@"
     )
   fi
 else
   echo "Skipped bootstrap (--skip-bootstrap). Run 'bomtree bootstrap --run --stage 1' later to enable pure hermetic builds."
+fi
+
+# Persist post-bootstrap cache configuration ONLY when --cache was explicitly passed.
+if [ "$CACHE_EXPLICIT" -eq 1 ]; then
+  mkdir -p "$CONFIG_DIR"
+  dest_keys="${CONFIG_DIR}/keys.bt"
+  src_keys_abs="$(readlink -f "$FOUND_KEYS" 2>/dev/null || echo "$FOUND_KEYS")"
+  dest_keys_abs="$(readlink -f "$dest_keys" 2>/dev/null || echo "$dest_keys")"
+  if [ "$src_keys_abs" != "$dest_keys_abs" ]; then
+    install -m 0644 "$FOUND_KEYS" "$dest_keys"
+  fi
+  esc_url="$(escape_starlark "$CACHE_URL")"
+  esc_keys="$(escape_starlark "$dest_keys")"
+  cat > "${CONFIG_DIR}/cache.bt" <<EOF
+cache(
+    url = "${esc_url}",
+    keys = "${esc_keys}",
+)
+EOF
+  chmod 0644 "${CONFIG_DIR}/cache.bt"
+  echo "Enabled post-bootstrap binary cache in ${CONFIG_DIR}/cache.bt (${CACHE_URL})."
 fi
 
 echo "Installed bomtree to ${BIN_DIR}/bomtree (store: ${STORE_DIR})."

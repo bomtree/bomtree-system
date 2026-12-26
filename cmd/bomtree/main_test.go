@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"os"
 	"path/filepath"
 	"testing"
@@ -209,5 +210,60 @@ func TestAppendInteractiveShellFallback(t *testing.T) {
 	gotM, gotH = appendInteractiveShellFallback(st, "x86_64", []*store.Manifest{bashM, curlM}, []string{bashH, curlH})
 	if len(gotM) != 2 || len(gotH) != 2 {
 		t.Fatalf("expected no-op when bash already present, got %v", gotH)
+	}
+}
+
+func TestResolveCacheArgs(t *testing.T) {
+	cfgHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	cfgDir := filepath.Join(cfgHome, "bomtree")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "cache.bt"), []byte(`cache(url = "https://cfg.example", keys = "/cfg/keys.bt")`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parse := func(args ...string) (*flag.FlagSet, string, string) {
+		t.Helper()
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		c := fs.String("cache", "", "")
+		k := fs.String("keys", "", "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return fs, *c, *k
+	}
+
+	// 1. Neither flag nor env -> falls back to cache.bt.
+	t.Setenv("BOMTREE_CACHE", "")
+	t.Setenv("BOMTREE_KEYS", "")
+	fs, c, k := parse()
+	gotC, gotK, err := resolveCacheArgs(fs, c, k)
+	if err != nil || gotC != "https://cfg.example" || gotK != "/cfg/keys.bt" {
+		t.Fatalf("from cache.bt = (%q, %q, %v)", gotC, gotK, err)
+	}
+
+	// 2. Explicit --cache "" disables both env and cache.bt.
+	t.Setenv("BOMTREE_CACHE", "https://env.example")
+	t.Setenv("BOMTREE_KEYS", "/env/keys.bt")
+	fs, c, k = parse("--cache", "")
+	gotC, gotK, err = resolveCacheArgs(fs, c, k)
+	if err != nil || gotC != "" {
+		t.Fatalf("explicit --cache \"\" = (%q, %q, %v), want empty url", gotC, gotK, err)
+	}
+
+	// 3. BOMTREE_CACHE env overrides cache.bt.
+	fs, c, k = parse()
+	gotC, gotK, err = resolveCacheArgs(fs, c, k)
+	if err != nil || gotC != "https://env.example" || gotK != "/env/keys.bt" {
+		t.Fatalf("from env = (%q, %q, %v)", gotC, gotK, err)
+	}
+
+	// 4. Explicit CLI flags override env and cache.bt.
+	fs, c, k = parse("--cache", "https://cli.example", "--keys", "/cli/keys.bt")
+	gotC, gotK, err = resolveCacheArgs(fs, c, k)
+	if err != nil || gotC != "https://cli.example" || gotK != "/cli/keys.bt" {
+		t.Fatalf("from cli = (%q, %q, %v)", gotC, gotK, err)
 	}
 }
