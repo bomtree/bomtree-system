@@ -397,3 +397,67 @@ shell(
 		t.Fatalf("unexpected dev shell: %+v", dev)
 	}
 }
+
+func TestEvalWorkspaceImageDecl(t *testing.T) {
+	src := []byte(`
+repos = {
+    "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "v2026.12@9f86d08"),
+}
+
+image(
+    name = "web",
+    packages = ["bomtree#nginx", "bomtree#ca-certificates"],
+    outputs = ["out"],
+    targets = ["amd64", "aarch64"],
+    tag = "my-web:latest",
+    entrypoint = ["/usr/sbin/nginx", "-g", "daemon off;"],
+    cmd = [],
+    env = {"APP_ENV": "prod"},
+    workdir = "/srv",
+    user = "nonroot",
+    exposed_ports = ["80/tcp", "443/tcp"],
+    labels = {"org.example.service": "web"},
+    overlay = "./overlay",
+)
+
+image(
+    name = "api",
+    packages = ["bomtree#caddy"],
+)
+`)
+	cfg, err := EvalWorkspaceSource("bomtree.bt", src)
+	if err != nil {
+		t.Fatalf("EvalWorkspaceSource error: %v", err)
+	}
+	names := cfg.SortedImageNames()
+	if len(names) != 2 || names[0] != "api" || names[1] != "web" {
+		t.Fatalf("SortedImageNames() = %v, want [api web]", names)
+	}
+	web := cfg.Images["web"]
+	if web.Tag != "my-web:latest" || web.WorkingDir != "/srv" || web.User != "nonroot" || web.Overlay != "./overlay" {
+		t.Fatalf("unexpected web image: %+v", web)
+	}
+	if len(web.Targets) != 2 || web.Targets[0] != "x86_64" || web.Targets[1] != "aarch64" {
+		t.Fatalf("expected normalized targets [x86_64 aarch64], got %v", web.Targets)
+	}
+	if len(web.Entrypoint) != 3 || web.Env["APP_ENV"] != "prod" || web.Labels["org.example.service"] != "web" {
+		t.Fatalf("unexpected web entrypoint/env/labels: %+v", web)
+	}
+
+	// Duplicate image name rejected.
+	dupSrc := []byte(`
+image(name = "dup", packages = ["a"])
+image(name = "dup", packages = ["b"])
+`)
+	if _, err := EvalWorkspaceSource("dup.bt", dupSrc); err == nil || !strings.Contains(err.Error(), "duplicate image") {
+		t.Fatalf("expected duplicate image error, got %v", err)
+	}
+
+	// Invalid target arch rejected.
+	badTargetSrc := []byte(`
+image(name = "bad", packages = ["a"], targets = ["riscv99"])
+`)
+	if _, err := EvalWorkspaceSource("bad.bt", badTargetSrc); err == nil || !strings.Contains(err.Error(), "unsupported architecture") {
+		t.Fatalf("expected unsupported architecture error, got %v", err)
+	}
+}

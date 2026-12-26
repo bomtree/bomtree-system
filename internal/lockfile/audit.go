@@ -80,6 +80,16 @@ func ToGraph(lf *Lockfile) *eval.Graph {
 				addRoot(id)
 			}
 		}
+		var imageNames []string
+		for name := range lf.Images {
+			imageNames = append(imageNames, name)
+		}
+		sort.Strings(imageNames)
+		for _, name := range imageNames {
+			for _, id := range lf.Images[name] {
+				addRoot(id)
+			}
+		}
 	}
 
 	nodes := make(map[string]*eval.Node, len(lf.Packages))
@@ -197,6 +207,11 @@ func collectAllRoots(lf *Lockfile) map[string]bool {
 		roots[id] = true
 	}
 	for _, list := range lf.Shells {
+		for _, id := range list {
+			roots[id] = true
+		}
+	}
+	for _, list := range lf.Images {
 		for _, id := range list {
 			roots[id] = true
 		}

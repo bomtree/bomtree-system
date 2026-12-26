@@ -27,6 +27,23 @@ type ShellDecl struct {
 	Env      map[string]string `json:"env,omitempty"`
 }
 
+// ImageDecl represents an image(...) declaration in bomtree.bt.
+type ImageDecl struct {
+	Name         string            `json:"name"`
+	Packages     []string          `json:"packages"`
+	Outputs      []string          `json:"outputs,omitempty"`
+	Targets      []string          `json:"targets,omitempty"`
+	Tag          string            `json:"tag,omitempty"`
+	Entrypoint   []string          `json:"entrypoint,omitempty"`
+	Cmd          []string          `json:"cmd,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	WorkingDir   string            `json:"workdir,omitempty"`
+	User         string            `json:"user,omitempty"`
+	ExposedPorts []string          `json:"exposed_ports,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+	Overlay      string            `json:"overlay,omitempty"`
+}
+
 // SystemDecl represents a system(...) declaration in system.bt.
 type SystemDecl struct {
 	Packages []string          `json:"packages"`
@@ -39,6 +56,7 @@ type WorkspaceConfig struct {
 	Repos     map[string]RepoDecl
 	Overrides []OverrideRule
 	Shells    map[string]ShellDecl
+	Images    map[string]ImageDecl
 	System    *SystemDecl
 }
 
@@ -63,6 +81,7 @@ func EvalWorkspaceSource(filename string, src []byte) (*WorkspaceConfig, error) 
 	cfg := &WorkspaceConfig{
 		Repos:  make(map[string]RepoDecl),
 		Shells: make(map[string]ShellDecl),
+		Images: make(map[string]ImageDecl),
 	}
 
 	repoBuiltin := func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -185,10 +204,107 @@ func EvalWorkspaceSource(filename string, src []byte) (*WorkspaceConfig, error) 
 		return starlark.None, nil
 	}
 
+	imageBuiltin := func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		var (
+			name       string
+			pkgsV      starlark.Value = starlark.None
+			outputsV   starlark.Value = starlark.None
+			targetsV   starlark.Value = starlark.None
+			tag        string
+			entryV     starlark.Value = starlark.None
+			cmdV       starlark.Value = starlark.None
+			envV       starlark.Value = starlark.None
+			workdir    string
+			user       string
+			portsV     starlark.Value = starlark.None
+			labelsV    starlark.Value = starlark.None
+			overlay    string
+		)
+		if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
+			"name", &name,
+			"packages?", &pkgsV,
+			"outputs?", &outputsV,
+			"targets?", &targetsV,
+			"tag?", &tag,
+			"entrypoint?", &entryV,
+			"cmd?", &cmdV,
+			"env?", &envV,
+			"workdir?", &workdir,
+			"user?", &user,
+			"exposed_ports?", &portsV,
+			"labels?", &labelsV,
+			"overlay?", &overlay,
+		); err != nil {
+			return nil, err
+		}
+		if name == "" {
+			return nil, fmt.Errorf("image(): name must not be empty")
+		}
+		if _, dup := cfg.Images[name]; dup {
+			return nil, fmt.Errorf("image(): duplicate image %q", name)
+		}
+		pkgs, err := unpackStringList(fn.Name(), "packages", pkgsV)
+		if err != nil {
+			return nil, err
+		}
+		outputs, err := unpackStringList(fn.Name(), "outputs", outputsV)
+		if err != nil {
+			return nil, err
+		}
+		targets, err := unpackStringList(fn.Name(), "targets", targetsV)
+		if err != nil {
+			return nil, err
+		}
+		for i, t := range targets {
+			p, err := ParseArch(t)
+			if err != nil {
+				return nil, fmt.Errorf("image(%q): targets[%d]: %w", name, i, err)
+			}
+			targets[i] = p.Arch
+		}
+		entrypoint, err := unpackStringList(fn.Name(), "entrypoint", entryV)
+		if err != nil {
+			return nil, err
+		}
+		cmd, err := unpackStringList(fn.Name(), "cmd", cmdV)
+		if err != nil {
+			return nil, err
+		}
+		env, err := unpackStringDict(fn.Name(), "env", envV)
+		if err != nil {
+			return nil, err
+		}
+		ports, err := unpackStringList(fn.Name(), "exposed_ports", portsV)
+		if err != nil {
+			return nil, err
+		}
+		labels, err := unpackStringDict(fn.Name(), "labels", labelsV)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Images[name] = ImageDecl{
+			Name:         name,
+			Packages:     pkgs,
+			Outputs:      outputs,
+			Targets:      targets,
+			Tag:          tag,
+			Entrypoint:   entrypoint,
+			Cmd:          cmd,
+			Env:          env,
+			WorkingDir:   workdir,
+			User:         user,
+			ExposedPorts: ports,
+			Labels:       labels,
+			Overlay:      overlay,
+		}
+		return starlark.None, nil
+	}
+
 	predeclared := starlark.StringDict{
 		"repo":     starlark.NewBuiltin("repo", repoBuiltin),
 		"override": starlark.NewBuiltin("override", overrideBuiltin),
 		"shell":    starlark.NewBuiltin("shell", shellBuiltin),
+		"image":    starlark.NewBuiltin("image", imageBuiltin),
 		"system":   starlark.NewBuiltin("system", systemBuiltin),
 	}
 
@@ -271,6 +387,16 @@ func EvalWorkspaceSource(filename string, src []byte) (*WorkspaceConfig, error) 
 func (c *WorkspaceConfig) SortedShellNames() []string {
 	names := make([]string, 0, len(c.Shells))
 	for k := range c.Shells {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// SortedImageNames returns image names in deterministic sorted order.
+func (c *WorkspaceConfig) SortedImageNames() []string {
+	names := make([]string, 0, len(c.Images))
+	for k := range c.Images {
 		names = append(names, k)
 	}
 	sort.Strings(names)

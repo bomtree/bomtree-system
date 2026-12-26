@@ -83,6 +83,8 @@ func main() {
 		err = cmdShell(ctx, args)
 	case "run":
 		err = cmdRun(ctx, args)
+	case "oci":
+		err = cmdOCI(ctx, args)
 	case "gc":
 		err = cmdGC(args)
 	case "keygen":
@@ -144,6 +146,7 @@ Commands:
   build [flags] <ref>...           Run 2-phase hermetic build for package closure
   shell [flags] [ref]...           Launch an isolated Bomtree shell
   run [flags] <ref> -- <cmd>...    Run a command in a package's isolated namespace
+  oci [flags] [ref]...             Build an OCI/Docker image from package closure
   install [flags] <ref>...         Add package(s) to system.bt, lock & apply
   remove [flags] <pkg>...          Remove package(s) from system.bt, lock & apply
   upgrade [flags]                  Re-evaluate system.bt, update lock & apply
@@ -300,6 +303,62 @@ func cmdLock(ctx context.Context, args []string) error {
 	}
 
 	lf := lockfile.FromGraph(pins, ws.Overrides, shells, systemRoots, g)
+
+	// Evaluate image(...) declarations across each image's declared targets
+	// (defaulting to CLI --target / host arch). Node IDs already include @<targetArch>.
+	if len(ws.Images) > 0 {
+		images := make(map[string][]string, len(ws.Images))
+		for _, name := range ws.SortedImageNames() {
+			img := ws.Images[name]
+			if len(img.Packages) == 0 {
+				images[name] = nil
+				continue
+			}
+			imgTargets := img.Targets
+			if len(imgTargets) == 0 {
+				imgTargets = []string{target.Arch}
+			}
+			seenTarget := make(map[string]bool)
+			var imgRoots []string
+			for _, tArch := range imgTargets {
+				tp, err := eval.ParseArch(tArch)
+				if err != nil {
+					return fmt.Errorf("image(%q): %w", name, err)
+				}
+				if seenTarget[tp.Arch] {
+					continue
+				}
+				seenTarget[tp.Arch] = true
+				imgEv := eval.NewEvaluator(mgr, host, tp, ws.Overrides, pins)
+				ig, err := imgEv.EvalRefs(ctx, img.Packages)
+				if err != nil {
+					return fmt.Errorf("evaluating image %q for %s: %w", name, tp.Arch, err)
+				}
+				for id, n := range ig.Nodes {
+					lf.Packages[id] = n
+				}
+				for _, rr := range ig.Repos {
+					key := rr.Alias
+					if key == "" {
+						key = rr.URL
+					}
+					if _, exists := lf.Repos[key]; !exists {
+						lf.Repos[key] = lockfile.LockedRepo{
+							Alias:        rr.Alias,
+							URL:          rr.URL,
+							Rev:          rr.Rev,
+							CommitPrefix: rr.CommitPrefix,
+							CommitSHA:    rr.CommitSHA,
+						}
+					}
+				}
+				imgRoots = append(imgRoots, ig.Roots...)
+			}
+			images[name] = imgRoots
+		}
+		lf.Images = images
+	}
+
 	if err := lockfile.Write(*outFile, lf); err != nil {
 		return err
 	}

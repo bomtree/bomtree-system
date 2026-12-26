@@ -75,3 +75,51 @@ func TestAuditAndToGraph(t *testing.T) {
 		t.Fatalf("unexpected query findings: %+v", qf)
 	}
 }
+
+func TestLockfileImagesAuditAndToGraph(t *testing.T) {
+	lf := &Lockfile{
+		Version: CurrentVersion,
+		Repos: map[string]LockedRepo{
+			"bomtree": {Alias: "bomtree", URL: "https://github.com/bomtree/bomtree", CommitSHA: "1111111111111111111111111111111111111111"},
+		},
+		Images: map[string][]string{
+			"web": {"nginx-x64", "nginx-arm64"},
+		},
+		Packages: map[string]*eval.Node{
+			"openssl-x64": {
+				ID:         "openssl-x64",
+				Kind:       "binary",
+				Package:    "openssl",
+				Version:    "3.3.0",
+				TargetArch: "x86_64",
+			},
+			"nginx-x64": {
+				ID:          "nginx-x64",
+				Kind:        "binary",
+				Package:     "nginx",
+				Version:     "1.27.3",
+				TargetArch:  "x86_64",
+				RuntimeDeps: []string{"openssl-x64"},
+			},
+			"nginx-arm64": {
+				ID:         "nginx-arm64",
+				Kind:       "binary",
+				Package:    "nginx",
+				Version:    "1.27.3",
+				TargetArch: "aarch64",
+			},
+		},
+	}
+
+	g := ToGraph(lf)
+	if len(g.Roots) != 2 || g.Roots[0] != "nginx-x64" || g.Roots[1] != "nginx-arm64" {
+		t.Fatalf("unexpected image roots from ToGraph: %v", g.Roots)
+	}
+
+	findings := Audit(lf, []Advisory{
+		{ID: "CVE-2026-9999", Package: "openssl", AffectedVersions: []string{"3.3.0"}},
+	})
+	if len(findings) != 1 || len(findings[0].AffectedRoots) != 1 || findings[0].AffectedRoots[0] != "nginx:1.27.3" {
+		t.Fatalf("expected audit to trace image root nginx:1.27.3, got %+v", findings)
+	}
+}

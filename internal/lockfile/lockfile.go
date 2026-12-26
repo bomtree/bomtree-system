@@ -29,6 +29,7 @@ type Lockfile struct {
 	Repos     map[string]LockedRepo `json:"repos"`
 	Overrides []eval.OverrideRule   `json:"overrides,omitempty"`
 	Shells    map[string][]string   `json:"shells,omitempty"`
+	Images    map[string][]string   `json:"images,omitempty"`
 	System    []string              `json:"system,omitempty"`
 	Packages  map[string]*eval.Node `json:"packages"`
 }

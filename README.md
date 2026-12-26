@@ -138,6 +138,53 @@ bomtree sbom --format spdx bomtree#nginx
 bomtree gc --dry-run
 ```
 
+## Building OCI / Docker Images (`bomtree oci`)
+
+`bomtree oci` materializes the runtime-only closure (roots + transitive `runtime_deps`, `out` split by default) into a reproducible, self-contained OCI Image Layout with merged-`/usr` symlinks, factory `/etc`, and minimal `/etc` baselines:
+
+```bash
+# Ad-hoc: build and auto-load into local Docker/Podman (when -o is omitted)
+bomtree oci --tag my-nginx:latest bomtree#nginx bomtree#ca-certificates
+
+# Export a pure OCI Image Layout archive (no Docker daemon required)
+bomtree oci -o my-nginx.tar --tag my-nginx:latest bomtree#nginx bomtree#ca-certificates
+
+# Multi-arch OCI fat manifest (oci-archive or oci-dir)
+bomtree oci -o my-nginx-multi.tar --target x86_64,aarch64 --tag my-nginx:latest bomtree#nginx
+
+# Export with per-package cacheable layers, overlay files, and embedded SPDX SBOM
+bomtree oci \
+  -o my-nginx.tar \
+  --layers package \
+  --compression zstd \
+  --overlay ./rootfs-overlay \
+  --sbom spdx \
+  --entrypoint /usr/sbin/nginx --entrypoint -g --entrypoint "daemon off;" \
+  --expose 80/tcp \
+  --tag my-nginx:latest \
+  bomtree#nginx bomtree#ca-certificates
+```
+
+You can also declare images in `bomtree.bt` (locked by `bomtree lock` across all declared `targets` and audited by `bomtree audit`):
+
+```starlark
+image(
+    name = "web",
+    packages = ["bomtree#nginx", "bomtree#ca-certificates"],
+    targets = ["x86_64", "aarch64"],
+    tag = "my-web:latest",
+    entrypoint = ["/usr/sbin/nginx", "-g", "daemon off;"],
+    env = {"APP_ENV": "prod"},
+    exposed_ports = ["80/tcp"],
+    labels = {"org.example.service": "web"},
+    overlay = "./rootfs-overlay",
+)
+```
+
+Then run `bomtree oci -f bomtree.bt --name web`.
+
+Key flags on `oci`: `--format oci-archive|docker-archive|oci-dir` (default `oci-archive`), `--compression gzip|zstd|none` (default `gzip`), `--layers single|package` (default `single`), `--outputs LIST` (default `out`), `--target ARCH[,ARCH...]`, `--overlay DIR`, `--load`, `--runtime BIN`, `--workdir`, `--user`, `--created`, `--sbom spdx|cyclonedx`, `--pin NAME`, `--json`.
+
 ## System / OS Management (`/etc/bomtree/system.bt`)
 
 On a Bomtree Linux system (or against custom `--store` / `--etc` / `--var-lib` / `--boot` paths), declare the OS closure in `/etc/bomtree/system.bt` using `system(packages = [...], profile = "workstation", env = {...})`:
