@@ -394,6 +394,20 @@ func unpackArchive(ctx context.Context, archivePath, urlPath, dst, stripPrefix s
 			return fmt.Errorf("xz -dc: %w: %s", waitErr, strings.TrimSpace(stderr.String()))
 		}
 		return nil
+	case strings.HasSuffix(lower, ".tar.lz") || strings.HasSuffix(lower, ".tlz") ||
+		(n >= 4 && bytes.Equal(magic[:4], []byte{'L', 'Z', 'I', 'P'})):
+		lzr, err := newLzipReader(f)
+		if err != nil {
+			return err
+		}
+		if err := extractTar(lzr, dst, stripPrefix); err != nil {
+			return err
+		}
+		// Drain remaining bytes so lzip verifies CRC-32, data size, and member size trailers.
+		if _, err := io.Copy(io.Discard, lzr); err != nil {
+			return err
+		}
+		return nil
 	default:
 		return extractTar(f, dst, stripPrefix)
 	}
