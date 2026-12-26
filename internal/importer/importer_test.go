@@ -28,9 +28,20 @@ func seedHelperRepo(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	copyFile("/home/antigravity/bomtree/bomtree/lib/fetch.bt", "lib/fetch.bt")
-	copyFile("/home/antigravity/bomtree/bomtree/lib/go.bt", "lib/go.bt")
-	copyFile("/home/antigravity/bomtree/bomtree/lib/rust.bt", "lib/rust.bt")
+	pkgsDir := os.Getenv("BOMTREE_PACKAGES_DIR")
+	if pkgsDir == "" {
+		var err error
+		pkgsDir, err = filepath.Abs(filepath.Join("..", "..", "..", "bomtree"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(pkgsDir, "lib", "fetch.bt")); err != nil {
+		t.Skipf("bomtree packages repo not found at %s (set BOMTREE_PACKAGES_DIR): %v", pkgsDir, err)
+	}
+	copyFile(filepath.Join(pkgsDir, "lib", "fetch.bt"), "lib/fetch.bt")
+	copyFile(filepath.Join(pkgsDir, "lib", "go.bt"), "lib/go.bt")
+	copyFile(filepath.Join(pkgsDir, "lib", "rust.bt"), "lib/rust.bt")
 	return dir
 }
 

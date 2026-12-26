@@ -78,11 +78,23 @@ func TestEvalGraphHelperAutoDetectsWorkspace(t *testing.T) {
 		_ = os.Chdir(origDir)
 	})
 
+	pkgsDir := os.Getenv("BOMTREE_PACKAGES_DIR")
+	if pkgsDir == "" {
+		var absErr error
+		pkgsDir, absErr = filepath.Abs(filepath.Join("..", "..", "..", "bomtree"))
+		if absErr != nil {
+			t.Fatal(absErr)
+		}
+	}
+	if _, err := os.Stat(pkgsDir); err != nil {
+		t.Skipf("bomtree packages repo not found at %s (set BOMTREE_PACKAGES_DIR): %v", pkgsDir, err)
+	}
+
 	tmp := t.TempDir()
 	storeDir := filepath.Join(t.TempDir(), "store")
 	ws := `repos = {
     "bomtree": repo(
-        url = "file:///home/antigravity/bomtree/bomtree",
+        url = "file://` + filepath.ToSlash(pkgsDir) + `",
         rev = "main",
     ),
 }

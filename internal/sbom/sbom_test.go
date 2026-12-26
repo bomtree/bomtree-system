@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,9 +16,20 @@ import (
 
 func evalLocalCaddy(t *testing.T) *eval.Graph {
 	t.Helper()
+	pkgsDir := os.Getenv("BOMTREE_PACKAGES_DIR")
+	if pkgsDir == "" {
+		var err error
+		pkgsDir, err = filepath.Abs(filepath.Join("..", "..", "..", "bomtree"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Stat(pkgsDir); err != nil {
+		t.Skipf("bomtree packages repo not found at %s (set BOMTREE_PACKAGES_DIR): %v", pkgsDir, err)
+	}
 	ctx := context.Background()
 	mgr := repo.NewManager(t.TempDir(), map[string]string{
-		"bomtree": "file:///home/antigravity/bomtree/bomtree",
+		"bomtree": "file://" + filepath.ToSlash(pkgsDir),
 	})
 	host, _ := eval.ParseArch("x86_64")
 	ev := eval.NewEvaluator(mgr, host, host, nil, nil)
