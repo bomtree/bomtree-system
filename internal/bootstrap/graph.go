@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,19 +17,20 @@ import (
 
 // GraphOptions configures a full-repository Stage 0 -> Stage 3 self-hosting bootstrap.
 type GraphOptions struct {
-	StoreDir      string
-	WorkDir       string
-	RepoURL       string // default: repo.DefaultBomtreeRepoURL
-	RepoRev       string // git tag/commit/prefix (or pinned commit)
-	RepoAlias     string // default: "bomtree"
-	Arch          string // "x86_64" or "aarch64"
-	MaxStage      Stage  // defaults to Stage3Verify
-	StagesFile    string // optional path to bootstrap/stages.star
-	StagePackages [4][]string
-	SigningKey    *store.Signer
-	BuilderID     string
-	KeyID         string
+	StoreDir       string
+	WorkDir        string
+	RepoURL        string // default: repo.DefaultBomtreeRepoURL
+	RepoRev        string // git tag/commit/prefix (or pinned commit)
+	RepoAlias      string // default: "bomtree"
+	Arch           string // "x86_64" or "aarch64"
+	MaxStage       Stage  // defaults to Stage3Verify
+	StagesFile     string // optional path to bootstrap/stages.star
+	StagePackages  [4][]string
+	SigningKey     *store.Signer
+	BuilderID      string
+	KeyID          string
 	DisableSeccomp bool
+	Progress       io.Writer // optional progress logger
 	// HostSeedFallbackStage123 is false in strict self-hosting; tests using host gcc may stay false with static seeds.
 }
 
@@ -38,6 +40,11 @@ type GraphOptions struct {
 // before committing (and optionally PQ-signing) Stage 2/3 artifacts into opts.StoreDir.
 func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 	start := time.Now()
+	logf := func(format string, args ...any) {
+		if opts.Progress != nil {
+			_, _ = fmt.Fprintf(opts.Progress, "[bootstrap] "+format+"\n", args...)
+		}
+	}
 	if opts.StoreDir == "" {
 		return nil, fmt.Errorf("bootstrap.RunGraph: StoreDir is required")
 	}
@@ -107,12 +114,22 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 	var stageResults [4]*StageResult
 
 	for stg := Stage0HostSeed; stg <= maxStage; stg++ {
+		stageStart := time.Now()
+		logf("starting %s (%d root packages, allow_host_usr=%v)", stg, len(stagePkgs[stg]), stg == Stage0HostSeed)
 		stageRoot := filepath.Join(workDir, stg.String())
 		st := store.New(filepath.Join(stageRoot, "store"))
 		if err := st.EnsureDirs(); err != nil {
 			return nil, err
 		}
 		stageStores[stg] = st
+
+		// Seed ONLY verified src/ manifests and source blobs from Stage 0 to avoid
+		// re-downloading large upstream tarballs while keeping binary outputs 100% isolated.
+		if stg > Stage0HostSeed && stageStores[Stage0HostSeed] != nil {
+			if err := seedSourcesOnly(stageStores[Stage0HostSeed], st); err != nil {
+				return rep, fmt.Errorf("%s seeding src cache: %w", stg, err)
+			}
+		}
 
 		mgr := repo.NewManager(st.Root, map[string]string{alias: repoURL})
 		pins := make(map[string]repo.ResolvedRepo)
@@ -136,6 +153,9 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			ExtraUsrDir:    prevUsrDir,
 			DisableSeccomp: opts.DisableSeccomp,
 		}
+		if stg == Stage0HostSeed {
+			bOpts.HostProvidedPkgs = map[string]bool{"gcc": true, "glibc": true}
+		}
 		b := builder.New(st, bOpts)
 		bres, err := b.BuildGraph(ctx, g)
 		if err != nil {
@@ -154,7 +174,20 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			return rep, err
 		}
 
+		// Materialize busybox FIRST so full GNU utilities (coreutils, gawk, bash, make)
+		// overwrite applet symlinks while busybox fills remaining POSIX build utilities.
+		matOrder := make([]string, 0, len(bres.Order))
+		var nonBusybox []string
 		for _, id := range bres.Order {
+			if bres.Nodes[id].Package == "busybox" {
+				matOrder = append(matOrder, id)
+			} else {
+				nonBusybox = append(nonBusybox, id)
+			}
+		}
+		matOrder = append(matOrder, nonBusybox...)
+
+		for _, id := range matOrder {
 			nr := bres.Nodes[id]
 			if nr.Kind == "source" {
 				continue
@@ -189,11 +222,13 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 				Outputs:   nr.Outputs,
 				Manifests: mfs,
 			}
+			logf("  %s built %s:%s out=%s", stg, nr.Package, nr.Version, nr.Outputs["out"])
 		}
 
 		stageResults[stg] = sr
 		rep.Stages = append(rep.Stages, sr)
 		prevUsrDir = nextUsrDir
+		logf("finished %s in %s (%d packages)", stg, time.Since(stageStart).Round(time.Second), len(sr.Packages))
 	}
 
 	if maxStage == Stage3Verify {
@@ -307,4 +342,69 @@ func copyOverlayDir(src, dst string) error {
 		}
 		return nil
 	})
+}
+
+func seedSourcesOnly(srcStore, dstStore *store.Store) error {
+	srcDir := filepath.Join(srcStore.Root, "src")
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dstSrcDir := filepath.Join(dstStore.Root, "src")
+	if err := os.MkdirAll(dstSrcDir, 0o755); err != nil {
+		return err
+	}
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		sp := filepath.Join(srcDir, de.Name())
+		dp := filepath.Join(dstSrcDir, de.Name())
+		if _, err := os.Stat(dp); err == nil {
+			continue
+		}
+		raw, err := os.ReadFile(sp)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(dp, raw, 0o644); err != nil {
+			return err
+		}
+	}
+	// Hardlink/copy objects/ referenced by src/ manifests only.
+	srcManifests, err := filepath.Glob(filepath.Join(srcDir, "*.manifest"))
+	if err != nil {
+		return err
+	}
+	for _, mp := range srcManifests {
+		m, err := store.ReadManifest(mp)
+		if err != nil {
+			continue
+		}
+		for _, e := range m.Entries {
+			if e.Type != "reg" || e.SHA256 == "" || dstStore.HasBlob(e.SHA256) {
+				continue
+			}
+			srcObj := srcStore.ObjectPath(e.SHA256)
+			dstObj := dstStore.ObjectPath(e.SHA256)
+			if err := os.MkdirAll(filepath.Dir(dstObj), 0o755); err != nil {
+				return err
+			}
+			if err := os.Link(srcObj, dstObj); err != nil {
+				f, oerr := os.Open(srcObj)
+				if oerr != nil {
+					return oerr
+				}
+				_, _, perr := dstStore.PutBlob(f)
+				_ = f.Close()
+				if perr != nil {
+					return perr
+				}
+			}
+		}
+	}
+	return nil
 }

@@ -484,13 +484,14 @@ func cmdBuild(ctx context.Context, args []string) error {
 	keysFile := fs.String("keys", "", "path to keys.star trust policy (required with --cache)")
 	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr (Stage-0 / dev mode)")
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
+	extraUsr := fs.String("extra-usr", "", "optional prebuilt /usr dir overlaid underneath dep outputs (pure native builds)")
 	asJSON := fs.Bool("json", false, "print build result as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	refs := fs.Args()
 	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--cache URL --keys keys.star] [--host-toolchain] [--host-pkgs LIST] [--json] <ref>...")
+		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.star] [--cache URL --keys keys.star] [--host-toolchain] [--host-pkgs LIST] [--extra-usr DIR] [--json] <ref>...")
 	}
 
 	var remote *cache.Client
@@ -518,6 +519,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 	b := builder.New(st, builder.Options{
 		AllowHostUsr:     *hostToolchain,
 		HostProvidedPkgs: parseHostPkgs(*hostToolchain, *hostPkgs),
+		ExtraUsrDir:      *extraUsr,
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
 	})

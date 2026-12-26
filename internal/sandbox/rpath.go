@@ -84,7 +84,7 @@ func buildCCWrapper(realBin, flags string) string {
 	b.WriteString(`link=1
 for arg in "$@"; do
   case "$arg" in
-    -c|-S|-E|-M|-MM|-static|--version|-v|-dumpversion|-dumpmachine|-print-*)
+    -c|-S|-E|-M|-MM|-static|-r|-Wl,-r|-Wl,-relocatable|-nostdlib|-###|--help|--version|-v|-dumpversion|-dumpmachine|-print-*)
       link=0
       break
       ;;
@@ -108,7 +108,7 @@ func buildLDWrapper(realBin, flags string) string {
 	}
 	b.WriteString(`for arg in "$@"; do
   case "$arg" in
-    --version|-v|-V)
+    -r|-i|--relocatable|--help|--version|-v|-V)
       exec "$REAL" "$@"
       ;;
   esac
@@ -142,7 +142,7 @@ func isLinkerSymlink(name string, isSymlink bool) bool {
 // Returns the container-visible libDir (e.g. "/usr/lib/bomtree/libmath-a1b2c3d4e5f6")
 // or "" if the package installs no shared libraries.
 func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (string, error) {
-	if pkgName == "glibc" {
+	if pkgName == "glibc" || pkgName == "gcc" {
 		if hasDevOutput {
 			if err := moveDevArtifacts(outDir, devDir, "/usr/lib"); err != nil {
 				return "", err

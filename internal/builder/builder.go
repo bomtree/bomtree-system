@@ -242,12 +242,17 @@ func (b *Builder) buildBinaryNode(
 	seenLibDirs := make(map[string]bool)
 	seenDeps := make(map[string]bool)
 
-	stageDep := func(depID string, collectLibDir bool) error {
+	var stageDep func(depID string, collectLibDir bool) error
+	visitedRuntime := make(map[string]bool)
+	stageDep = func(depID string, collectLibDir bool) error {
 		depRes, ok := results[depID]
 		if !ok {
 			return fmt.Errorf("missing built dependency %q", depID)
 		}
 		if depRes.Status == StatusHostProvided {
+			return nil
+		}
+		if b.Opts.AllowHostUsr && b.Opts.HostProvidedPkgs[depRes.Package] {
 			return nil
 		}
 		for _, split := range []string{"out", "dev"} {
@@ -284,6 +289,19 @@ func (b *Builder) buildBinaryNode(
 			}
 			_ = os.RemoveAll(depStageRoot)
 		}
+		// Recursively stage transitive runtime_deps so build tools and shared libraries
+		// can locate relocated /usr/lib/bomtree/<dep>-<hash> libraries without adding
+		// indirect libDirs to this package's own DT_RUNPATH.
+		if !visitedRuntime[depID] {
+			visitedRuntime[depID] = true
+			if depNode, ok := g.Nodes[depID]; ok {
+				for _, rdep := range depNode.RuntimeDeps {
+					if err := stageDep(rdep, false); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		return nil
 	}
 
@@ -298,10 +316,14 @@ func (b *Builder) buildBinaryNode(
 		}
 	}
 
-	// Stage proactive RPATH compiler/linker wrappers.
-	wrappersUsr := filepath.Join(stageDir, "wrappers_usr")
-	if err := sandbox.GenerateWrappers(filepath.Join(wrappersUsr, "lib", "bomtree-wrappers", "bin"), libDirs, ""); err != nil {
-		return nil, fmt.Errorf("generating RPATH wrappers: %w", err)
+	// Stage proactive RPATH compiler/linker wrappers (skip for glibc itself so
+	// ld-linux-*.so.* never carries DT_RUNPATH, which trips ld.so's self-check assertion).
+	wrappersUsr := ""
+	if node.Package != "glibc" {
+		wrappersUsr = filepath.Join(stageDir, "wrappers_usr")
+		if err := sandbox.GenerateWrappers(filepath.Join(wrappersUsr, "lib", "bomtree-wrappers", "bin"), libDirs, ""); err != nil {
+			return nil, fmt.Errorf("generating RPATH wrappers: %w", err)
+		}
 	}
 
 	// Stage /src/main.

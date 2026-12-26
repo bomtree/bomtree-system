@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -413,6 +414,10 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	}
 
 	if *runFull {
+		var prog *os.File
+		if !*asJSON {
+			prog = os.Stderr
+		}
 		rep, err := bootstrap.RunGraph(ctx, bootstrap.GraphOptions{
 			StoreDir:   *storeDir,
 			WorkDir:    *workDir,
@@ -424,6 +429,7 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 			SigningKey: signer,
 			BuilderID:  *builderID,
 			KeyID:      *keyID,
+			Progress:   prog,
 		})
 		if *asJSON {
 			_ = printJSON(rep)

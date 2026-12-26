@@ -360,3 +360,76 @@ func TestHostProvidedSkipsNonRootOnly(t *testing.T) {
 	}
 }
 
+func TestTransitiveRuntimeDepStagingForBuildTool(t *testing.T) {
+	tarData, tarHash := makeTarGz(t, map[string]string{
+		"util.c": "int util_val(void) { return 7; }\n",
+		"main.c": "#include <stdio.h>\nextern int util_val(void);\nint main(void){ printf(\"%d\\n\", util_val()); return 0; }\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
+
+	// libmyutil -> relocated /usr/lib/bomtree/libmyutil-<hash> (avoid glibc's libutil.so)
+	libNode := &eval.Node{
+		ID:         "libmyutil",
+		Kind:       "binary",
+		Package:    "libmyutil",
+		Version:    "1.0",
+		TargetArch: "x86_64",
+		Outputs:    []string{"out", "dev"},
+		Source:     eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/s.tar.gz", Hash: tarHash},
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/lib"
+gcc -shared -fPIC -Wl,-soname,libmyutil.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libmyutil.so.1" util.c
+ln -s libmyutil.so.1 "$OUT/out/usr/lib/libmyutil.so"
+`,
+		InputHash: "sha256:" + strings.Repeat("a", 64),
+	}
+	// tool runtime-depends on libmyutil
+	toolNode := &eval.Node{
+		ID:          "mytool",
+		Kind:        "binary",
+		Package:     "mytool",
+		Version:     "1.0",
+		TargetArch:  "x86_64",
+		Outputs:     []string{"out"},
+		RuntimeDeps: []string{"libmyutil"},
+		Source:      eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/s.tar.gz", Hash: tarHash},
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/bin"
+gcc -c main.c -o main.o
+gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/mytool" -lmyutil
+`,
+		InputHash: "sha256:" + strings.Repeat("b", 64),
+	}
+	// consumer build-depends on mytool (NOT libmyutil directly!) and invokes mytool
+	appNode := &eval.Node{
+		ID:         "consumer",
+		Kind:       "binary",
+		Package:    "consumer",
+		Version:    "1.0",
+		TargetArch: "x86_64",
+		Outputs:    []string{"out"},
+		BuildDeps:  []string{"mytool"},
+		Source:     eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/s.tar.gz", Hash: tarHash},
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/share"
+/usr/bin/mytool > "$OUT/out/usr/share/result.txt"
+`,
+		InputHash: "sha256:" + strings.Repeat("c", 64),
+	}
+
+	b := New(store.New(t.TempDir()), Options{AllowHostUsr: true})
+	res, err := b.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"consumer"},
+		Nodes: map[string]*eval.Node{"libmyutil": libNode, "mytool": toolNode, "consumer": appNode},
+	})
+	if err != nil {
+		t.Fatalf("BuildGraph transitive build tool dep: %v", err)
+	}
+	if res.Nodes["consumer"].Status != StatusBuilt {
+		t.Fatalf("expected consumer built, got %s", res.Nodes["consumer"].Status)
+	}
+}
+

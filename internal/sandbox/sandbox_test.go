@@ -237,3 +237,64 @@ gcc main.o -o "$OUT/out/usr/bin/greeter" -lgreet
 		t.Fatalf("greeter stdout = %q, want greet=42", res.Stdout)
 	}
 }
+
+func TestWrappersRelocatableAndGCCSharedLibs(t *testing.T) {
+	wrapDir := t.TempDir()
+	if err := GenerateWrappers(wrapDir, []string{"/usr/lib/bomtree/zlib-123456789abc"}, ""); err != nil {
+		t.Fatalf("GenerateWrappers: %v", err)
+	}
+	ccBytes, err := os.ReadFile(filepath.Join(wrapDir, "gcc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"-r", "-Wl,-r", "-Wl,-relocatable", "-nostdlib"} {
+		if !strings.Contains(string(ccBytes), flag) {
+			t.Fatalf("gcc wrapper missing skip flag %q:\n%s", flag, ccBytes)
+		}
+	}
+	ldBytes, err := os.ReadFile(filepath.Join(wrapDir, "ld"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"-r", "-i", "--relocatable"} {
+		if !strings.Contains(string(ldBytes), flag) {
+			t.Fatalf("ld wrapper missing skip flag %q:\n%s", flag, ldBytes)
+		}
+	}
+
+	// Verify RelocateSharedLibs keeps gcc runtime shared libs in /usr/lib while moving .a/.h to dev.
+	outDir := t.TempDir()
+	devDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(outDir, "usr/lib"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outDir, "usr/include"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "usr/lib/libgcc_s.so.1"), []byte("so"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "usr/lib/libstdc++.a"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "usr/include/cxx.h"), []byte("h"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	libDir, err := RelocateSharedLibs(outDir, devDir, "gcc", true)
+	if err != nil {
+		t.Fatalf("RelocateSharedLibs(gcc): %v", err)
+	}
+	if libDir != "" {
+		t.Fatalf("expected empty libDir for gcc, got %q", libDir)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "usr/lib/libgcc_s.so.1")); err != nil {
+		t.Fatalf("expected libgcc_s.so.1 to remain in usr/lib: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(devDir, "usr/lib/libstdc++.a")); err != nil {
+		t.Fatalf("expected libstdc++.a moved to dev: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(devDir, "usr/include/cxx.h")); err != nil {
+		t.Fatalf("expected cxx.h moved to dev: %v", err)
+	}
+}
