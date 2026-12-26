@@ -662,3 +662,132 @@ func TestPackageHomepage(t *testing.T) {
 		}
 	}
 }
+
+func TestPackageTestCmd(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{
+		"REPO.bt": `name = "bomtree"
+`,
+		"pkgs/t/tool/BUILD.bt": `
+package(
+    name = "tool",
+    version = "1.2.3",
+    kind = "binary",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.com/tool-1.2.3.tar.gz",
+        hash = "sha256:0123456789abcdef0123456789abcdef",
+    ),
+    build_cmd = "true",
+)
+`,
+		"pkgs/s/strtool/BUILD.bt": `
+package(
+    name = "strtool",
+    version = "1.2.3",
+    kind = "binary",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.com/tool-1.2.3.tar.gz",
+        hash = "sha256:0123456789abcdef0123456789abcdef",
+    ),
+    build_cmd = "true",
+    test_cmd = 'strtool --version | grep -qx "strtool 1.2.3"',
+)
+`,
+		"pkgs/l/lamtool/BUILD.bt": `
+package(
+    name = "lamtool",
+    version = "2.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.com/tool-2.0.0.tar.gz",
+        hash = "sha256:0123456789abcdef0123456789abcdef",
+    ),
+    build_cmd = "true",
+    test_cmd = lambda ctx: "{n} --version | grep -qx \"{n} {v} {arch}\"".format(
+        n = ctx.name,
+        v = ctx.version,
+        arch = ctx.target.arch,
+    ),
+)
+`,
+	}
+	repoDir, sha1 := commitRepo(t, files, "")
+
+	// Commit 2 adds test_cmd to `tool` — must change InputHash relative to sha1.
+	updated := strings.Replace(files["pkgs/t/tool/BUILD.bt"],
+		`build_cmd = "true",`,
+		"build_cmd = \"true\",\n    test_cmd = \"tool --version\",",
+		1)
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/t/tool/BUILD.bt"), []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("add", ".")
+	run("commit", "-m", "add test_cmd")
+	sha2 := run("rev-parse", "HEAD")
+
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": "file://" + filepath.ToSlash(repoDir)})
+	host, _ := ParseArch("x86_64")
+
+	evalOne := func(refStr string) *Node {
+		t.Helper()
+		ev := NewEvaluator(mgr, host, host, nil, nil)
+		g, err := ev.EvalRefs(ctx, []string{refStr})
+		if err != nil {
+			t.Fatalf("eval %s: %v", refStr, err)
+		}
+		return g.Nodes[g.Roots[0]]
+	}
+
+	nBase := evalOne("bomtree@" + sha1 + "#tool")
+	if nBase.TestCmd != "" {
+		t.Fatalf("expected empty TestCmd, got %q", nBase.TestCmd)
+	}
+	// Verify omitempty preserves hash identical to Node with no test_cmd field.
+	nBaseCopy := *nBase
+	nBaseCopy.InputHash = ""
+	if err := nBaseCopy.ComputeInputHash(nil); err != nil {
+		t.Fatal(err)
+	}
+	if nBaseCopy.InputHash != nBase.InputHash {
+		t.Fatalf("InputHash mismatch: got %s want %s", nBaseCopy.InputHash, nBase.InputHash)
+	}
+
+	nWithTest := evalOne("bomtree@" + sha2 + "#tool")
+	if nWithTest.TestCmd != "tool --version" {
+		t.Fatalf("expected TestCmd 'tool --version', got %q", nWithTest.TestCmd)
+	}
+	if nWithTest.InputHash == nBase.InputHash {
+		t.Fatalf("adding test_cmd must change InputHash (%s)", nBase.InputHash)
+	}
+
+	nStr := evalOne("bomtree@" + sha1 + "#strtool")
+	if nStr.TestCmd != `strtool --version | grep -qx "strtool 1.2.3"` {
+		t.Fatalf("unexpected strtool TestCmd: %q", nStr.TestCmd)
+	}
+
+	nLam := evalOne("bomtree@" + sha1 + "#lamtool")
+	if nLam.TestCmd != `lamtool --version | grep -qx "lamtool 2.0.0 x86_64"` {
+		t.Fatalf("unexpected lamtool TestCmd: %q", nLam.TestCmd)
+	}
+}

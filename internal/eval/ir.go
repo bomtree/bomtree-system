@@ -54,6 +54,7 @@ type Node struct {
 	RuntimeDeps    []string          `json:"runtime_deps,omitempty"`
 	SourceDeps     []string          `json:"source_deps,omitempty"`
 	BuildCmd       string            `json:"build_cmd,omitempty"`
+	TestCmd        string            `json:"test_cmd,omitempty"`
 	Env            map[string]string `json:"env,omitempty"`
 	OverriddenFrom string            `json:"overridden_from,omitempty"`
 	InputHash      string            `json:"input_hash"`
@@ -135,6 +136,7 @@ func (n *Node) ComputeInputHash(nodes map[string]*Node) error {
 		RuntimeDeps []string          `json:"runtime_deps,omitempty"`
 		SourceDeps  []string          `json:"source_deps,omitempty"`
 		BuildCmd    string            `json:"build_cmd,omitempty"`
+		TestCmd     string            `json:"test_cmd,omitempty"`
 		Env         map[string]string `json:"env,omitempty"`
 	}{
 		Kind:        n.Kind,
@@ -151,6 +153,7 @@ func (n *Node) ComputeInputHash(nodes map[string]*Node) error {
 		RuntimeDeps: runtimeHashes,
 		SourceDeps:  sourceHashes,
 		BuildCmd:    n.BuildCmd,
+		TestCmd:     n.TestCmd,
 		Env:         n.Env,
 	}
 

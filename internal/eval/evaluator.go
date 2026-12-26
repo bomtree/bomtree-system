@@ -37,6 +37,7 @@ type PackageDef struct {
 	RuntimeDeps starlark.Value
 	SourceDeps  starlark.Value
 	BuildCmd    starlark.Value
+	TestCmd     starlark.Value
 	Env         starlark.Value
 }
 
@@ -293,6 +294,10 @@ func (e *Evaluator) resolveTarget(
 	if err != nil {
 		return "", err
 	}
+	testCmd, err := evalStringValue(thread, evalCtx, def.TestCmd, def.Name, "test_cmd")
+	if err != nil {
+		return "", err
+	}
 	envMap, err := evalStringDict(thread, evalCtx, def.Env, def.Name, "env")
 	if err != nil {
 		return "", err
@@ -340,6 +345,7 @@ func (e *Evaluator) resolveTarget(
 		RuntimeDeps: runtimeDeps,
 		SourceDeps:  sourceDeps,
 		BuildCmd:    buildCmd,
+		TestCmd:     testCmd,
 		Env:         envMap,
 	}
 	if err := node.ComputeInputHash(e.resolved); err != nil {
@@ -467,6 +473,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			runtimeDeps starlark.Value = starlark.None
 			sourceDepsV starlark.Value = starlark.None
 			buildCmdV   starlark.Value = starlark.String("")
+			testCmdV    starlark.Value = starlark.String("")
 			envV        starlark.Value = starlark.None
 		)
 		if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
@@ -485,6 +492,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"runtime_deps?", &runtimeDeps,
 			"source_deps?", &sourceDepsV,
 			"build_cmd?", &buildCmdV,
+			"test_cmd?", &testCmdV,
 			"env?", &envV,
 		); err != nil {
 			return nil, err
@@ -542,6 +550,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			RuntimeDeps: runtimeDeps,
 			SourceDeps:  sourceDepsV,
 			BuildCmd:    buildCmdV,
+			TestCmd:     testCmdV,
 			Env:         envV,
 		})
 		return starlark.None, nil

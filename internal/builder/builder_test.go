@@ -433,3 +433,108 @@ mkdir -p "$OUT/out/usr/share"
 	}
 }
 
+func TestPostBuildTestCmdPassAndFail(t *testing.T) {
+	tarData, tarHash := makeTarGz(t, map[string]string{
+		"lib.c":  "int answer(void) { return 42; }\n",
+		"main.c": "#include <stdio.h>\nextern int answer(void);\nint main(void){ printf(\"mytool 1.2.3 %d\\n\", answer()); return 0; }\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
+
+	makeLib := func(id, ih string) *eval.Node {
+		return &eval.Node{
+			ID:         id,
+			Kind:       "binary",
+			Package:    "libtestver",
+			Version:    "1.0",
+			HostOS:     "linux",
+			HostArch:   "x86_64",
+			TargetOS:   "linux",
+			TargetArch: "x86_64",
+			Outputs:    []string{"out", "dev"},
+			Source:     eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/s.tar.gz", Hash: tarHash},
+			BuildCmd: `
+mkdir -p "$OUT/out/usr/lib"
+gcc -shared -fPIC -Wl,-soname,libtestver.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libtestver.so.1" lib.c
+ln -s libtestver.so.1 "$OUT/out/usr/lib/libtestver.so"
+`,
+			InputHash: ih,
+		}
+	}
+
+	makeTool := func(id, ih, testCmd string) *eval.Node {
+		return &eval.Node{
+			ID:          id,
+			Kind:        "binary",
+			Package:     "mytool",
+			Version:     "1.2.3",
+			HostOS:      "linux",
+			HostArch:    "x86_64",
+			TargetOS:    "linux",
+			TargetArch:  "x86_64",
+			Outputs:     []string{"out"},
+			RuntimeDeps: []string{"libtestver"},
+			Source:      eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/s.tar.gz", Hash: tarHash},
+			BuildCmd: `
+mkdir -p "$OUT/out/usr/bin"
+gcc -c main.c -o main.o
+gcc main.o -Wl,--build-id=none -o "$OUT/out/usr/bin/mytool" -ltestver
+`,
+			TestCmd:   testCmd,
+			InputHash: ih,
+		}
+	}
+
+	// 1. Passing test_cmd (verifies binary runs against relocated shared lib AND PKG_NAME/PKG_VERSION env vars).
+	st1 := store.New(t.TempDir())
+	b1 := New(st1, Options{AllowHostUsr: true})
+	passHash := "sha256:" + strings.Repeat("1", 64)
+	libPass := makeLib("libtestver", "sha256:"+strings.Repeat("0", 64))
+	toolPass := makeTool("mytool-pass", passHash, `test "$PKG_NAME" = "mytool" && test "$PKG_VERSION" = "1.2.3" && /usr/bin/mytool | grep -qx "mytool 1.2.3 42"`)
+	res, err := b1.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"mytool-pass"},
+		Nodes: map[string]*eval.Node{"libtestver": libPass, "mytool-pass": toolPass},
+	})
+	if err != nil {
+		t.Fatalf("expected passing test_cmd build to succeed: %v", err)
+	}
+	if res.Nodes["mytool-pass"].Status != StatusBuilt {
+		t.Fatalf("expected StatusBuilt, got %s", res.Nodes["mytool-pass"].Status)
+	}
+	if _, err := st1.ReadRealisation(passHash); err != nil {
+		t.Fatalf("expected realisation to be written on pass: %v", err)
+	}
+
+	// 2. Failing test_cmd aborts build and does NOT commit a realisation to the store.
+	st2 := store.New(t.TempDir())
+	b2 := New(st2, Options{AllowHostUsr: true})
+	failHash := "sha256:" + strings.Repeat("2", 64)
+	libFail := makeLib("libtestver", "sha256:"+strings.Repeat("0", 64))
+	toolFail := makeTool("mytool-fail", failHash, `/usr/bin/mytool | grep -qx "mytool 9.9.9 42"`)
+	_, err = b2.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"mytool-fail"},
+		Nodes: map[string]*eval.Node{"libtestver": libFail, "mytool-fail": toolFail},
+	})
+	if err == nil || !strings.Contains(err.Error(), "post-build test failed") {
+		t.Fatalf("expected post-build test failed error, got: %v", err)
+	}
+	if _, rErr := st2.ReadRealisation(failHash); rErr == nil {
+		t.Fatalf("expected NO realisation to be written when test_cmd fails")
+	}
+
+	// 3. SkipTests: true skips the failing test_cmd and succeeds.
+	b3 := New(st2, Options{AllowHostUsr: true, SkipTests: true})
+	res3, err := b3.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"mytool-fail"},
+		Nodes: map[string]*eval.Node{"libtestver": libFail, "mytool-fail": toolFail},
+	})
+	if err != nil {
+		t.Fatalf("expected SkipTests=true to succeed: %v", err)
+	}
+	if res3.Nodes["mytool-fail"].Status != StatusBuilt {
+		t.Fatalf("expected StatusBuilt with SkipTests=true, got %s", res3.Nodes["mytool-fail"].Status)
+	}
+}
+

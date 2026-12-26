@@ -25,6 +25,7 @@ type Options struct {
 	HostProvidedPkgs map[string]bool // non-root packages satisfied by host /usr when AllowHostUsr is true
 	ExtraUsrDir      string          // optional prebuilt /usr dir overlaid underneath dep outputs (e.g. bootstrap Stage N-1)
 	DisableSeccomp   bool
+	SkipTests        bool // skip running package test_cmd after build
 	BuilderID        string
 	KeyID            string
 	SigningKey       *store.Signer
@@ -447,6 +448,10 @@ func (b *Builder) buildBinaryNode(
 		return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
 	}
 
+	if err := b.runPostBuildTest(ctx, g, node, results, stageDir, extraUsr, outRoot); err != nil {
+		return nil, err
+	}
+
 	// Ingest each declared output split and write content-addressed manifests.
 	outputMap := make(map[string]string, len(outputs))
 	for _, split := range outputs {
@@ -521,6 +526,116 @@ func (b *Builder) buildBinaryNode(
 		LibDir:             libDir,
 		Outputs:            outputMap,
 	}, nil
+}
+
+func (b *Builder) runPostBuildTest(
+	ctx context.Context,
+	g *eval.Graph,
+	node *eval.Node,
+	results map[string]*NodeResult,
+	stageDir, extraUsr, outRoot string,
+) error {
+	if strings.TrimSpace(node.TestCmd) == "" || b.Opts.SkipTests {
+		return nil
+	}
+	if node.HostOS != "" && node.TargetOS != "" && (node.HostOS != node.TargetOS || node.HostArch != node.TargetArch) {
+		fmt.Fprintf(os.Stderr, "[test] skipping test_cmd for %s:%s (cross-compiling %s/%s -> %s/%s)\n",
+			node.Package, node.Version, node.HostOS, node.HostArch, node.TargetOS, node.TargetArch)
+		return nil
+	}
+
+	testUsr := filepath.Join(stageDir, "test_usr")
+	if err := os.MkdirAll(testUsr, 0o755); err != nil {
+		return err
+	}
+	if extraUsr != "" {
+		if err := mergeCopyDir(extraUsr, testUsr); err != nil {
+			return fmt.Errorf("post-build test: staging ExtraUsrDir %s: %w", extraUsr, err)
+		}
+	}
+
+	visited := make(map[string]bool)
+	var stageRuntime func(depID string) error
+	stageRuntime = func(depID string) error {
+		if visited[depID] {
+			return nil
+		}
+		visited[depID] = true
+		depRes, ok := results[depID]
+		if !ok {
+			return fmt.Errorf("post-build test: missing runtime dependency %q", depID)
+		}
+		if depRes.Status == StatusHostProvided {
+			return nil
+		}
+		if b.Opts.AllowHostUsr && b.Opts.HostProvidedPkgs[depRes.Package] {
+			return nil
+		}
+		outHash, has := depRes.Outputs["out"]
+		if has {
+			m, err := b.Store.ReadPkgManifestByHash(outHash, "out")
+			if err != nil {
+				return fmt.Errorf("post-build test: reading out manifest for %s: %w", depID, err)
+			}
+			depStageRoot := filepath.Join(stageDir, "test_dep_root")
+			_ = os.RemoveAll(depStageRoot)
+			if err := os.MkdirAll(depStageRoot, 0o755); err != nil {
+				return err
+			}
+			if err := b.Store.MaterializeManifest(m, depStageRoot); err != nil {
+				return fmt.Errorf("post-build test: materializing %s:%s (out): %w", m.Package, m.Version, err)
+			}
+			depUsr := filepath.Join(depStageRoot, "usr")
+			if info, err := os.Stat(depUsr); err == nil && info.IsDir() {
+				if err := mergeCopyDir(depUsr, testUsr); err != nil {
+					return fmt.Errorf("post-build test: staging %s:%s: %w", m.Package, m.Version, err)
+				}
+			}
+			_ = os.RemoveAll(depStageRoot)
+		}
+		if depNode, ok := g.Nodes[depID]; ok {
+			for _, rdep := range depNode.RuntimeDeps {
+				if err := stageRuntime(rdep); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for _, depID := range node.RuntimeDeps {
+		if err := stageRuntime(depID); err != nil {
+			return err
+		}
+	}
+
+	builtUsr := filepath.Join(outRoot, "out", "usr")
+	if info, err := os.Stat(builtUsr); err == nil && info.IsDir() {
+		if err := mergeCopyDir(builtUsr, testUsr); err != nil {
+			return fmt.Errorf("post-build test: staging built output for %s:%s: %w", node.Package, node.Version, err)
+		}
+	}
+
+	res, err := sandbox.Run(ctx, sandbox.Config{
+		WorkDir:        filepath.Join(stageDir, "test_work"),
+		UsrDir:         testUsr,
+		AllowHostUsr:   b.Opts.AllowHostUsr,
+		DisableSeccomp: b.Opts.DisableSeccomp,
+		OutDir:         filepath.Join(stageDir, "test_out"),
+		BuildCmd:       node.TestCmd,
+		Env: map[string]string{
+			"PKG_NAME":    node.Package,
+			"PKG_VERSION": node.Version,
+		},
+		Package: node.Package,
+		Version: node.Version,
+	})
+	if err != nil {
+		if res != nil && strings.TrimSpace(res.Stderr) == "" && strings.TrimSpace(res.Stdout) != "" {
+			return fmt.Errorf("post-build test failed: %w\n%s", err, strings.TrimSpace(res.Stdout))
+		}
+		return fmt.Errorf("post-build test failed: %w", err)
+	}
+	return nil
 }
 
 func (b *Builder) signIfConfigured(r *store.Realisation) error {
@@ -686,6 +801,7 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 		RuntimeDeps []map[string]string `json:"runtime_deps,omitempty"`
 		SourceDeps  []map[string]string `json:"source_deps,omitempty"`
 		BuildCmd    string              `json:"build_cmd,omitempty"`
+		TestCmd     string              `json:"test_cmd,omitempty"`
 		Env         map[string]string   `json:"env,omitempty"`
 	}{
 		Package:     node.Package,
@@ -699,6 +815,7 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 		RuntimeDeps: rDeps,
 		SourceDeps:  sDeps,
 		BuildCmd:    node.BuildCmd,
+		TestCmd:     node.TestCmd,
 		Env:         node.Env,
 	}
 	raw, err := json.Marshal(payload)
@@ -781,6 +898,9 @@ func mergeCopyDir(src, dst string) error {
 			if err != nil {
 				return err
 			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
 			_ = os.Remove(target)
 			return os.Symlink(lnk, target)
 		case linfo.IsDir():
@@ -797,6 +917,7 @@ func mergeCopyDir(src, dst string) error {
 			if linfo.Mode().Perm()&0o111 != 0 {
 				perm = 0o755
 			}
+			_ = os.Remove(target)
 			return os.WriteFile(target, data, perm)
 		}
 		return nil
