@@ -444,7 +444,11 @@ func (b *Builder) buildBinaryNode(
 			return nil, fmt.Errorf("moving dSYM bundles to debug split: %w", err)
 		}
 	}
-	if err := sandbox.FinalizePlatformArtifacts(filepath.Join(outRoot, "out"), node.Package, node.Version, libDirs); err != nil {
+	finalizeLibDirs := libDirs
+	if libDir != "" {
+		finalizeLibDirs = append(append([]string(nil), libDirs...), libDir)
+	}
+	if err := sandbox.FinalizePlatformArtifacts(filepath.Join(outRoot, "out"), node.Package, node.Version, finalizeLibDirs); err != nil {
 		return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
 	}
 

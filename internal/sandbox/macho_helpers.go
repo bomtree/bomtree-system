@@ -75,11 +75,42 @@ func darwinDylibRPathForDep(depDir string) string {
 	return depDir
 }
 
+// darwinSelfDylibRPath returns "@loader_path" when a relocated dylib references its own
+// usr/lib/bomtree/<pkg>-<hash>/ directory, or "@loader_path/../<dep>" for sibling deps.
+func darwinSelfDylibRPath(machoPath, depDir string) string {
+	mSlash := filepath.ToSlash(machoPath)
+	dSlash := filepath.ToSlash(depDir)
+	mIdx := strings.Index(mSlash, bomtreeLibMarker)
+	dIdx := strings.Index(dSlash, bomtreeLibMarker)
+	if mIdx >= 0 && dIdx >= 0 {
+		mSub := path.Dir(mSlash[mIdx+len(bomtreeLibMarker):])
+		dSub := strings.Trim(dSlash[dIdx+len(bomtreeLibMarker):], "/")
+		if mSub != "" && mSub == dSub {
+			return "@loader_path"
+		}
+	}
+	return darwinDylibRPathForDep(depDir)
+}
+
+func darwinRealCompilerTool(tool string) string {
+	switch tool {
+	case "gcc":
+		return "clang"
+	case "g++":
+		return "clang++"
+	default:
+		return tool
+	}
+}
+
 // buildDarwinWrapperFlags formats compiler and ld64 linker flags for macOS.
-// It never emits GNU-only flags such as --enable-new-dtags.
+// It always includes -headerpad_max_install_names so install_name_tool can rewrite
+// load commands and add @loader_path rpaths, and never emits GNU-only flags such as
+// --enable-new-dtags.
 func buildDarwinWrapperFlags(libDirs []string) (ccFlags, ldFlags string) {
 	unique := dedupLibDirs(libDirs)
-	var cc, ld []string
+	cc := []string{"-Wl,-headerpad_max_install_names"}
+	ld := []string{"-headerpad_max_install_names"}
 	for _, d := range unique {
 		qDir := shellQuote(d)
 		rp := shellQuote(darwinRPathForLibDir(d))
@@ -92,7 +123,7 @@ func buildDarwinWrapperFlags(libDirs []string) (ccFlags, ldFlags string) {
 func buildDarwinCCWrapper(tool, flags string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
-	fmt.Fprintf(&b, "REAL=\"$(/usr/bin/xcrun -f %s)\"\n", shellQuote(tool))
+	fmt.Fprintf(&b, "REAL=\"$(/usr/bin/xcrun -f %s)\"\n", shellQuote(darwinRealCompilerTool(tool)))
 	if flags == "" {
 		b.WriteString("exec \"$REAL\" \"$@\"\n")
 		return b.String()
@@ -189,20 +220,50 @@ func MoveDSYMs(outDir, debugDir string) error {
 	return nil
 }
 
+// collectRelocatedDylibNames returns the basenames of all *.dylib entries (files and
+// symlinks) placed under outDir/usr/lib/bomtree/*/.
+func collectRelocatedDylibNames(outDir string) map[string]bool {
+	root := filepath.Join(outDir, "usr", "lib", "bomtree")
+	pkgs, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	names := make(map[string]bool)
+	for _, pkg := range pkgs {
+		if !pkg.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(root, pkg.Name()))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".dylib") {
+				names[e.Name()] = true
+			}
+		}
+	}
+	return names
+}
+
 // rewriteLoadDylibTarget converts an absolute load path referencing a Bomtree relocated
-// library (or a build-time outDir path) to @rpath/<basename>. Returns ("", false) if
-// the load path should be left untouched (e.g. /usr/lib/libSystem.B.dylib or /System/...).
-func rewriteLoadDylibTarget(loadPath, outDir string) (string, bool) {
+// library, a build-time outDir path, or a self-shipped relocated dylib (e.g. /usr/lib/libavcodec.61.dylib)
+// to @rpath/<basename>. Returns ("", false) if the load path should be left untouched
+// (e.g. /usr/lib/libSystem.B.dylib or /System/...).
+func rewriteLoadDylibTarget(loadPath, outDir string, relocatedNames map[string]bool) (string, bool) {
 	if strings.HasPrefix(loadPath, "@rpath/") || strings.HasPrefix(loadPath, "@loader_path/") || strings.HasPrefix(loadPath, "@executable_path/") {
 		return "", false
 	}
 	slash := filepath.ToSlash(loadPath)
 	outSlash := strings.TrimRight(filepath.ToSlash(outDir), "/")
-	if strings.Contains(slash, bomtreeLibMarker) || (outSlash != "" && strings.HasPrefix(slash, outSlash+"/")) {
-		base := path.Base(slash)
-		if strings.HasSuffix(base, ".dylib") {
-			return "@rpath/" + base, true
-		}
+	base := path.Base(slash)
+	if !strings.HasSuffix(base, ".dylib") {
+		return "", false
+	}
+	if strings.Contains(slash, bomtreeLibMarker) ||
+		(outSlash != "" && strings.HasPrefix(slash, outSlash+"/")) ||
+		relocatedNames[base] {
+		return "@rpath/" + base, true
 	}
 	return "", false
 }
