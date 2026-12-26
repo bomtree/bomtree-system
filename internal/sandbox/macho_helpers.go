@@ -129,14 +129,29 @@ func buildDarwinCCWrapper(tool, flags string) string {
 		return b.String()
 	}
 	b.WriteString(`link=1
+shared=0
+nostdlib=0
+nostartfiles=0
 for arg in "$@"; do
   case "$arg" in
-    -c|-S|-E|-M|-MM|-r|-Wl,-r|-nostdlib|-###|--help|--version|-v|-dumpversion|-dumpmachine|-print-*)
+    -c|-S|-E|-M|-MM|-r|-Wl,-r|-###|--help|--version|-v|-dumpversion|-dumpmachine|-print-*)
       link=0
       break
       ;;
+    -shared|-dynamiclib)
+      shared=1
+      ;;
+    -nostdlib)
+      nostdlib=1
+      ;;
+    -nostartfiles)
+      nostartfiles=1
+      ;;
   esac
 done
+if [ "$nostdlib" -eq 1 ] && { [ "$shared" -eq 0 ] || [ "$nostartfiles" -eq 1 ]; }; then
+  link=0
+fi
 if [ "$link" -eq 1 ]; then
 `)
 	fmt.Fprintf(&b, "  exec \"$REAL\" \"$@\" %s\n", flags)

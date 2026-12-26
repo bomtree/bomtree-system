@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -257,7 +258,7 @@ func TestWrappersRelocatableAndGCCSharedLibs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, flag := range []string{"-r", "-Wl,-r", "-Wl,-relocatable", "-nostdlib", "-L'/usr/lib/bomtree/zlib-123456789abc'", "-L/usr/lib"} {
+	for _, flag := range []string{"-r", "-Wl,-r", "-Wl,-relocatable", "-shared", "-nostdlib", "-nostartfiles", "-L'/usr/lib/bomtree/zlib-123456789abc'", "-L/usr/lib"} {
 		if !strings.Contains(string(ccBytes), flag) {
 			t.Fatalf("gcc wrapper missing flag %q:\n%s", flag, ccBytes)
 		}
@@ -456,4 +457,207 @@ func TestUsernsRestrictionHint(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedLibNostdlibLibtoolRunpath(t *testing.T) {
+	// First test wrapper script argument handling directly with a stub compiler.
+	t.Run("wrapper_flag_matrix", func(t *testing.T) {
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "stub")
+		if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		script := buildCCWrapper(stub, "-L'/usr/lib/bomtree/libgreet-abc' -Wl,--enable-new-dtags -Wl,-rpath,'/usr/lib/bomtree/libgreet-abc' -L/usr/lib -Wl,--enable-new-dtags -Wl,-rpath,/usr/lib")
+		wrap := filepath.Join(dir, "g++")
+		if err := os.WriteFile(wrap, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cases := []struct {
+			name string
+			args []string
+			want bool
+		}{
+			{name: "shared_nostdlib", args: []string{"-fPIC", "-shared", "-nostdlib", "wrap.o"}, want: true},
+			{name: "dynamiclib_nostdlib", args: []string{"-dynamiclib", "-nostdlib", "wrap.o"}, want: true},
+			{name: "bare_nostdlib", args: []string{"-nostdlib", "crt0.o"}, want: false},
+			{name: "shared_nostdlib_nostartfiles", args: []string{"-shared", "-nostdlib", "-nostartfiles", "ldso.o"}, want: false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out, err := exec.Command("/bin/sh", append([]string{wrap}, tc.args...)...).Output()
+				if err != nil {
+					t.Fatalf("wrapper failed: %v", err)
+				}
+				got := strings.Contains(string(out), "/usr/lib/bomtree/libgreet-abc")
+				if got != tc.want {
+					t.Fatalf("args=%v injected=%v, want %v; out:\n%s", tc.args, got, tc.want, out)
+				}
+			})
+		}
+	})
+
+	// End-to-end: g++ -fPIC -shared -nostdlib (GNU libtool pattern) preserves DT_RUNPATH
+	// and lets a consumer linked only against -lwrap resolve -lgreet transitively at runtime.
+	ctx := context.Background()
+
+	libSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(libSrc, "greet.h"), []byte("#ifdef __cplusplus\nextern \"C\" {\n#endif\nint greet_num(void);\n#ifdef __cplusplus\n}\n#endif\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libSrc, "greet.c"), []byte("#include \"greet.h\"\nint greet_num(void) { return 77; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libOut := t.TempDir()
+	res, err := Run(ctx, Config{
+		WorkDir:      t.TempDir(),
+		AllowHostUsr: true,
+		SrcMainDir:   libSrc,
+		OutDir:       libOut,
+		Package:      "libgreet",
+		Version:      "1.0",
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/lib" "$OUT/out/usr/include"
+gcc -shared -fPIC -Wl,-soname,libgreet.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libgreet.so.1" greet.c
+ln -s libgreet.so.1 "$OUT/out/usr/lib/libgreet.so"
+install -m 0644 greet.h "$OUT/out/usr/include/greet.h"
+`,
+	})
+	if err != nil {
+		t.Fatalf("building libgreet failed: %v\nstderr: %s", err, res.Stderr)
+	}
+	greetLibDir, err := RelocateSharedLibs(filepath.Join(libOut, "out"), filepath.Join(libOut, "dev"), "libgreet", true)
+	if err != nil {
+		t.Fatalf("RelocateSharedLibs(libgreet): %v", err)
+	}
+
+	greetStage := t.TempDir()
+	for _, dir := range []string{filepath.Join(libOut, "out", "usr"), filepath.Join(libOut, "dev", "usr")} {
+		if err := copyTree(dir, greetStage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrapWrappers := t.TempDir()
+	if err := GenerateWrappers(filepath.Join(wrapWrappers, "lib/bomtree-wrappers/bin"), []string{greetLibDir}, ""); err != nil {
+		t.Fatalf("GenerateWrappers(libwrap): %v", err)
+	}
+
+	wrapSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(wrapSrc, "wrap.cpp"), []byte(`
+#include "greet.h"
+extern "C" int wrap_num(void) { return greet_num() + 1; }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrapOut := t.TempDir()
+	res, err = Run(ctx, Config{
+		WorkDir:        t.TempDir(),
+		UsrDir:         greetStage,
+		WrappersUsrDir: wrapWrappers,
+		AllowHostUsr:   true,
+		SrcMainDir:     wrapSrc,
+		OutDir:         wrapOut,
+		Package:        "libwrap",
+		Version:        "1.0",
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/lib"
+g++ -fPIC -DPIC -c wrap.cpp -o wrap.o
+CRTI="$(g++ -print-file-name=crti.o)"
+CRTBEGINS="$(g++ -print-file-name=crtbeginS.o)"
+CRTENDS="$(g++ -print-file-name=crtendS.o)"
+CRTN="$(g++ -print-file-name=crtn.o)"
+g++ -fPIC -DPIC -shared -nostdlib "$CRTI" "$CRTBEGINS" wrap.o -lgreet -lstdc++ -lm -lc -lgcc_s "$CRTENDS" "$CRTN" -Wl,-soname,libwrap.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libwrap.so.1"
+ln -s libwrap.so.1 "$OUT/out/usr/lib/libwrap.so"
+`,
+	})
+	if err != nil {
+		t.Fatalf("building libwrap with g++ -shared -nostdlib failed: %v\nstderr: %s", err, res.Stderr)
+	}
+
+	ef, err := elf.Open(filepath.Join(wrapOut, "out/usr/lib/libwrap.so.1"))
+	if err != nil {
+		t.Fatalf("elf.Open(libwrap.so.1): %v", err)
+	}
+	runpaths, err := ef.DynString(elf.DT_RUNPATH)
+	_ = ef.Close()
+	if err != nil {
+		t.Fatalf("DynString(DT_RUNPATH): %v", err)
+	}
+	joinedRP := strings.Join(runpaths, ":")
+	if !strings.Contains(joinedRP, greetLibDir) || !strings.Contains(joinedRP, "/usr/lib") {
+		t.Fatalf("libwrap.so.1 DT_RUNPATH = %v, want %q and /usr/lib", runpaths, greetLibDir)
+	}
+
+	wrapLibDir, err := RelocateSharedLibs(filepath.Join(wrapOut, "out"), filepath.Join(wrapOut, "dev"), "libwrap", true)
+	if err != nil {
+		t.Fatalf("RelocateSharedLibs(libwrap): %v", err)
+	}
+
+	appStage := t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(libOut, "out", "usr"),
+		filepath.Join(wrapOut, "out", "usr"),
+		filepath.Join(wrapOut, "dev", "usr"),
+	} {
+		if err := copyTree(dir, appStage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appWrappers := t.TempDir()
+	if err := GenerateWrappers(filepath.Join(appWrappers, "lib/bomtree-wrappers/bin"), []string{wrapLibDir}, ""); err != nil {
+		t.Fatalf("GenerateWrappers(app): %v", err)
+	}
+
+	appSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(appSrc, "main.c"), []byte(`
+#include <stdio.h>
+extern int wrap_num(void);
+int main(void) { printf("wrap=%d\n", wrap_num()); return 0; }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appOut := t.TempDir()
+	res, err = Run(ctx, Config{
+		WorkDir:        t.TempDir(),
+		UsrDir:         appStage,
+		WrappersUsrDir: appWrappers,
+		AllowHostUsr:   true,
+		SrcMainDir:     appSrc,
+		OutDir:         appOut,
+		Package:        "wrap-app",
+		Version:        "1.0",
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/bin"
+gcc main.c -o "$OUT/out/usr/bin/wrap-app" -lwrap
+`,
+	})
+	if err != nil {
+		t.Fatalf("building wrap-app failed: %v\nstderr: %s", err, res.Stderr)
+	}
+
+	runUsr := t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(libOut, "out", "usr"),
+		filepath.Join(wrapOut, "out", "usr"),
+		filepath.Join(appOut, "out", "usr"),
+	} {
+		if err := copyTree(dir, runUsr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err = Run(ctx, Config{
+		WorkDir:      t.TempDir(),
+		UsrDir:       runUsr,
+		AllowHostUsr: true,
+		OutDir:       t.TempDir(),
+		Package:      "wrap-app-run",
+		Version:      "1.0",
+		BuildCmd:     "/usr/bin/wrap-app",
+	})
+	if err != nil {
+		t.Fatalf("running wrap-app via transitive DT_RUNPATH failed: %v\nstderr: %s", err, res.Stderr)
+	}
+	if strings.TrimSpace(res.Stdout) != "wrap=78" {
+		t.Fatalf("wrap-app stdout = %q, want wrap=78", res.Stdout)
+	}
+}
+
 

@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -134,3 +135,43 @@ func TestDarwinCodesignAndInstallNameHelpers(t *testing.T) {
 		t.Fatalf("expected moved dSYM bundle: %v", err)
 	}
 }
+
+func TestDarwinCCWrapperNostdlibShared(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "stub")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := buildDarwinCCWrapper("clang++", "-Wl,-headerpad_max_install_names -L'/usr/lib/bomtree/z' -Wl,-rpath,'@loader_path/../lib/bomtree/z'")
+	script = strings.Replace(script, "REAL=\"$(/usr/bin/xcrun -f 'clang++')\"", "REAL="+shellQuote(stub), 1)
+	wrap := filepath.Join(dir, "clang++")
+	if err := os.WriteFile(wrap, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{name: "dynamiclib_nostdlib", args: []string{"-dynamiclib", "-nostdlib", "a.o"}, want: true},
+		{name: "shared_nostdlib", args: []string{"-shared", "-nostdlib", "a.o"}, want: true},
+		{name: "bare_nostdlib", args: []string{"-nostdlib", "a.o"}, want: false},
+		{name: "dynamiclib_nostdlib_nostartfiles", args: []string{"-dynamiclib", "-nostdlib", "-nostartfiles", "a.o"}, want: false},
+		{name: "shared_nostdlib_nostartfiles", args: []string{"-shared", "-nostdlib", "-nostartfiles", "a.o"}, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("/bin/sh", append([]string{wrap}, tc.args...)...)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("wrapper failed: %v", err)
+			}
+			got := strings.Contains(string(out), "-headerpad_max_install_names") && strings.Contains(string(out), "@loader_path/../lib/bomtree/z")
+			if got != tc.want {
+				t.Fatalf("args=%v injected=%v, want %v; out:\n%s", tc.args, got, tc.want, out)
+			}
+		})
+	}
+}
+
