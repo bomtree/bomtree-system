@@ -8,8 +8,8 @@ import (
 	"go.starlark.net/starlark"
 )
 
-// DefaultCacheURL is the default Bomtree binary cache used during installer bootstrap
-// when neither --cache nor --no-cache is specified.
+// DefaultCacheURL is the default Bomtree binary cache used and persisted by the
+// installers when --no-cache is not specified.
 const DefaultCacheURL = "https://cache.bomtree.org"
 
 // Config holds persisted binary cache settings loaded from cache.bt

@@ -246,9 +246,10 @@ if [ "$bin_os" = "linux" ]; then
 fi
 
 # Resolve cache mode:
-#   - default: use DEFAULT_CACHE_URL (or BOMTREE_CACHE) during bootstrap only; no cache.bt written
-#   - --cache URL: use URL during bootstrap AND persist cache.bt + keys.bt for future commands
-#   - --no-cache: disable cache during bootstrap and after bootstrap
+#   - default: use DEFAULT_CACHE_URL (or BOMTREE_CACHE) during bootstrap AND persist cache.bt + keys.bt
+#              (preserving an existing cache.bt unless --cache or BOMTREE_CACHE is set)
+#   - --cache [URL]: use URL (or DEFAULT_CACHE_URL) during bootstrap AND persist/overwrite cache.bt + keys.bt
+#   - --no-cache: disable cache during bootstrap and do not write cache.bt
 BOOTSTRAP_CACHE_URL=""
 FOUND_KEYS=""
 if [ "$NO_CACHE" -eq 0 ]; then
@@ -264,7 +265,7 @@ if [ "$NO_CACHE" -eq 0 ]; then
       write_default_keys_file "${tmp_dir}/default-keys.bt"
       FOUND_KEYS="${tmp_dir}/default-keys.bt"
     else
-      echo "install-user: --keys <keys.bt> (or BOMTREE_KEYS) is required when --cache is specified" >&2
+      echo "install-user: --keys <keys.bt> (or BOMTREE_KEYS) is required when a custom cache URL is specified" >&2
       exit 1
     fi
   fi
@@ -365,25 +366,30 @@ EOF
   fi
 fi
 
-# Persist post-bootstrap cache configuration ONLY when --cache was explicitly passed.
-if [ "$CACHE_EXPLICIT" -eq 1 ]; then
-  mkdir -p "$CONFIG_DIR"
-  dest_keys="${CONFIG_DIR}/keys.bt"
-  src_keys_abs="$(readlink -f "$FOUND_KEYS" 2>/dev/null || echo "$FOUND_KEYS")"
-  dest_keys_abs="$(readlink -f "$dest_keys" 2>/dev/null || echo "$dest_keys")"
-  if [ "$src_keys_abs" != "$dest_keys_abs" ]; then
-    install -m 0644 "$FOUND_KEYS" "$dest_keys"
-  fi
-  esc_url="$(escape_starlark "$CACHE_URL")"
-  esc_keys="$(escape_starlark "$dest_keys")"
-  cat > "${CONFIG_DIR}/cache.bt" <<EOF
+# Persist binary cache configuration unless --no-cache was passed.
+# Preserve an existing cache.bt on re-installs unless --cache or BOMTREE_CACHE was set.
+if [ "$NO_CACHE" -eq 0 ]; then
+  if [ -f "${CONFIG_DIR}/cache.bt" ] && [ "$CACHE_EXPLICIT" -eq 0 ] && [ -z "${BOMTREE_CACHE:-}" ]; then
+    echo "Keeping existing binary cache configuration in ${CONFIG_DIR}/cache.bt (pass --cache to overwrite)."
+  else
+    mkdir -p "$CONFIG_DIR"
+    dest_keys="${CONFIG_DIR}/keys.bt"
+    src_keys_abs="$(readlink -f "$FOUND_KEYS" 2>/dev/null || echo "$FOUND_KEYS")"
+    dest_keys_abs="$(readlink -f "$dest_keys" 2>/dev/null || echo "$dest_keys")"
+    if [ "$src_keys_abs" != "$dest_keys_abs" ]; then
+      install -m 0644 "$FOUND_KEYS" "$dest_keys"
+    fi
+    esc_url="$(escape_starlark "$BOOTSTRAP_CACHE_URL")"
+    esc_keys="$(escape_starlark "$dest_keys")"
+    cat > "${CONFIG_DIR}/cache.bt" <<EOF
 cache(
     url = "${esc_url}",
     keys = "${esc_keys}",
 )
 EOF
-  chmod 0644 "${CONFIG_DIR}/cache.bt"
-  echo "Enabled post-bootstrap binary cache in ${CONFIG_DIR}/cache.bt (${CACHE_URL})."
+    chmod 0644 "${CONFIG_DIR}/cache.bt"
+    echo "Enabled binary cache in ${CONFIG_DIR}/cache.bt (${BOOTSTRAP_CACHE_URL})."
+  fi
 fi
 
 echo "Installed bomtree to ${BIN_DIR}/bomtree (store: ${STORE_DIR})."
