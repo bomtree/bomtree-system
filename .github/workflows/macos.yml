@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   darwin-cross-compile:
     runs-on: ubuntu-latest
