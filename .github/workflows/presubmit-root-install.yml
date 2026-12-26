@@ -1,0 +1,93 @@
+name: Presubmit Root Install
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  root-install:
+    timeout-minutes: 90
+    concurrency:
+      group: presubmit-root-install-${{ github.event.pull_request.number || github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install Stage 0 fallback build tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison gawk m4 perl texinfo flex python3 patch rsync ca-certificates
+
+      - name: Run root daemon install
+        env:
+          ARCH: ${{ matrix.arch }}
+          CACHE_URL: ${{ vars.BOMTREE_CACHE_URL || 'https://cache.bomtree.org' }}
+          CUSTOM_CACHE_URL: ${{ vars.BOMTREE_CACHE_URL || '' }}
+        run: |
+          set -euo pipefail
+          HTTP_CODE="$(curl -sS -o /dev/null --connect-timeout 5 --max-time 10 -w '%{http_code}' "${CACHE_URL%/}/realisations/__probe__.json" || true)"
+          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "404" ]; then
+            echo "Remote binary cache reachable (HTTP ${HTTP_CODE}): ${CACHE_URL}"
+            if [ -n "$CUSTOM_CACHE_URL" ]; then
+              sudo env "PATH=$PATH" "BOMTREE_CACHE=$CUSTOM_CACHE_URL" sh install/install-daemon.sh --from-source
+            else
+              sudo env "PATH=$PATH" sh install/install-daemon.sh --from-source
+            fi
+          else
+            echo "::warning::Remote binary cache ${CACHE_URL} returned HTTP ${HTTP_CODE:-error}; falling back to --no-cache"
+            sudo env "PATH=$PATH" sh install/install-daemon.sh --from-source --no-cache
+          fi
+          test -x /usr/local/bin/bomtree
+          test -x /usr/local/bin/bomtreed
+          test -f "/bomtree/bootstrap/${ARCH}/base.json"
+          if ! systemctl is-active --quiet bomtreed.service; then
+            sudo journalctl -u bomtreed.service --no-pager -n 50 || true
+            exit 1
+          fi
+          for _ in 1 2 3 4 5; do
+            if [ -S /run/bomtree/bomtreed.sock ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ ! -S /run/bomtree/bomtreed.sock ]; then
+            sudo journalctl -u bomtreed.service --no-pager -n 50 || true
+            exit 1
+          fi
+
+      - name: Run bomtree shell with curl as unprivileged bomtree group user
+        run: |
+          set -euo pipefail
+          sudo usermod -aG bomtree "$USER"
+          OUTPUT="$(sg bomtree -c '/usr/local/bin/bomtree shell bomtree#curl' <<'EOF'
+          set -eu
+          test "${BOMTREE_SHELL:-}" = "1"
+          command -v curl
+          curl --version
+          curl -fsSI https://github.com
+          EOF
+          )"
+          printf '%s\n' "$OUTPUT"
+          printf '%s\n' "$OUTPUT" | grep -q '/usr/bin/curl'
+          printf '%s\n' "$OUTPUT" | grep -q '^curl '
+          printf '%s\n' "$OUTPUT" | grep -qi '^HTTP/'
