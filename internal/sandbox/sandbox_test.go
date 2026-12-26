@@ -149,6 +149,15 @@ install -m 0644 greet.h "$OUT/out/usr/include/greet.h"
 	if _, err := os.Lstat(filepath.Join(libOut, "dev", "usr/lib/libgreet.so")); err != nil {
 		t.Fatalf("expected linker symlink moved to dev: %v", err)
 	}
+	devPkgLink := filepath.Join(libOut, "dev", libDir, "libgreet.so")
+	if tgt, err := os.Readlink(devPkgLink); err != nil {
+		t.Fatalf("expected linker symlink in dev libDir %s: %v", devPkgLink, err)
+	} else if tgt != "libgreet.so.1" {
+		t.Fatalf("dev libDir symlink target = %q, want libgreet.so.1", tgt)
+	}
+	if _, err := os.Lstat(filepath.Join(libOut, "out", libDir, "libgreet.so")); !os.IsNotExist(err) {
+		t.Fatalf("expected out libDir to not contain unversioned libgreet.so, got err=%v", err)
+	}
 
 	// Step 2: Merge libgreet's out + dev into a staged usrDir (NO /usr/lib/libgreet.so.1!).
 	usrStage := t.TempDir()
@@ -247,18 +256,18 @@ func TestWrappersRelocatableAndGCCSharedLibs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, flag := range []string{"-r", "-Wl,-r", "-Wl,-relocatable", "-nostdlib"} {
+	for _, flag := range []string{"-r", "-Wl,-r", "-Wl,-relocatable", "-nostdlib", "-L'/usr/lib/bomtree/zlib-123456789abc'", "-L/usr/lib"} {
 		if !strings.Contains(string(ccBytes), flag) {
-			t.Fatalf("gcc wrapper missing skip flag %q:\n%s", flag, ccBytes)
+			t.Fatalf("gcc wrapper missing flag %q:\n%s", flag, ccBytes)
 		}
 	}
 	ldBytes, err := os.ReadFile(filepath.Join(wrapDir, "ld"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, flag := range []string{"-r", "-i", "--relocatable"} {
+	for _, flag := range []string{"-r", "-i", "--relocatable", "-L'/usr/lib/bomtree/zlib-123456789abc'", "-L/usr/lib", `exec "$REAL" "$@" -L`} {
 		if !strings.Contains(string(ldBytes), flag) {
-			t.Fatalf("ld wrapper missing skip flag %q:\n%s", flag, ldBytes)
+			t.Fatalf("ld wrapper missing flag %q:\n%s", flag, ldBytes)
 		}
 	}
 
@@ -298,3 +307,108 @@ func TestWrappersRelocatableAndGCCSharedLibs(t *testing.T) {
 		t.Fatalf("expected cxx.h moved to dev: %v", err)
 	}
 }
+
+func TestLinkerPrefersBomtreeLibDirOverFallback(t *testing.T) {
+	ctx := context.Background()
+
+	// Build a relocated Bomtree libfoo.so.1 exporting foo_v2().
+	libSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(libSrc, "foo.c"), []byte("int foo_v2(void) { return 2; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	libOut := t.TempDir()
+	_, err := Run(ctx, Config{
+		WorkDir:      t.TempDir(),
+		AllowHostUsr: true,
+		SrcMainDir:   libSrc,
+		OutDir:       libOut,
+		Package:      "libfoo",
+		Version:      "2.0",
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/lib"
+gcc -shared -fPIC -Wl,-soname,libfoo.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libfoo.so.1" foo.c
+ln -s libfoo.so.1 "$OUT/out/usr/lib/libfoo.so"
+`,
+	})
+	if err != nil {
+		t.Fatalf("building Bomtree libfoo failed: %v", err)
+	}
+	libDir, err := RelocateSharedLibs(filepath.Join(libOut, "out"), filepath.Join(libOut, "dev"), "libfoo", true)
+	if err != nil {
+		t.Fatalf("RelocateSharedLibs: %v", err)
+	}
+
+	// Build an older conflicting fallback libfoo.so.1 WITHOUT foo_v2() and place it in
+	// usr/lib/x86_64-linux-gnu (mirroring host multiarch libs under --host-toolchain).
+	oldSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(oldSrc, "old.c"), []byte("int foo_v1(void) { return 1; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldOut := t.TempDir()
+	_, err = Run(ctx, Config{
+		WorkDir:      t.TempDir(),
+		AllowHostUsr: true,
+		SrcMainDir:   oldSrc,
+		OutDir:       oldOut,
+		Package:      "libfoo-old",
+		Version:      "1.0",
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/lib/x86_64-linux-gnu"
+gcc -shared -fPIC -Wl,-soname,libfoo.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/x86_64-linux-gnu/libfoo.so.1" old.c
+ln -s libfoo.so.1 "$OUT/out/usr/lib/x86_64-linux-gnu/libfoo.so"
+`,
+	})
+	if err != nil {
+		t.Fatalf("building fallback libfoo failed: %v", err)
+	}
+
+	usrStage := t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(oldOut, "out", "usr"),
+		filepath.Join(libOut, "out", "usr"),
+		filepath.Join(libOut, "dev", "usr"),
+	} {
+		if err := copyTree(dir, usrStage); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wrappersUsr := t.TempDir()
+	if err := GenerateWrappers(filepath.Join(wrappersUsr, "lib/bomtree-wrappers/bin"), []string{libDir}, ""); err != nil {
+		t.Fatalf("GenerateWrappers: %v", err)
+	}
+
+	appSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(appSrc, "app.c"), []byte(`
+#include <stdio.h>
+extern int foo_v2(void);
+int main(void) { printf("foo=%d\n", foo_v2()); return 0; }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify both pkg-config style (-L<libDir> -lfoo) and bare (-lfoo) select Bomtree's libfoo.
+	res, err := Run(ctx, Config{
+		WorkDir:        t.TempDir(),
+		UsrDir:         usrStage,
+		WrappersUsrDir: wrappersUsr,
+		AllowHostUsr:   true,
+		SrcMainDir:     appSrc,
+		OutDir:         t.TempDir(),
+		Package:        "foo-app",
+		Version:        "1.0",
+		BuildCmd: `
+gcc app.c -o app_pc -L` + libDir + ` -lfoo
+gcc app.c -o app_bare -lfoo
+./app_pc
+./app_bare
+`,
+	})
+	if err != nil {
+		t.Fatalf("linking against Bomtree libfoo failed: %v\nstderr:\n%s", err, res.Stderr)
+	}
+	if got := strings.TrimSpace(res.Stdout); got != "foo=2\nfoo=2" {
+		t.Fatalf("stdout = %q, want foo=2 twice", got)
+	}
+}
+

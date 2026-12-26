@@ -40,9 +40,10 @@ func GenerateWrappers(wrapperBinDir string, libDirs []string, targetCC string) e
 		ccFlags = append(ccFlags, "-L"+q, "-Wl,--enable-new-dtags", "-Wl,-rpath,"+q)
 		ldFlags = append(ldFlags, "-L"+q, "--enable-new-dtags", "-rpath", q)
 	}
-	// Ensure self-shipped libraries resolve via composefs /usr/lib before foreign-distro multiarch dirs.
-	ccFlags = append(ccFlags, "-Wl,--enable-new-dtags", "-Wl,-rpath,/usr/lib")
-	ldFlags = append(ldFlags, "--enable-new-dtags", "-rpath", "/usr/lib")
+	// Ensure Bomtree /usr/lib (dev *.so symlinks, *.a archives, and self-shipped libs)
+	// is searched before foreign-distro multiarch dirs (e.g. /usr/lib/x86_64-linux-gnu).
+	ccFlags = append(ccFlags, "-L/usr/lib", "-Wl,--enable-new-dtags", "-Wl,-rpath,/usr/lib")
+	ldFlags = append(ldFlags, "-L/usr/lib", "--enable-new-dtags", "-rpath", "/usr/lib")
 	ccFlagStr := strings.Join(ccFlags, " ")
 	ldFlagStr := strings.Join(ldFlags, " ")
 
@@ -114,7 +115,7 @@ func buildLDWrapper(realBin, flags string) string {
   esac
 done
 `)
-	fmt.Fprintf(&b, "exec \"$REAL\" %s \"$@\"\n", flags)
+	fmt.Fprintf(&b, "exec \"$REAL\" \"$@\" %s\n", flags)
 	return b.String()
 }
 
@@ -136,7 +137,9 @@ func isLinkerSymlink(name string, isSymlink bool) bool {
 //  1. Scans outDir/usr/lib for shared libraries (*.so, *.so.*).
 //  2. Computes a deterministic content hash over those shared library files.
 //  3. Moves runtime shared objects into outDir/usr/lib/bomtree/<pkg>-<hash[:12]>/.
-//  4. If hasDevOutput is true, moves unversioned linker symlinks (*.so), usr/include,
+//  4. If hasDevOutput is true, moves unversioned linker symlinks (*.so) into both
+//     dev/usr/lib/ and dev/<libDir>/ (so pkg-config libdir=<libDir> and wrapper -L<libDir>
+//     flags find them while runtime-only out stays clean), and moves usr/include,
 //     usr/lib/pkgconfig, and usr/lib/*.a into devDir (rewriting libdir=/usr/lib in .pc files).
 //
 // Returns the container-visible libDir (e.g. "/usr/lib/bomtree/libmath-a1b2c3d4e5f6")
@@ -235,18 +238,31 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 
 	for _, l := range libs {
 		if hasDevOutput && isLinkerSymlink(l.name, l.isSymlink) {
-			// Move unversioned linker symlink to dev output pointing into /usr/lib/bomtree/<pkg>-<hash>/<target>.
+			// Move unversioned linker symlink to dev output pointing into /usr/lib/bomtree/<pkg>-<hash>/<target>,
+			// and also link it under dev/<libDir>/<name> so pkg-config libdir=<libDir> and wrapper -L<libDir>
+			// flags find it before foreign-distro multiarch directories while runtime-only out stays clean.
 			devLib := filepath.Join(devDir, "usr", "lib")
 			if err := os.MkdirAll(devLib, 0o755); err != nil {
 				return "", err
 			}
+			relTarget := l.target
 			linkTarget := l.target
 			if !strings.HasPrefix(linkTarget, "/") {
-				linkTarget = libDir + "/" + filepath.Base(linkTarget)
+				relTarget = filepath.Base(l.target)
+				linkTarget = libDir + "/" + relTarget
 			}
 			devLink := filepath.Join(devLib, l.name)
 			_ = os.Remove(devLink)
 			if err := os.Symlink(linkTarget, devLink); err != nil {
+				return "", err
+			}
+			devRelLibDir := filepath.Join(devDir, filepath.FromSlash(relDir))
+			if err := os.MkdirAll(devRelLibDir, 0o755); err != nil {
+				return "", err
+			}
+			devPkgLink := filepath.Join(devRelLibDir, l.name)
+			_ = os.Remove(devPkgLink)
+			if err := os.Symlink(relTarget, devPkgLink); err != nil {
 				return "", err
 			}
 			if err := os.Remove(l.srcPath); err != nil {
