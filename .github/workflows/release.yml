@@ -51,17 +51,21 @@ jobs:
           echo "Resolved release tag: ${release_tag}"
 
       - name: Build and package release tarballs
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
         run: |
           set -euo pipefail
           rm -rf dist stage
           mkdir -p dist
 
+          LDFLAGS="-s -w -X github.com/bomtree/bomtree-system/internal/version.Version=${RELEASE_TAG}"
+
           build_linux() {
             arch="$1"
             stage_dir="stage/linux-${arch}"
             mkdir -p "${stage_dir}/systemd"
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "${stage_dir}/bomtree" ./cmd/bomtree
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "${stage_dir}/bomtreed" ./cmd/bomtreed
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="$LDFLAGS" -o "${stage_dir}/bomtree" ./cmd/bomtree
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="$LDFLAGS" -o "${stage_dir}/bomtreed" ./cmd/bomtreed
             cp install/systemd/bomtreed.service install/systemd/bomtree-gc.service install/systemd/bomtree-gc.timer "${stage_dir}/systemd/"
             tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
               -czf "dist/bomtree-linux-${arch}.tar.gz" -C "$stage_dir" bomtree bomtreed systemd
@@ -71,7 +75,7 @@ jobs:
             arch="$1"
             stage_dir="stage/darwin-${arch}"
             mkdir -p "$stage_dir"
-            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "${stage_dir}/bomtree" ./cmd/bomtree
+            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags="$LDFLAGS" -o "${stage_dir}/bomtree" ./cmd/bomtree
             tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
               -czf "dist/bomtree-darwin-${arch}.tar.gz" -C "$stage_dir" bomtree
           }

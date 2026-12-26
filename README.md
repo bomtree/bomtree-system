@@ -6,7 +6,7 @@ Package recipes live in the companion repository [`bomtree/bomtree`](https://git
 
 ## What's Inside
 
-- `cmd/bomtree/` — `bomtree` CLI (`ref`, `eval`, `fetch`, `build`, `shell`, `run`, `install`, `remove`, `upgrade`, `apply`, `rollback`, `generations`, `etc`, `bootstrap`, `image stage`, `gc`, `keygen`, `cache`, `sbom`, `import`, `store ls`, `lock`, `pin`, `why`, `audit`)
+- `cmd/bomtree/` — `bomtree` CLI (`ref`, `eval`, `fetch`, `build`, `shell`, `run`, `install`, `remove`, `upgrade`, `apply`, `rollback`, `generations`, `etc`, `bootstrap`, `image stage`, `gc`, `keygen`, `cache`, `sbom`, `import`, `store ls`, `lock`, `pin`, `why`, `audit`, `cve-check`, `self-update`, `version`)
 - `cmd/bomtreed/` — privileged `bomtreed` daemon (Unix socket `/run/bomtree/bomtreed.sock`, shared `/bomtree` store, composefs `.cfs` mounting)
 - `install/` — installers and uninstaller for running Bomtree on existing Linux distros (root daemon or rootless user mode)
 - `setup/` — unprivileged VM disk image builder (`build-vm-image.sh`), QEMU runner (`run-qemu.sh`), and bare-metal disk installer (`install-os.sh`)
@@ -243,7 +243,9 @@ On a Bomtree Linux system (or against custom `--store` / `--etc` / `--var-lib` /
 ```bash
 bomtree install bomtree#nginx              # Add package(s) to system.bt, lock & apply
 bomtree remove nginx                       # Remove package(s) from system.bt, lock & apply
-bomtree upgrade                            # Re-evaluate system.bt, update lock & apply
+bomtree upgrade                            # Check for bomtree/bomtreed updates, lock & apply system.bt
+bomtree self-update                        # Update bomtree (and bomtreed on Linux) from GitHub Releases
+bomtree version                            # Print the installed bomtree version
 bomtree apply                              # Build closure & activate a new generation
 bomtree generations                        # List OS generations in /bomtree/generations
 bomtree rollback --with-etc <gen-id>       # Roll back active generation (and /etc snapshot)

@@ -28,6 +28,7 @@ import (
 	"github.com/bomtree/bomtree-system/internal/sbom"
 	"github.com/bomtree/bomtree-system/internal/shell"
 	"github.com/bomtree/bomtree-system/internal/store"
+	"github.com/bomtree/bomtree-system/internal/version"
 )
 
 func defaultStoreDir() string {
@@ -126,6 +127,11 @@ func main() {
 		err = cmdAudit(args)
 	case "cve-check":
 		err = cmdCVECheck(ctx, args)
+	case "self-update":
+		err = cmdSelfUpdate(ctx, args)
+	case "version", "--version", "-v":
+		fmt.Printf("bomtree %s\n", version.Version)
+		return
 	case "help", "-h", "--help":
 		usage()
 		return
@@ -152,7 +158,7 @@ Commands:
   oci [flags] [ref]...             Build an OCI/Docker image from package closure
   install [flags] <ref>...         Add package(s) to system.bt, lock & apply
   remove [flags] <pkg>...          Remove package(s) from system.bt, lock & apply
-  upgrade [flags]                  Re-evaluate system.bt, update lock & apply
+  upgrade [flags]                  Check for bomtree/bomtreed updates, lock & apply system.bt
   apply [flags]                    Evaluate system.bt, build closure & activate new generation
   rollback [flags] [<gen-id>]      Switch active generation & systemd-boot default back
   generations [flags]              List OS generations in /bomtree/generations
@@ -169,7 +175,9 @@ Commands:
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>
   why [flags] <pkg[:ver]>          Query reverse dependencies from a lockfile
   audit [flags] [<pkg[:ver]>...]   Check advisories/packages & trace impacted roots
-  cve-check [flags]                List all repo packages/versions & check against full CVE list`)
+  cve-check [flags]                List all repo packages/versions & check against full CVE list
+  self-update [flags]              Update bomtree (and bomtreed daemon on Linux) from releases
+  version                          Print bomtree version`)
 }
 
 func cmdRef(args []string) error {
