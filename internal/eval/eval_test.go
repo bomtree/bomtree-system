@@ -532,3 +532,133 @@ func TestImplicitDefaultRevs(t *testing.T) {
 		t.Fatalf("expected missing revision/pin error for acme, got: %v", err)
 	}
 }
+
+func TestPackageHomepage(t *testing.T) {
+	ctx := context.Background()
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"REPO.bt": "name = \"test\"\nschema_version = 1\nsupported_platforms = [\"x86_64\", \"aarch64\"]\n",
+		"pkgs/h/hello/BUILD.bt": `package(
+    name = "hello",
+    version = "1.0.0",
+    license = "MIT",
+    homepage = "https://example.org/hello",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/hello.tar.gz", hash = "sha256:0000000000000001"),
+    build_cmd = "echo hi",
+)
+`,
+		"pkgs/b/bad-ftp/BUILD.bt": `package(
+    name = "bad-ftp",
+    version = "1.0.0",
+    license = "MIT",
+    homepage = "ftp://example.org",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000001"),
+)
+`,
+		"pkgs/b/bad-url/BUILD.bt": `package(
+    name = "bad-url",
+    version = "1.0.0",
+    license = "MIT",
+    homepage = "not-a-url",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000001"),
+)
+`,
+		"pkgs/b/bad-host/BUILD.bt": `package(
+    name = "bad-host",
+    version = "1.0.0",
+    license = "MIT",
+    homepage = "https://",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000001"),
+)
+`,
+	}
+	for rel, content := range files {
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@bomtree.local",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@bomtree.local",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-b", "main")
+	run("add", ".")
+	run("commit", "-m", "v1")
+	sha1 := run("rev-parse", "HEAD")
+
+	// Commit 2 removes homepage (identical build inputs) and verifies InputHash is unchanged.
+	noHome := strings.Replace(files["pkgs/h/hello/BUILD.bt"], "    homepage = \"https://example.org/hello\",\n", "", 1)
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/h/hello/BUILD.bt"), []byte(noHome), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "v2")
+	sha2 := run("rev-parse", "HEAD")
+
+	// Commit 3 changes homepage to a different valid URL.
+	diffHome := strings.Replace(files["pkgs/h/hello/BUILD.bt"], "https://example.org/hello", "http://example.com/hello-alt", 1)
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/h/hello/BUILD.bt"), []byte(diffHome), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "v3")
+	sha3 := run("rev-parse", "HEAD")
+
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": "file://" + filepath.ToSlash(repoDir)})
+	host, _ := ParseArch("x86_64")
+
+	evalOne := func(refStr string) (*Node, error) {
+		ev := NewEvaluator(mgr, host, host, nil, nil)
+		g, err := ev.EvalRefs(ctx, []string{refStr})
+		if err != nil {
+			return nil, err
+		}
+		return g.Nodes[g.Roots[0]], nil
+	}
+
+	n1, err := evalOne("bomtree@" + sha1 + "#hello")
+	if err != nil {
+		t.Fatalf("eval v1: %v", err)
+	}
+	if n1.Homepage != "https://example.org/hello" {
+		t.Fatalf("expected homepage https://example.org/hello, got %q", n1.Homepage)
+	}
+	n2, err := evalOne("bomtree@" + sha2 + "#hello")
+	if err != nil {
+		t.Fatalf("eval v2: %v", err)
+	}
+	if n2.Homepage != "" {
+		t.Fatalf("expected empty homepage on v2, got %q", n2.Homepage)
+	}
+	n3, err := evalOne("bomtree@" + sha3 + "#hello")
+	if err != nil {
+		t.Fatalf("eval v3: %v", err)
+	}
+	if n3.Homepage != "http://example.com/hello-alt" {
+		t.Fatalf("expected homepage http://example.com/hello-alt, got %q", n3.Homepage)
+	}
+	if n1.InputHash != n2.InputHash || n1.InputHash != n3.InputHash {
+		t.Fatalf("homepage must not affect InputHash: v1=%s v2=%s v3=%s", n1.InputHash, n2.InputHash, n3.InputHash)
+	}
+
+	for _, bad := range []string{"bad-ftp", "bad-url", "bad-host"} {
+		if _, err := evalOne("bomtree@" + sha1 + "#" + bad); err == nil || !strings.Contains(err.Error(), "invalid homepage") {
+			t.Fatalf("expected invalid homepage error for %s, got: %v", bad, err)
+		}
+	}
+}

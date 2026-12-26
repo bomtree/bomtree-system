@@ -81,10 +81,15 @@ func ExportCycloneDX(g *eval.Graph, st *store.Store, opts Options) ([]byte, erro
 				{"expression": n.License},
 			}
 		}
+		var extRefs []map[string]string
 		if n.Source.URL != "" {
-			comp["externalReferences"] = []map[string]string{
-				{"type": "distribution", "url": n.Source.URL},
-			}
+			extRefs = append(extRefs, map[string]string{"type": "distribution", "url": n.Source.URL})
+		}
+		if n.Homepage != "" {
+			extRefs = append(extRefs, map[string]string{"type": "website", "url": n.Homepage})
+		}
+		if len(extRefs) > 0 {
+			comp["externalReferences"] = extRefs
 		}
 		components = append(components, comp)
 

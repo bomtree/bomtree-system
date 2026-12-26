@@ -73,13 +73,13 @@ func ExportSPDX3(g *eval.Graph, st *store.Store, opts Options) ([]byte, error) {
 
 	graph := make([]map[string]any, 0, len(g.Nodes)*2+4)
 	graph = append(graph, map[string]any{
-		"@id":               creationID,
-		"type":              "CreationInfo",
-		"specVersion":       "3.0.1",
-		"created":           opts.Created,
-		"createdBy":         []string{agentID},
-		"createdUsing":      []string{agentID},
-		"comment":           "Generated deterministically by Bomtree " + opts.ToolVersion,
+		"@id":          creationID,
+		"type":         "CreationInfo",
+		"specVersion":  "3.0.1",
+		"created":      opts.Created,
+		"createdBy":    []string{agentID},
+		"createdUsing": []string{agentID},
+		"comment":      "Generated deterministically by Bomtree " + opts.ToolVersion,
 	})
 	graph = append(graph, map[string]any{
 		"@id":          agentID,
@@ -169,6 +169,9 @@ func ExportSPDX3(g *eval.Graph, st *store.Store, opts Options) ([]byte, error) {
 		}
 		if n.License != "" {
 			pkg["software_declaredLicense"] = n.License
+		}
+		if n.Homepage != "" {
+			pkg["software_homePage"] = n.Homepage
 		}
 		graph = append(graph, pkg)
 	}

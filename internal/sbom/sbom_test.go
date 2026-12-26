@@ -125,3 +125,57 @@ func TestExportCycloneDXAndDeterminism(t *testing.T) {
 		}
 	}
 }
+
+func TestExportHomepageInSBOM(t *testing.T) {
+	nodeID := "https://github.com/bomtree/bomtree.git@abc1234#curl:8.24.0@linux-x86_64"
+	g := &eval.Graph{
+		Roots: []string{nodeID},
+		Nodes: map[string]*eval.Node{
+			nodeID: {
+				ID:         nodeID,
+				Kind:       "binary",
+				RepoURL:    "https://github.com/bomtree/bomtree.git",
+				CommitSHA:  "abc1234",
+				Package:    "curl",
+				Version:    "8.24.0",
+				License:    "curl",
+				PURL:       "pkg:bomtree/curl@8.24.0",
+				Homepage:   "https://curl.se/",
+				HostOS:     "linux",
+				HostArch:   "x86_64",
+				TargetOS:   "linux",
+				TargetArch: "x86_64",
+				Source: eval.SourceSpec{
+					Handler: "https_tarball",
+					URL:     "https://curl.se/download/curl-8.24.0.tar.xz",
+					Hash:    "sha256:0000000000000000",
+				},
+				InputHash: "sha256:" + strings.Repeat("a", 64),
+			},
+		},
+	}
+	st := store.New(t.TempDir())
+
+	spdxBytes, err := ExportSPDX3(g, st, Options{})
+	if err != nil {
+		t.Fatalf("ExportSPDX3: %v", err)
+	}
+	if !strings.Contains(string(spdxBytes), `"software_homePage": "https://curl.se/"`) {
+		t.Fatalf("SPDX 3.0 missing software_homePage:\n%s", string(spdxBytes))
+	}
+
+	cdxBytes, err := ExportCycloneDX(g, st, Options{})
+	if err != nil {
+		t.Fatalf("ExportCycloneDX: %v", err)
+	}
+	cdxRaw := string(cdxBytes)
+	for _, want := range []string{
+		`"type": "distribution"`,
+		`"type": "website"`,
+		`"url": "https://curl.se/"`,
+	} {
+		if !strings.Contains(cdxRaw, want) {
+			t.Fatalf("CycloneDX missing %s:\n%s", want, cdxRaw)
+		}
+	}
+}
