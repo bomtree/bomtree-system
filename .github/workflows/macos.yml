@@ -28,16 +28,28 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check optional bomtree/bomtree token
+        id: pkgs_auth
+        env:
+          BOMTREE_PKGS_TOKEN: ${{ secrets.BOMTREE_PKGS_TOKEN }}
+        run: |
+          if [ -n "$BOMTREE_PKGS_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.pkgs_auth.outputs.enabled == 'true'
         with:
           repository: bomtree/bomtree
+          token: ${{ secrets.BOMTREE_PKGS_TOKEN }}
           path: .bomtree-pkgs
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
       - name: Run unit tests (race)
         env:
-          BOMTREE_PACKAGES_DIR: ${{ github.workspace }}/.bomtree-pkgs
+          BOMTREE_PACKAGES_DIR: ${{ steps.pkgs_auth.outputs.enabled == 'true' && format('{0}/.bomtree-pkgs', github.workspace) || '' }}
         run: go test -race ./...
       - name: Verify install-user.sh (rootless, no-cache)
         run: |
