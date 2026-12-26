@@ -36,16 +36,46 @@ func TestDarwinRPathAndWrapperFlags(t *testing.T) {
 	if gotDylib != "@loader_path/../zlib-111222333444" {
 		t.Fatalf("dylib rpath = %q", gotDylib)
 	}
+	if gotSelf := darwinSelfDylibRPath("/tmp/out/usr/lib/bomtree/ffmpeg-abc123/libavformat.61.dylib", "/usr/lib/bomtree/ffmpeg-abc123"); gotSelf != "@loader_path" {
+		t.Fatalf("self dylib rpath = %q, want @loader_path", gotSelf)
+	}
+	if gotSib := darwinSelfDylibRPath("/tmp/out/usr/lib/bomtree/ffmpeg-abc123/libavformat.61.dylib", "/usr/lib/bomtree/zlib-90b6f020f37b"); gotSib != "@loader_path/../zlib-90b6f020f37b" {
+		t.Fatalf("sibling dylib rpath = %q", gotSib)
+	}
+
+	// Empty libDirs must still include -headerpad_max_install_names.
+	emptyCC, emptyLD := buildDarwinWrapperFlags(nil)
+	if !strings.Contains(emptyCC, "-Wl,-headerpad_max_install_names") {
+		t.Fatalf("empty ccFlags missing headerpad_max_install_names: %q", emptyCC)
+	}
+	if !strings.Contains(emptyLD, "-headerpad_max_install_names") {
+		t.Fatalf("empty ldFlags missing headerpad_max_install_names: %q", emptyLD)
+	}
 
 	ccFlags, ldFlags := buildDarwinWrapperFlags([]string{"/usr/lib/bomtree/zlib-aaa", "/usr/lib/bomtree/zlib-aaa"})
 	if strings.Contains(ccFlags, "enable-new-dtags") || strings.Contains(ldFlags, "enable-new-dtags") {
 		t.Fatalf("Darwin wrapper flags must not contain GNU --enable-new-dtags: cc=%q ld=%q", ccFlags, ldFlags)
+	}
+	if !strings.Contains(ccFlags, "-Wl,-headerpad_max_install_names") {
+		t.Fatalf("ccFlags missing headerpad_max_install_names: %q", ccFlags)
+	}
+	if !strings.Contains(ldFlags, "-headerpad_max_install_names") {
+		t.Fatalf("ldFlags missing headerpad_max_install_names: %q", ldFlags)
 	}
 	if !strings.Contains(ccFlags, "-Wl,-rpath,'@loader_path/../lib/bomtree/zlib-aaa'") {
 		t.Fatalf("missing relative @loader_path rpath in ccFlags: %q", ccFlags)
 	}
 	if !strings.Contains(ldFlags, "-rpath '@loader_path/../lib/bomtree/zlib-aaa'") {
 		t.Fatalf("missing relative @loader_path rpath in ldFlags: %q", ldFlags)
+	}
+
+	gccWrap := buildDarwinCCWrapper("gcc", ccFlags)
+	if !strings.Contains(gccWrap, "xcrun -f 'clang'") {
+		t.Fatalf("gcc wrapper must resolve clang via xcrun: %q", gccWrap)
+	}
+	gxxWrap := buildDarwinCCWrapper("g++", ccFlags)
+	if !strings.Contains(gxxWrap, "xcrun -f 'clang++'") {
+		t.Fatalf("g++ wrapper must resolve clang++ via xcrun: %q", gxxWrap)
 	}
 }
 
@@ -56,22 +86,42 @@ func TestDarwinCodesignAndInstallNameHelpers(t *testing.T) {
 		t.Fatalf("codesign args = %v, want %v", cs, wantCS)
 	}
 
-	if got, ok := rewriteLoadDylibTarget("/usr/lib/bomtree/zlib-aaa/libz.1.dylib", "/tmp/out"); !ok || got != "@rpath/libz.1.dylib" {
+	relocated := map[string]bool{"libavcodec.61.dylib": true}
+	if got, ok := rewriteLoadDylibTarget("/usr/lib/bomtree/zlib-aaa/libz.1.dylib", "/tmp/out", relocated); !ok || got != "@rpath/libz.1.dylib" {
 		t.Fatalf("rewrite relocated dylib = (%q, %v)", got, ok)
 	}
-	if got, ok := rewriteLoadDylibTarget("/tmp/out/usr/lib/libfoo.1.dylib", "/tmp/out"); !ok || got != "@rpath/libfoo.1.dylib" {
+	if got, ok := rewriteLoadDylibTarget("/tmp/out/usr/lib/libfoo.1.dylib", "/tmp/out", relocated); !ok || got != "@rpath/libfoo.1.dylib" {
 		t.Fatalf("rewrite outDir dylib = (%q, %v)", got, ok)
 	}
-	if _, ok := rewriteLoadDylibTarget("/usr/lib/libSystem.B.dylib", "/tmp/out"); ok {
+	if got, ok := rewriteLoadDylibTarget("/usr/lib/libavcodec.61.dylib", "/tmp/out", relocated); !ok || got != "@rpath/libavcodec.61.dylib" {
+		t.Fatalf("rewrite self-shipped dylib = (%q, %v)", got, ok)
+	}
+	if _, ok := rewriteLoadDylibTarget("/usr/lib/libSystem.B.dylib", "/tmp/out", relocated); ok {
 		t.Fatalf("libSystem must not be rewritten")
 	}
-	if _, ok := rewriteLoadDylibTarget("@rpath/libz.1.dylib", "/tmp/out"); ok {
+	if _, ok := rewriteLoadDylibTarget("@rpath/libz.1.dylib", "/tmp/out", relocated); ok {
 		t.Fatalf("@rpath entry must not be rewritten")
 	}
 
-	// MoveDSYMs moves *.dSYM bundles out of usr/lib into debug/usr/lib.
+	// collectRelocatedDylibNames finds regular dylibs and versioned symlinks under usr/lib/bomtree/*/.
 	root := t.TempDir()
 	outDir := filepath.Join(root, "out")
+	relDir := filepath.Join(outDir, "usr", "lib", "bomtree", "ffmpeg-abc123")
+	if err := os.MkdirAll(relDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relDir, "libavcodec.61.19.100.dylib"), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("libavcodec.61.19.100.dylib", filepath.Join(relDir, "libavcodec.61.dylib")); err != nil {
+		t.Fatal(err)
+	}
+	names := collectRelocatedDylibNames(outDir)
+	if !names["libavcodec.61.19.100.dylib"] || !names["libavcodec.61.dylib"] {
+		t.Fatalf("collectRelocatedDylibNames = %v", names)
+	}
+
+	// MoveDSYMs moves *.dSYM bundles out of usr/lib into debug/usr/lib.
 	debugDir := filepath.Join(root, "debug")
 	dsym := filepath.Join(outDir, "usr", "lib", "libfoo.1.dylib.dSYM")
 	if err := os.MkdirAll(dsym, 0o755); err != nil {

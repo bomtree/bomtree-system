@@ -20,7 +20,7 @@ func GenerateWrappers(wrapperBinDir string, libDirs []string, targetCC string) e
 	}
 
 	ccFlagStr, ldFlagStr := buildDarwinWrapperFlags(libDirs)
-	ccTools := []string{"cc", "clang", "clang++", "c++"}
+	ccTools := []string{"cc", "clang", "clang++", "c++", "gcc", "g++"}
 	if targetCC != "" && !strings.Contains(targetCC, "/") {
 		found := false
 		for _, t := range ccTools {
@@ -67,10 +67,12 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 	return libDir, nil
 }
 
-// FinalizePlatformArtifacts rewrites absolute Bomtree/build-dir LC_LOAD_DYLIB entries to
-// @rpath/<name>, adds relative @loader_path LC_RPATH entries for depLibDirs, and applies
-// deterministic ad-hoc code signatures to every Mach-O executable and dylib in outDir.
+// FinalizePlatformArtifacts rewrites absolute Bomtree/build-dir/self-shipped LC_LOAD_DYLIB
+// entries to @rpath/<name>, adds relative @loader_path LC_RPATH entries for depLibDirs, and
+// applies deterministic ad-hoc code signatures to every Mach-O executable and dylib in outDir.
 func FinalizePlatformArtifacts(outDir, pkgName, version string, depLibDirs []string) error {
+	relocatedNames := collectRelocatedDylibNames(outDir)
+
 	var machos []string
 	err := filepath.WalkDir(outDir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -97,12 +99,10 @@ func FinalizePlatformArtifacts(outDir, pkgName, version string, depLibDirs []str
 		existingRPaths := extractMachORPaths(mf)
 		_ = mf.Close()
 
+		var editArgs []string
 		for _, loadPath := range libs {
-			if newTarget, ok := rewriteLoadDylibTarget(loadPath, outDir); ok {
-				args := darwinInstallNameChangeArgs(loadPath, newTarget, p)
-				if out, err := exec.Command("/usr/bin/install_name_tool", args...).CombinedOutput(); err != nil {
-					return fmt.Errorf("install_name_tool -change %s %s %s: %w: %s", loadPath, newTarget, p, err, strings.TrimSpace(string(out)))
-				}
+			if newTarget, ok := rewriteLoadDylibTarget(loadPath, outDir, relocatedNames); ok {
+				editArgs = append(editArgs, "-change", loadPath, newTarget)
 			}
 		}
 
@@ -110,16 +110,20 @@ func FinalizePlatformArtifacts(outDir, pkgName, version string, depLibDirs []str
 		for _, depDir := range depLibDirs {
 			rp := darwinRPathForLibDir(depDir)
 			if isDylib {
-				rp = darwinDylibRPathForDep(depDir)
+				rp = darwinSelfDylibRPath(p, depDir)
 			}
 			if rp == "" || existingRPaths[rp] {
 				continue
 			}
-			args := darwinAddRPathArgs(rp, p)
-			if out, err := exec.Command("/usr/bin/install_name_tool", args...).CombinedOutput(); err != nil {
-				return fmt.Errorf("install_name_tool -add_rpath %s %s: %w: %s", rp, p, err, strings.TrimSpace(string(out)))
-			}
+			editArgs = append(editArgs, "-add_rpath", rp)
 			existingRPaths[rp] = true
+		}
+
+		if len(editArgs) > 0 {
+			args := append(editArgs, p)
+			if out, err := exec.Command("/usr/bin/install_name_tool", args...).CombinedOutput(); err != nil {
+				return fmt.Errorf("install_name_tool %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+			}
 		}
 
 		csArgs := darwinCodesignArgs(pkgName, version, p)
