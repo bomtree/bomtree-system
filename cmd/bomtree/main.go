@@ -124,6 +124,8 @@ func main() {
 		err = cmdWhy(args)
 	case "audit":
 		err = cmdAudit(args)
+	case "cve-check":
+		err = cmdCVECheck(ctx, args)
 	case "help", "-h", "--help":
 		usage()
 		return
@@ -166,7 +168,8 @@ Commands:
   lock [flags]                     Evaluate bomtree.bt and write bomtree.lock
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>
   why [flags] <pkg[:ver]>          Query reverse dependencies from a lockfile
-  audit [flags] [<pkg[:ver]>...]   Check advisories/packages & trace impacted roots`)
+  audit [flags] [<pkg[:ver]>...]   Check advisories/packages & trace impacted roots
+  cve-check [flags]                List all repo packages/versions & check daily CVEs`)
 }
 
 func cmdRef(args []string) error {

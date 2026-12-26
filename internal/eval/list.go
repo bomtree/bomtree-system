@@ -1,0 +1,148 @@
+package eval
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/bomtree/bomtree-system/internal/repo"
+)
+
+// PackageSummary captures the evaluated metadata of a single declared package version.
+type PackageSummary struct {
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Kind     string `json:"kind"`
+	License  string `json:"license,omitempty"`
+	PURL     string `json:"purl,omitempty"`
+	Homepage string `json:"homepage,omitempty"`
+	Default  bool   `json:"default,omitempty"`
+	FilePath string `json:"file_path"`
+}
+
+// ListOptions controls which package trees are walked by ListPackages / ListDirPackages.
+type ListOptions struct {
+	IncludeSources bool
+}
+
+func shortSHA(s string) string {
+	if len(s) >= 7 {
+		return s[:7]
+	}
+	return s
+}
+
+// ListPackages evaluates every package file under pkgs/ (and optionally sources/)
+// in rr.TreeDir and returns all declared package versions sorted deterministically.
+func (e *Evaluator) ListPackages(rr repo.ResolvedRepo, opts ListOptions) ([]PackageSummary, error) {
+	if rr.TreeDir == "" {
+		return nil, fmt.Errorf("resolved repository %q has empty TreeDir", rr.URL)
+	}
+
+	var relPaths []string
+	pkgsRoot := filepath.Join(rr.TreeDir, "pkgs")
+	if info, err := os.Stat(pkgsRoot); err == nil && info.IsDir() {
+		err := filepath.WalkDir(pkgsRoot, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || d.Name() != "BUILD.bt" {
+				return nil
+			}
+			rel, err := filepath.Rel(rr.TreeDir, p)
+			if err != nil {
+				return err
+			}
+			relPaths = append(relPaths, filepath.ToSlash(rel))
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("walking %s: %w", pkgsRoot, err)
+		}
+	}
+
+	if opts.IncludeSources {
+		sourcesRoot := filepath.Join(rr.TreeDir, "sources")
+		if info, err := os.Stat(sourcesRoot); err == nil && info.IsDir() {
+			err := filepath.WalkDir(sourcesRoot, func(p string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.IsDir() || !strings.HasSuffix(d.Name(), ".bt") {
+					return nil
+				}
+				rel, err := filepath.Rel(rr.TreeDir, p)
+				if err != nil {
+					return err
+				}
+				relPaths = append(relPaths, filepath.ToSlash(rel))
+				return nil
+			})
+			if err != nil {
+				return nil, fmt.Errorf("walking %s: %w", sourcesRoot, err)
+			}
+		}
+	}
+
+	sort.Strings(relPaths)
+
+	var out []PackageSummary
+	for _, relPath := range relPaths {
+		defs, err := e.loadPackageFile(rr, relPath)
+		if err != nil {
+			return nil, err
+		}
+		for _, def := range defs {
+			out = append(out, PackageSummary{
+				Name:     def.Name,
+				Version:  def.Version,
+				Kind:     def.Kind,
+				License:  def.License,
+				PURL:     def.PURL,
+				Homepage: def.Homepage,
+				Default:  def.Default,
+				FilePath: relPath,
+			})
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		if out[i].Version != out[j].Version {
+			return out[i].Version < out[j].Version
+		}
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		return out[i].FilePath < out[j].FilePath
+	})
+
+	return out, nil
+}
+
+// ListDirPackages evaluates all declared packages in a local Bomtree package repository directory.
+func ListDirPackages(treeDir string, opts ListOptions) ([]PackageSummary, error) {
+	absDir, err := filepath.Abs(treeDir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("not a directory: %s", absDir)
+	}
+	ev := NewEvaluator(nil, HostPlatform(), HostPlatform(), nil, nil)
+	rr := repo.ResolvedRepo{
+		URL:       "file://" + filepath.ToSlash(absDir),
+		CommitSHA: "working-tree",
+		TreeDir:   absDir,
+	}
+	return ev.ListPackages(rr, opts)
+}
