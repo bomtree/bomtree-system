@@ -13,14 +13,18 @@ import (
 
 // PackageSummary captures the evaluated metadata of a single declared package version.
 type PackageSummary struct {
-	Name     string `json:"name"`
-	Version  string `json:"version"`
-	Kind     string `json:"kind"`
-	License  string `json:"license,omitempty"`
-	PURL     string `json:"purl,omitempty"`
-	Homepage string `json:"homepage,omitempty"`
-	Default  bool   `json:"default,omitempty"`
-	FilePath string `json:"file_path"`
+	Name     string            `json:"name"`
+	Version  string            `json:"version"`
+	Kind     string            `json:"kind"`
+	License  string            `json:"license,omitempty"`
+	PURL     string            `json:"purl,omitempty"`
+	Homepage string            `json:"homepage,omitempty"`
+	Default  bool              `json:"default,omitempty"`
+	Aliases  map[string]string `json:"aliases,omitempty"`
+	Source   *SourceSpec       `json:"source,omitempty"`
+	Outputs  []string          `json:"outputs,omitempty"`
+	Features []string          `json:"features,omitempty"`
+	FilePath string            `json:"file_path"`
 }
 
 // ListOptions controls which package trees are walked by ListPackages / ListDirPackages.
@@ -96,7 +100,7 @@ func (e *Evaluator) ListPackages(rr repo.ResolvedRepo, opts ListOptions) ([]Pack
 			return nil, err
 		}
 		for _, def := range defs {
-			out = append(out, PackageSummary{
+			summary := PackageSummary{
 				Name:     def.Name,
 				Version:  def.Version,
 				Kind:     def.Kind,
@@ -105,7 +109,32 @@ func (e *Evaluator) ListPackages(rr repo.ResolvedRepo, opts ListOptions) ([]Pack
 				Homepage: def.Homepage,
 				Default:  def.Default,
 				FilePath: relPath,
-			})
+			}
+			if len(def.Aliases) > 0 {
+				aliases := make(map[string]string, len(def.Aliases))
+				for k, v := range def.Aliases {
+					aliases[k] = v
+				}
+				summary.Aliases = aliases
+			}
+			if def.Source.URL != "" || def.Source.Handler != "" {
+				src := def.Source
+				summary.Source = &src
+			}
+			if len(def.Outputs) > 0 {
+				outputs := make([]string, len(def.Outputs))
+				copy(outputs, def.Outputs)
+				summary.Outputs = outputs
+			}
+			if len(def.Features) > 0 {
+				features := make([]string, 0, len(def.Features))
+				for k := range def.Features {
+					features = append(features, k)
+				}
+				sort.Strings(features)
+				summary.Features = features
+			}
+			out = append(out, summary)
 		}
 	}
 

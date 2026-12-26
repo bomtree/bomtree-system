@@ -45,8 +45,14 @@ package(
     license = "MIT",
     purl = "pkg:bomtree/curl@8.24.0",
     homepage = "https://curl.se/",
+    aliases = {"8": "8.24.0"},
+    outputs = ["out", "dev", "doc"],
+    features = {
+        "http3": feature(default = False, doc = "HTTP/3 support"),
+        "brotli": feature(default = True, doc = "Brotli compression"),
+    },
     src = source_spec(
-            handler = "https_tarball",
+        handler = "https_tarball",
         url = "https://curl.se/download/curl-8.24.0.tar.xz",
         hash = "sha256:0123456789abcdef0123456789abcdef",
     ),
@@ -68,7 +74,7 @@ package(
     license = "LGPL-3.0-or-later",
     purl = "pkg:gnu/gmp@6.3.0",
     src = source_spec(
-            handler = "https_tarball",
+        handler = "https_tarball",
         url = "https://ftp.gnu.org/gnu/gmp/gmp-6.3.0.tar.xz",
         hash = "sha256:0123456789abcdef0123456789abcdef",
     ),
@@ -83,7 +89,7 @@ package(
     license = "Apache-2.0",
     purl = "pkg:golang/example.com/mod@v1.2.3",
     src = source_spec(
-            handler = "https_tarball",
+        handler = "https_tarball",
         url = "https://proxy.golang.org/example.com/mod/@v/v1.2.3.zip",
         hash = "sha256:0123456789abcdef0123456789abcdef",
     ),
@@ -97,8 +103,23 @@ package(
 	if len(binOnly) != 3 {
 		t.Fatalf("expected 3 binary packages, got %d: %+v", len(binOnly), binOnly)
 	}
-	if binOnly[0].Name != "curl" || binOnly[0].Version != "8.24.0" || binOnly[0].Homepage != "https://curl.se/" {
-		t.Errorf("unexpected first package: %+v", binOnly[0])
+	c := binOnly[0]
+	if c.Name != "curl" || c.Version != "8.24.0" || c.Homepage != "https://curl.se/" {
+		t.Errorf("unexpected first package: %+v", c)
+	}
+	if c.Source == nil || c.Source.Handler != "https_tarball" ||
+		c.Source.URL != "https://curl.se/download/curl-8.24.0.tar.xz" ||
+		c.Source.Hash != "sha256:0123456789abcdef0123456789abcdef" {
+		t.Errorf("unexpected curl source: %+v", c.Source)
+	}
+	if len(c.Aliases) != 1 || c.Aliases["8"] != "8.24.0" {
+		t.Errorf("unexpected curl aliases: %+v", c.Aliases)
+	}
+	if len(c.Outputs) != 3 || c.Outputs[0] != "out" || c.Outputs[1] != "dev" || c.Outputs[2] != "doc" {
+		t.Errorf("unexpected curl outputs: %+v", c.Outputs)
+	}
+	if len(c.Features) != 2 || c.Features[0] != "brotli" || c.Features[1] != "http3" {
+		t.Errorf("unexpected curl features (expected sorted): %+v", c.Features)
 	}
 	if binOnly[1].Name != "go" || binOnly[1].Version != "1.23.2" || binOnly[1].Default {
 		t.Errorf("unexpected second package: %+v", binOnly[1])
