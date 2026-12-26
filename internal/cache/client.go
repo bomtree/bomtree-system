@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -483,4 +484,166 @@ func outputsEqual(a, b map[string]string) bool {
 		}
 	}
 	return true
+}
+
+// SignAndPushResult summarizes one verified realisation signed and pushed by SignAndPushFromDir.
+type SignAndPushResult struct {
+	InputHash string     `json:"input_hash"`
+	Package   string     `json:"package"`
+	Version   string     `json:"version"`
+	Outputs   int        `json:"outputs"`
+	Stats     *PushStats `json:"stats"`
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// SignAndPushFromDir reads unsigned realisations and split bundles from a local directory cache
+// (created by an unprivileged build job via `cache push --cache file://...`), strictly verifies
+// every bundle's manifest OutputHash and every blob's SHA-256 inside an ephemeral store, rejects
+// symlinks, strips any pre-existing untrusted signatures, signs with signer, and uploads to c.
+// When allowHashes is non-nil, returns an error if any realisation's InputHash is not allowlisted.
+func (c *Client) SignAndPushFromDir(
+	ctx context.Context,
+	srcDir string,
+	signer *store.Signer,
+	builderID, keyID string,
+	allowHashes map[string]bool,
+) ([]SignAndPushResult, error) {
+	if signer == nil {
+		return nil, fmt.Errorf("signing key is required for sign-and-push")
+	}
+	realDir := filepath.Join(srcDir, "realisations")
+	if info, err := os.Lstat(realDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("no realisations directory found in %s", srcDir)
+		}
+		return nil, err
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("refusing symlinked or non-directory realisations path %s", realDir)
+	}
+	pkgDir := filepath.Join(srcDir, "pkg")
+	if info, err := os.Lstat(pkgDir); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
+		return nil, fmt.Errorf("refusing symlinked or non-directory pkg path %s", pkgDir)
+	}
+
+	entries, err := os.ReadDir(realDir)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, de := range entries {
+		if strings.HasSuffix(de.Name(), ".json") {
+			names = append(names, de.Name())
+		}
+	}
+	sort.Strings(names)
+	if len(names) == 0 {
+		return nil, nil
+	}
+
+	tmpRoot, err := os.MkdirTemp("", "bomtree-sign-push-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpRoot)
+
+	tmpStore := store.New(tmpRoot)
+	if err := tmpStore.EnsureDirs(); err != nil {
+		return nil, err
+	}
+
+	var results []SignAndPushResult
+	for _, name := range names {
+		inHex := strings.TrimSuffix(name, ".json")
+		if !isLowerHex64(inHex) {
+			return nil, fmt.Errorf("invalid realisation filename %q in %s", name, realDir)
+		}
+		fullReal := filepath.Join(realDir, name)
+		rinfo, err := os.Lstat(fullReal)
+		if err != nil {
+			return nil, err
+		}
+		if rinfo.Mode()&os.ModeSymlink != 0 || !rinfo.Mode().IsRegular() {
+			return nil, fmt.Errorf("refusing symlinked or non-regular realisation file %s", fullReal)
+		}
+		raw, err := os.ReadFile(fullReal)
+		if err != nil {
+			return nil, err
+		}
+		var r store.Realisation
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, fmt.Errorf("parsing realisation %s: %w", name, err)
+		}
+		if store.TrimHashPrefix(r.InputHash) != inHex {
+			return nil, fmt.Errorf("realisation %s input_hash mismatch: got %s", name, r.InputHash)
+		}
+		canonInHash := "sha256:" + inHex
+		if allowHashes != nil && !allowHashes[canonInHash] {
+			return nil, fmt.Errorf("realisation %s (%s:%s) is not in allow-hashes", canonInHash, r.Package, r.Version)
+		}
+		if len(r.Outputs) == 0 {
+			return nil, fmt.Errorf("realisation %s (%s:%s) has no outputs", canonInHash, r.Package, r.Version)
+		}
+
+		// Never trust signatures produced by an unprivileged build job.
+		r.Signatures = nil
+		r.InputHash = canonInHash
+
+		var outs []string
+		for out := range r.Outputs {
+			outs = append(outs, out)
+		}
+		sort.Strings(outs)
+
+		for _, out := range outs {
+			outHash := r.Outputs[out]
+			relBundle := splitBundlePath(outHash, out)
+			fullBundle := filepath.Join(srcDir, filepath.FromSlash(relBundle))
+			binfo, err := os.Lstat(fullBundle)
+			if err != nil {
+				return nil, fmt.Errorf("realisation %s missing bundle %s: %w", canonInHash, relBundle, err)
+			}
+			if binfo.Mode()&os.ModeSymlink != 0 || !binfo.Mode().IsRegular() {
+				return nil, fmt.Errorf("refusing symlinked or non-regular bundle %s", fullBundle)
+			}
+			compressed, err := os.ReadFile(fullBundle)
+			if err != nil {
+				return nil, err
+			}
+			m, _, _, err := extractSplitBundle(tmpStore, relBundle, outHash, compressed)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := tmpStore.WritePkgManifest(m); err != nil {
+				return nil, err
+			}
+		}
+
+		if err := tmpStore.WriteRealisation(canonInHash, &r); err != nil {
+			return nil, err
+		}
+		stats, err := c.PushRealisation(ctx, tmpStore, canonInHash, signer, builderID, keyID)
+		if err != nil {
+			return nil, fmt.Errorf("pushing signed %s (%s:%s): %w", canonInHash, r.Package, r.Version, err)
+		}
+		results = append(results, SignAndPushResult{
+			InputHash: canonInHash,
+			Package:   r.Package,
+			Version:   r.Version,
+			Outputs:   len(outs),
+			Stats:     stats,
+		})
+	}
+	return results, nil
 }

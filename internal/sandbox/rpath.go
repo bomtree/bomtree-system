@@ -99,6 +99,30 @@ type libRelocSpec struct {
 	defaultLibDir   string
 }
 
+// lstatRealDir checks each component of relParts under root using os.Lstat,
+// refusing any symlink component so host-side post-processing cannot traverse
+// out of a sandbox output directory via a crafted symlink.
+func lstatRealDir(root string, relParts ...string) (string, bool, error) {
+	cur := root
+	for _, part := range relParts {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return "", false, nil
+			}
+			return "", false, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("refusing symlinked path %s", cur)
+		}
+		if !info.IsDir() {
+			return "", false, nil
+		}
+	}
+	return cur, true, nil
+}
+
 func relocateSharedLibsWithSpec(outDir, devDir, pkgName string, hasDevOutput bool, spec libRelocSpec) (string, []string, error) {
 	if spec.skipPackages[pkgName] {
 		if hasDevOutput {
@@ -108,7 +132,13 @@ func relocateSharedLibsWithSpec(outDir, devDir, pkgName string, hasDevOutput boo
 		}
 		return "", nil, nil
 	}
-	usrLib := filepath.Join(outDir, "usr", "lib")
+	usrLib, ok, err := lstatRealDir(outDir, "usr", "lib")
+	if err != nil {
+		return "", nil, err
+	}
+	if !ok {
+		return "", nil, nil
+	}
 	dirEntries, err := os.ReadDir(usrLib)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -186,6 +216,9 @@ func relocateSharedLibsWithSpec(outDir, devDir, pkgName string, hasDevOutput boo
 	safePkg := store.SafeName(pkgName)
 	relDir := filepath.ToSlash(filepath.Join("usr", "lib", "bomtree", safePkg+"-"+shortHash))
 	libDir := "/" + relDir
+	if _, _, err := lstatRealDir(outDir, "usr", "lib", "bomtree"); err != nil {
+		return "", nil, err
+	}
 	dstLibDir := filepath.Join(outDir, filepath.FromSlash(relDir))
 	if err := os.MkdirAll(dstLibDir, 0o755); err != nil {
 		return "", nil, err
@@ -246,9 +279,12 @@ func relocateSharedLibsWithSpec(outDir, devDir, pkgName string, hasDevOutput boo
 }
 
 func moveDevArtifacts(outDir, devDir, libDir string) error {
-	// Move usr/include -> devDir/usr/include if present in outDir.
-	srcInc := filepath.Join(outDir, "usr", "include")
-	if info, err := os.Stat(srcInc); err == nil && info.IsDir() {
+	// Move usr/include -> devDir/usr/include if present as a real directory.
+	srcInc, ok, err := lstatRealDir(outDir, "usr", "include")
+	if err != nil {
+		return err
+	}
+	if ok {
 		dstInc := filepath.Join(devDir, "usr", "include")
 		if err := moveMergeDir(srcInc, dstInc); err != nil {
 			return err
@@ -256,8 +292,11 @@ func moveDevArtifacts(outDir, devDir, libDir string) error {
 	}
 
 	// Move usr/lib/pkgconfig -> devDir/usr/lib/pkgconfig and rewrite libdir=/usr/lib.
-	srcPC := filepath.Join(outDir, "usr", "lib", "pkgconfig")
-	if info, err := os.Stat(srcPC); err == nil && info.IsDir() {
+	srcPC, ok, err := lstatRealDir(outDir, "usr", "lib", "pkgconfig")
+	if err != nil {
+		return err
+	}
+	if ok {
 		dstPC := filepath.Join(devDir, "usr", "lib", "pkgconfig")
 		if err := moveMergeDir(srcPC, dstPC); err != nil {
 			return err
@@ -268,16 +307,21 @@ func moveDevArtifacts(outDir, devDir, libDir string) error {
 	}
 
 	// Move static archives usr/lib/*.a -> devDir/usr/lib/*.a.
-	srcLib := filepath.Join(outDir, "usr", "lib")
-	if entries, err := os.ReadDir(srcLib); err == nil {
-		for _, de := range entries {
-			if strings.HasSuffix(de.Name(), ".a") {
-				dstLib := filepath.Join(devDir, "usr", "lib")
-				if err := os.MkdirAll(dstLib, 0o755); err != nil {
-					return err
-				}
-				if err := os.Rename(filepath.Join(srcLib, de.Name()), filepath.Join(dstLib, de.Name())); err != nil {
-					return err
+	srcLib, ok, err := lstatRealDir(outDir, "usr", "lib")
+	if err != nil {
+		return err
+	}
+	if ok {
+		if entries, err := os.ReadDir(srcLib); err == nil {
+			for _, de := range entries {
+				if strings.HasSuffix(de.Name(), ".a") {
+					dstLib := filepath.Join(devDir, "usr", "lib")
+					if err := os.MkdirAll(dstLib, 0o755); err != nil {
+						return err
+					}
+					if err := os.Rename(filepath.Join(srcLib, de.Name()), filepath.Join(dstLib, de.Name())); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -286,6 +330,16 @@ func moveDevArtifacts(outDir, devDir, libDir string) error {
 }
 
 func moveMergeDir(src, dst string) error {
+	sinfo, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if sinfo.Mode()&os.ModeSymlink != 0 || !sinfo.IsDir() {
+		return fmt.Errorf("refusing non-directory or symlinked source %s", src)
+	}
+	if dinfo, derr := os.Lstat(dst); derr == nil && dinfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing symlinked destination %s", dst)
+	}
 	if err := os.MkdirAll(dst, 0o755); err != nil {
 		return err
 	}
@@ -296,7 +350,11 @@ func moveMergeDir(src, dst string) error {
 	for _, de := range entries {
 		sp := filepath.Join(src, de.Name())
 		dp := filepath.Join(dst, de.Name())
-		if de.IsDir() {
+		linfo, err := os.Lstat(sp)
+		if err != nil {
+			return err
+		}
+		if linfo.Mode()&os.ModeSymlink == 0 && linfo.IsDir() {
 			if err := moveMergeDir(sp, dp); err != nil {
 				return err
 			}
@@ -316,10 +374,17 @@ func rewritePkgConfigLibdir(pcDir, libDir string) error {
 		return err
 	}
 	for _, de := range entries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".pc") {
+		if !strings.HasSuffix(de.Name(), ".pc") {
 			continue
 		}
 		p := filepath.Join(pcDir, de.Name())
+		linfo, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+			continue
+		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			return err

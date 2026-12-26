@@ -212,7 +212,13 @@ func isMachOFile(p string) bool {
 
 // MoveDSYMs moves any *.dSYM debug symbol bundles from outDir/usr/lib into debugDir/usr/lib.
 func MoveDSYMs(outDir, debugDir string) error {
-	srcLib := filepath.Join(outDir, "usr", "lib")
+	srcLib, ok, err := lstatRealDir(outDir, "usr", "lib")
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
 	entries, err := os.ReadDir(srcLib)
 	if err != nil {
 		if os.IsNotExist(err) {
