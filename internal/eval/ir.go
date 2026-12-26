@@ -42,6 +42,7 @@ type Node struct {
 	Version        string            `json:"version"`
 	License        string            `json:"license"`
 	PURL           string            `json:"purl,omitempty"`
+	Homepage       string            `json:"homepage,omitempty"`
 	HostOS         string            `json:"host_os"`
 	HostArch       string            `json:"host_arch"`
 	TargetOS       string            `json:"target_os"`

@@ -3,6 +3,7 @@ package eval
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"path"
 	"regexp"
 	"strings"
@@ -26,6 +27,7 @@ type PackageDef struct {
 	Kind        string
 	License     string
 	PURL        string
+	Homepage    string
 	Aliases     map[string]string
 	Default     bool
 	Source      SourceSpec
@@ -44,7 +46,7 @@ type Evaluator struct {
 	Host      Platform
 	Target    Platform
 	Overrides []OverrideRule
-	RepoPins    map[string]repo.ResolvedRepo
+	RepoPins  map[string]repo.ResolvedRepo
 	// DefaultRevs maps repo aliases to fallback revisions used lazily when a
 	// reference specifies no explicit @rev and no RepoPins entry exists.
 	DefaultRevs map[string]string
@@ -326,6 +328,7 @@ func (e *Evaluator) resolveTarget(
 		Version:     def.Version,
 		License:     def.License,
 		PURL:        def.PURL,
+		Homepage:    def.Homepage,
 		HostOS:      host.OS,
 		HostArch:    host.Arch,
 		TargetOS:    nodeTargetOS,
@@ -453,10 +456,11 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			version     string
 			srcV        starlark.Value
 			license     string
-			kind        = "binary"
+			kind                       = "binary"
 			aliasesV    starlark.Value = starlark.None
 			isDefault                  = false
 			purl        string
+			homepage    string
 			featuresV   starlark.Value = starlark.None
 			outputsV    starlark.Value = starlark.None
 			buildDepsV  starlark.Value = starlark.None
@@ -474,6 +478,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"aliases?", &aliasesV,
 			"default?", &isDefault,
 			"purl?", &purl,
+			"homepage?", &homepage,
 			"features?", &featuresV,
 			"outputs?", &outputsV,
 			"build_deps?", &buildDepsV,
@@ -496,6 +501,12 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		}
 		if license == "" {
 			return nil, fmt.Errorf("package(%q:%s): license must not be empty", name, version)
+		}
+		if homepage != "" {
+			u, err := url.Parse(homepage)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return nil, fmt.Errorf("package(%q:%s): invalid homepage %q (must be an http:// or https:// URL)", name, version, homepage)
+			}
 		}
 
 		srcSpec, err := unpackSourceSpec(srcV)
@@ -521,6 +532,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			Kind:        kind,
 			License:     license,
 			PURL:        purl,
+			Homepage:    homepage,
 			Aliases:     aliases,
 			Default:     isDefault,
 			Source:      srcSpec,
