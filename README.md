@@ -66,20 +66,24 @@ Optional flags: `--from-source`, `--prefix DIR`, `--store DIR`, `--full-bootstra
 
 ### Using a Binary Cache
 
-A static HTTP(S), S3/R2, or `file://` binary cache lets installers pull the signed native base in seconds instead of compiling Stage 0 → 1 locally. By default, installers use the cache (`https://cache.bomtree.org` when a `keys.bt` is available) **only during bootstrap** and leave post-bootstrap caching off:
+A static HTTP(S), S3/R2, or `file://` binary cache lets installers pull the signed native base in seconds instead of compiling Stage 0 → 1 locally. The installers include the default public key (`bootstrap-ci`, also in [install/keys.bt](install/keys.bt)) for `https://cache.bomtree.org`, use the cache **only during bootstrap** by default, and leave post-bootstrap caching off:
 
 ```bash
 # On the builder: generate a hybrid PQ keypair, bootstrap Stage 0 -> 3, and push
-bomtree keygen -o builder.key
+bomtree keygen --out-priv builder.key --out-pub builder.pub
 bomtree bootstrap --run --stage 3 --sign-key builder.key --push-cache s3://my-bomtree-cache
 
-# Default: use cache during bootstrap only (no cache configured after install)
-./install/install-user.sh --keys ./keys.bt
+# Default: use https://cache.bomtree.org during bootstrap only (no cache configured after install)
+./install/install-user.sh
 
 # Disable cache even during bootstrap
 ./install/install-user.sh --no-cache
 
-# Use cache during bootstrap AND persist it after install (~/.config/bomtree/cache.bt or /etc/bomtree/cache.bt)
+# Use default cache during bootstrap AND persist it after install (~/.config/bomtree/cache.bt or /etc/bomtree/cache.bt)
+./install/install-user.sh --cache
+sudo ./install/install-daemon.sh --cache
+
+# Use a custom cache URL during bootstrap AND persist it after install
 ./install/install-user.sh --cache https://cache.example.org --keys ./keys.bt
 sudo ./install/install-daemon.sh --cache https://cache.example.org --keys ./keys.bt
 

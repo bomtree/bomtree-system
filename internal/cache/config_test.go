@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bomtree/bomtree-system/internal/store"
 )
 
 func TestEvalCacheConfigSource(t *testing.T) {
@@ -66,5 +68,22 @@ func TestLoadCacheConfigFromPaths(t *testing.T) {
 	cfg, path, err = loadCacheConfigFromPaths([]string{filepath.Join(dir, "missing.bt")})
 	if err != nil || cfg != nil || path != "" {
 		t.Fatalf("expected (nil, \"\", nil), got (%+v, %q, %v)", cfg, path, err)
+	}
+}
+
+func TestInstallKeysBTValid(t *testing.T) {
+	policy, err := EvalTrustPolicy(filepath.Join("..", "..", "install", "keys.bt"))
+	if err != nil {
+		t.Fatalf("EvalTrustPolicy(install/keys.bt): %v", err)
+	}
+	if policy.Quorum != 1 {
+		t.Fatalf("expected quorum 1, got %d", policy.Quorum)
+	}
+	verifier, ok := policy.Keys["bootstrap-ci"]
+	if !ok || verifier == nil {
+		t.Fatalf("expected bootstrap-ci key in install/keys.bt, got %v", policy.Keys)
+	}
+	if verifier.Algorithm() != store.AlgoHybrid {
+		t.Fatalf("expected algorithm %s, got %s", store.AlgoHybrid, verifier.Algorithm())
 	}
 }
