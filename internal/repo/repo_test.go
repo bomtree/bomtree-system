@@ -249,3 +249,62 @@ func TestRefreshMirrors(t *testing.T) {
 	}
 }
 
+func TestResolveAndFetchRefreshesFloatingTag(t *testing.T) {
+	ctx := context.Background()
+	srcRepo, _, c2 := initTestRepo(t)
+	storeDir := t.TempDir()
+
+	tagDaily := func() {
+		t.Helper()
+		cmd := exec.Command("git", "-C", srcRepo, "tag", "-f", "daily")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git tag -f daily failed: %v\n%s", err, string(out))
+		}
+	}
+	tagDaily()
+
+	mgr1 := NewManager(storeDir, map[string]string{"bomtree": srcRepo})
+	r1, err := mgr1.ResolveAndFetch(ctx, "bomtree", "daily", "")
+	if err != nil {
+		t.Fatalf("initial ResolveAndFetch(daily) error: %v", err)
+	}
+	if r1.CommitSHA != c2 {
+		t.Fatalf("got initial daily SHA %s, want %s", r1.CommitSHA, c2)
+	}
+
+	// Add a new package commit and force-move the floating 'daily' tag.
+	c3 := commitFile(t, srcRepo, "pkgs/f/ffmpeg/BUILD.bt", "package(name = 'ffmpeg')\n", "add ffmpeg")
+	tagDaily()
+
+	// Fresh Manager sharing the same store must refresh the floating 'daily' tag to c3.
+	mgr2 := NewManager(storeDir, map[string]string{"bomtree": srcRepo})
+	r2, err := mgr2.ResolveAndFetch(ctx, "bomtree", "daily", "")
+	if err != nil {
+		t.Fatalf("refreshed ResolveAndFetch(daily) error: %v", err)
+	}
+	if r2.CommitSHA != c3 {
+		t.Fatalf("got refreshed daily SHA %s, want %s", r2.CommitSHA, c3)
+	}
+	data, err := (&RepoFS{Root: r2.TreeDir}).ReadFile("pkgs/f/ffmpeg/BUILD.bt")
+	if err != nil {
+		t.Fatalf("expected pkgs/f/ffmpeg/BUILD.bt in refreshed daily tree: %v", err)
+	}
+	if !strings.Contains(string(data), "ffmpeg") {
+		t.Fatalf("unexpected BUILD.bt content: %q", string(data))
+	}
+
+	// Simulate offline by removing the upstream repo; cached daily must still resolve to c3.
+	if err := os.RemoveAll(srcRepo); err != nil {
+		t.Fatal(err)
+	}
+	mgr3 := NewManager(storeDir, map[string]string{"bomtree": srcRepo})
+	r3, err := mgr3.ResolveAndFetch(ctx, "bomtree", "daily", "")
+	if err != nil {
+		t.Fatalf("offline ResolveAndFetch(daily) error: %v", err)
+	}
+	if r3.CommitSHA != c3 {
+		t.Fatalf("got offline cached daily SHA %s, want %s", r3.CommitSHA, c3)
+	}
+}
+
+

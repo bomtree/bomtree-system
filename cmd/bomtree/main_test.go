@@ -140,8 +140,8 @@ func TestEvalGraphHelperAutoDetectsWorkspace(t *testing.T) {
 
 func TestDefaultImplicitRevs(t *testing.T) {
 	revs := defaultImplicitRevs("")
-	if len(revs) != 1 || revs["bomtree"] != "main" {
-		t.Fatalf("expected {\"bomtree\": \"main\"} when no workspace, got %+v", revs)
+	if len(revs) != 1 || revs["bomtree"] != "daily" {
+		t.Fatalf("expected {\"bomtree\": \"daily\"} when no workspace, got %+v", revs)
 	}
 	if got := defaultImplicitRevs("bomtree.bt"); got != nil {
 		t.Fatalf("expected nil when workspace is present, got %+v", got)
