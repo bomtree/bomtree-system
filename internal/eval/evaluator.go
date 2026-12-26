@@ -446,7 +446,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 	rfs := &repo.RepoFS{Root: rr.TreeDir}
 	src, err := rfs.ReadFile(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("reading %s from %s@%s: %w", filePath, rr.URL, rr.CommitSHA[:7], err)
+		return nil, fmt.Errorf("reading %s from %s@%s: %w", filePath, rr.URL, shortSHA(rr.CommitSHA), err)
 	}
 
 	var defs []*PackageDef
