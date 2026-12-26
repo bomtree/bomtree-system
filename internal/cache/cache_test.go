@@ -3,7 +3,11 @@ package cache
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -404,4 +408,121 @@ func TestPullRealisationSplitFiltering(t *testing.T) {
 		t.Fatalf("unexpected stats3: %+v", stats3)
 	}
 }
+
+func TestS3SigV4CanonicalPathAndSignature(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/bomtree-cache/realisations/abc.json", "/bomtree-cache/realisations/abc.json"},
+		{"/", "/"},
+		{"/bucket/a b/c+d.json", "/bucket/a%20b/c%2Bd.json"},
+	}
+	for _, tc := range cases {
+		if got := awsEncodePath(tc.in); got != tc.want {
+			t.Errorf("awsEncodePath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	ctx := context.Background()
+	fixedTime := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	amzDate := "20261226T100000Z"
+	dateStamp := "20261226"
+	region := "auto"
+	accessKey := "TESTACCESSKEY"
+	secretKey := "TESTSECRETKEY"
+
+	expectedAuth := func(method, canonURI, host string, body []byte) string {
+		payloadHash := emptySHA256
+		if len(body) > 0 {
+			sum := sha256.Sum256(body)
+			payloadHash = hex.EncodeToString(sum[:])
+		}
+		canonReq := strings.Join([]string{
+			method,
+			canonURI,
+			"",
+			fmt.Sprintf("host:%s\nx-amz-content-sha256:%s\nx-amz-date:%s\n", strings.ToLower(host), payloadHash, amzDate),
+			"host;x-amz-content-sha256;x-amz-date",
+			payloadHash,
+		}, "\n")
+		crHash := sha256.Sum256([]byte(canonReq))
+		scope := fmt.Sprintf("%s/%s/s3/aws4_request", dateStamp, region)
+		sts := strings.Join([]string{"AWS4-HMAC-SHA256", amzDate, scope, hex.EncodeToString(crHash[:])}, "\n")
+		mac := func(k []byte, d string) []byte {
+			h := hmac.New(sha256.New, k)
+			_, _ = h.Write([]byte(d))
+			return h.Sum(nil)
+		}
+		kSigning := mac(mac(mac(mac([]byte("AWS4"+secretKey), dateStamp), region), "s3"), "aws4_request")
+		sig := hex.EncodeToString(mac(kSigning, sts))
+		return fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=%s",
+			accessKey, scope, sig)
+	}
+
+	var gotMethod, gotPath, gotHost, gotAuth string
+	var gotBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.EscapedPath()
+		gotHost = r.Host
+		gotAuth = r.Header.Get("Authorization")
+		gotBody = nil
+		if r.Body != nil {
+			buf := new(bytes.Buffer)
+			_, _ = buf.ReadFrom(r.Body)
+			gotBody = buf.Bytes()
+		}
+		if r.URL.Query().Get("fail") == "1" || strings.HasSuffix(r.URL.Path, "denied.json") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<Error><Code>SignatureDoesNotMatch</Code></Error>"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	s3b := &S3Backend{
+		Bucket:    "bomtree-cache",
+		Region:    region,
+		Endpoint:  srv.URL,
+		AccessKey: accessKey,
+		SecretKey: secretKey,
+		Client:    srv.Client(),
+		Now:       func() time.Time { return fixedTime },
+	}
+
+	// Verify GET exact SigV4 signature includes leading slash.
+	data, err := s3b.Get(ctx, "realisations/abc.json")
+	if err != nil {
+		t.Fatalf("S3 GET failed: %v", err)
+	}
+	if string(data) != "ok" {
+		t.Fatalf("unexpected body: %q", string(data))
+	}
+	wantGet := expectedAuth(http.MethodGet, "/bomtree-cache/realisations/abc.json", gotHost, nil)
+	if gotMethod != http.MethodGet || gotPath != "/bomtree-cache/realisations/abc.json" || gotAuth != wantGet {
+		t.Fatalf("GET mismatch:\n gotMethod=%s gotPath=%s\n gotAuth=%s\nwantAuth=%s", gotMethod, gotPath, gotAuth, wantGet)
+	}
+
+	// Verify PUT exact SigV4 signature includes leading slash.
+	payload := []byte(`{"hello":"r2"}`)
+	if err := s3b.Put(ctx, "realisations/abc.json", payload, "application/json"); err != nil {
+		t.Fatalf("S3 PUT failed: %v", err)
+	}
+	wantPut := expectedAuth(http.MethodPut, "/bomtree-cache/realisations/abc.json", gotHost, gotBody)
+	if gotMethod != http.MethodPut || gotPath != "/bomtree-cache/realisations/abc.json" || gotAuth != wantPut {
+		t.Fatalf("PUT mismatch:\n gotMethod=%s gotPath=%s\n gotAuth=%s\nwantAuth=%s", gotMethod, gotPath, gotAuth, wantPut)
+	}
+
+	// Verify 403 XML error body snippets are surfaced for both GET and PUT.
+	if _, err := s3b.Get(ctx, "realisations/denied.json"); err == nil || !strings.Contains(err.Error(), "SignatureDoesNotMatch") {
+		t.Fatalf("expected GET error to include SignatureDoesNotMatch snippet, got: %v", err)
+	}
+	if err := s3b.Put(ctx, "realisations/denied.json", payload, "application/json"); err == nil || !strings.Contains(err.Error(), "SignatureDoesNotMatch") {
+		t.Fatalf("expected PUT error to include SignatureDoesNotMatch snippet, got: %v", err)
+	}
+}
+
 

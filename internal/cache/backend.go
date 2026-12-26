@@ -371,7 +371,7 @@ func (b *S3Backend) signV4(req *http.Request, body []byte) error {
 	for _, k := range headerKeys {
 		val := req.Header.Get(k)
 		if k == "host" {
-			val = req.URL.Host
+			val = strings.ToLower(req.URL.Host)
 		}
 		canonHeaders.WriteString(k)
 		canonHeaders.WriteByte(':')
@@ -422,12 +422,12 @@ func hmacSHA256(key []byte, data string) []byte {
 
 func awsEncodePath(p string) string {
 	var b strings.Builder
-	for _, seg := range strings.Split(p, "/") {
-		if b.Len() > 0 {
+	for i, seg := range strings.Split(p, "/") {
+		if i > 0 {
 			b.WriteByte('/')
 		}
-		for i := 0; i < len(seg); i++ {
-			c := seg[i]
+		for j := 0; j < len(seg); j++ {
+			c := seg[j]
 			if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
 				c == '-' || c == '_' || c == '.' || c == '~' || c == '%' {
 				b.WriteByte(c)
@@ -437,6 +437,11 @@ func awsEncodePath(p string) string {
 		}
 	}
 	return b.String()
+}
+
+func readErrorSnippet(r io.Reader) string {
+	raw, _ := io.ReadAll(io.LimitReader(r, 512))
+	return strings.Join(strings.Fields(string(raw)), " ")
 }
 
 func (b *S3Backend) Get(ctx context.Context, relPath string) ([]byte, error) {
@@ -453,6 +458,9 @@ func (b *S3Backend) Get(ctx context.Context, relPath string) ([]byte, error) {
 		return nil, os.ErrNotExist
 	}
 	if resp.StatusCode != http.StatusOK {
+		if snippet := readErrorSnippet(resp.Body); snippet != "" {
+			return nil, fmt.Errorf("S3 GET %s: HTTP %s: %s", relPath, resp.Status, snippet)
+		}
 		return nil, fmt.Errorf("S3 GET %s: HTTP %s", relPath, resp.Status)
 	}
 	return io.ReadAll(resp.Body)
@@ -486,8 +494,11 @@ func (b *S3Backend) Put(ctx context.Context, relPath string, data []byte, conten
 	if err != nil {
 		return err
 	}
-	_ = resp.Body.Close()
+	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if snippet := readErrorSnippet(resp.Body); snippet != "" {
+			return fmt.Errorf("S3 PUT %s: HTTP %s: %s", relPath, resp.Status, snippet)
+		}
 		return fmt.Errorf("S3 PUT %s: HTTP %s", relPath, resp.Status)
 	}
 	return nil
