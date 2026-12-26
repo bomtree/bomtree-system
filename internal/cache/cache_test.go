@@ -1,11 +1,13 @@
 package cache
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -199,32 +201,105 @@ func TestMultiBuilderQuorumPushPullAndTamperRejection(t *testing.T) {
 		t.Fatalf("expected skipped blob on repeat pull, got %+v", pullStats2)
 	}
 
-	// Tamper a blob in the cache -> fresh store MUST reject before storing.
-	enc, _ := zstd.NewWriter(nil)
-	defer enc.Close()
-	tampered := enc.EncodeAll([]byte("evil-binary"), nil)
-	mu.Lock()
-	for k := range objs {
-		if strings.HasPrefix(k, "objects/") {
-			objs[k] = tampered
+	// Helper to build a zstd-compressed tar bundle for tamper tests.
+	makeBundle := func(entries []struct {
+		name string
+		body []byte
+	}) []byte {
+		var buf bytes.Buffer
+		zw, err := zstd.NewWriter(&buf)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	mu.Unlock()
-	if _, _, err := client.PullRealisation(ctx, store.New(t.TempDir()), inputHash, pol2); err == nil || !strings.Contains(err.Error(), "tampered") {
-		t.Fatalf("expected tampered blob error, got: %v", err)
+		tw := tar.NewWriter(zw)
+		for _, e := range entries {
+			if err := tw.WriteHeader(&tar.Header{
+				Format:   tar.FormatPAX,
+				Name:     e.name,
+				Typeflag: tar.TypeReg,
+				Mode:     0o644,
+				Size:     int64(len(e.body)),
+				ModTime:  time.Unix(0, 0).UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tw.Write(e.body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
 	}
 
-	// Tamper manifest in the cache -> MUST reject.
-	tamperedManifest := enc.EncodeAll([]byte(`{"format_version":1,"entries":[]}`), nil)
-	mu.Lock()
-	for k := range objs {
-		if strings.HasPrefix(k, "pkg/") {
-			objs[k] = tamperedManifest
-		}
+	outHash := r.Outputs["out"]
+	bundleKey := splitBundlePath(outHash, "out")
+	localM, err := stBuild1.ReadPkgManifestByHash(outHash, "out")
+	if err != nil {
+		t.Fatal(err)
 	}
+	validManifestJSON, err := json.Marshal(localM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobHex := store.TrimHashPrefix(localM.Entries[0].SHA256)
+
+	// 1. Tampered blob inside bundle -> fresh store MUST reject before storing manifest or blob.
+	tamperedBlobBundle := makeBundle([]struct {
+		name string
+		body []byte
+	}{
+		{name: "manifest.json", body: validManifestJSON},
+		{name: "blobs/" + blobHex, body: []byte("evil-binary")},
+	})
+	mu.Lock()
+	objs[bundleKey] = tamperedBlobBundle
+	mu.Unlock()
+	stTamperedBlob := store.New(t.TempDir())
+	if _, _, err := client.PullRealisation(ctx, stTamperedBlob, inputHash, pol2); err == nil || !strings.Contains(err.Error(), "tampered") {
+		t.Fatalf("expected tampered blob error, got: %v", err)
+	}
+	if _, err := stTamperedBlob.ReadPkgManifestByHash(outHash, "out"); !os.IsNotExist(err) {
+		t.Fatalf("expected tampered bundle manifest NOT to be committed, err=%v", err)
+	}
+	if stTamperedBlob.HasBlob(blobHex) {
+		t.Fatal("expected tampered blob NOT to be committed")
+	}
+
+	// 2. Tampered manifest inside bundle -> MUST reject.
+	tamperedManifestBundle := makeBundle([]struct {
+		name string
+		body []byte
+	}{
+		{name: "manifest.json", body: []byte(`{"format_version":1,"entries":[]}`)},
+	})
+	mu.Lock()
+	objs[bundleKey] = tamperedManifestBundle
 	mu.Unlock()
 	if _, _, err := client.PullRealisation(ctx, store.New(t.TempDir()), inputHash, pol2); err == nil || !strings.Contains(err.Error(), "tampered") {
 		t.Fatalf("expected tampered manifest error, got: %v", err)
+	}
+
+	// 3. Valid manifest with required blob omitted from bundle -> MUST reject before committing manifest.
+	missingBlobBundle := makeBundle([]struct {
+		name string
+		body []byte
+	}{
+		{name: "manifest.json", body: validManifestJSON},
+	})
+	mu.Lock()
+	objs[bundleKey] = missingBlobBundle
+	mu.Unlock()
+	stMissingBlob := store.New(t.TempDir())
+	if _, _, err := client.PullRealisation(ctx, stMissingBlob, inputHash, pol2); err == nil || !strings.Contains(err.Error(), "missing blob") {
+		t.Fatalf("expected missing blob error, got: %v", err)
+	}
+	if _, err := stMissingBlob.ReadPkgManifestByHash(outHash, "out"); !os.IsNotExist(err) {
+		t.Fatalf("expected incomplete bundle manifest NOT to be committed, err=%v", err)
 	}
 }
 
@@ -525,4 +600,221 @@ func TestS3SigV4CanonicalPathAndSignature(t *testing.T) {
 	}
 }
 
+func TestPerSplitBundleRequestCountAndDeduplication(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := &TrustPolicy{
+		Keys:   map[string]*store.Verifier{"b1": pub},
+		Quorum: 1,
+	}
 
+	stSrc := store.New(t.TempDir())
+	if err := stSrc.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build "out" split with 10 unique blobs + 1 duplicate entry sharing blob 0.
+	var outEntries []store.Entry
+	var outBlobHashes []string
+	for i := 0; i < 10; i++ {
+		body := []byte(fmt.Sprintf("out-file-content-%02d", i))
+		h, sz, err := stSrc.PutBlob(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		outBlobHashes = append(outBlobHashes, h)
+		outEntries = append(outEntries, store.Entry{
+			Path:   fmt.Sprintf("usr/bin/tool-%02d", i),
+			Type:   "reg",
+			Mode:   0o755,
+			Size:   sz,
+			SHA256: h,
+		})
+	}
+	dupBody := []byte("out-file-content-00")
+	dupHash, dupSz, err := stSrc.PutBlob(bytes.NewReader(dupBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outEntries = append(outEntries, store.Entry{
+		Path:   "usr/bin/tool-dup",
+		Type:   "reg",
+		Mode:   0o755,
+		Size:   dupSz,
+		SHA256: dupHash,
+	})
+
+	// Build "dev" split with 5 unique blobs.
+	var devEntries []store.Entry
+	for i := 0; i < 5; i++ {
+		body := []byte(fmt.Sprintf("dev-header-content-%02d", i))
+		h, sz, err := stSrc.PutBlob(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		devEntries = append(devEntries, store.Entry{
+			Path:   fmt.Sprintf("usr/include/h-%02d.h", i),
+			Type:   "reg",
+			Mode:   0o644,
+			Size:   sz,
+			SHA256: h,
+		})
+	}
+
+	outputs := make(map[string]string, 2)
+	for split, entries := range map[string][]store.Entry{"out": outEntries, "dev": devEntries} {
+		m := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "binary",
+			Package:       "bundlepkg",
+			Version:       "1.0.0",
+			Output:        split,
+			TargetArch:    "x86_64",
+			Entries:       entries,
+		}
+		h, err := m.ComputeOutputHash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.OutputHash = h
+		if _, err := stSrc.WritePkgManifest(m); err != nil {
+			t.Fatal(err)
+		}
+		outputs[split] = h
+	}
+
+	inputHash := "sha256:" + strings.Repeat("e", 64)
+	r := &store.Realisation{
+		FormatVersion:      store.FormatVersion,
+		InputHash:          inputHash,
+		EffectiveInputHash: inputHash,
+		Package:            "bundlepkg",
+		Version:            "1.0.0",
+		TargetArch:         "x86_64",
+		Outputs:            outputs,
+	}
+	if err := stSrc.WriteRealisation(inputHash, r); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	objs := make(map[string][]byte)
+	var getPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		key := strings.TrimPrefix(req.URL.Path, "/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.Method {
+		case http.MethodHead:
+			if _, ok := objs[key]; !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			getPaths = append(getPaths, key)
+			data, ok := objs[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write(data)
+		case http.MethodPut:
+			var buf bytes.Buffer
+			_, _ = buf.ReadFrom(req.Body)
+			objs[key] = buf.Bytes()
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ps, err := client.PushRealisation(ctx, stSrc, inputHash, priv, "ci", "b1")
+	if err != nil {
+		t.Fatalf("PushRealisation: %v", err)
+	}
+	if ps.UploadedManifests != 2 || ps.UploadedBlobs != 15 {
+		t.Fatalf("expected 2 uploaded manifests and 15 unique blobs, got %+v", ps)
+	}
+
+	inHex := store.TrimHashPrefix(inputHash)
+	wantKeys := map[string]bool{
+		"cache-info.json":                      true,
+		splitBundlePath(outputs["out"], "out"): true,
+		splitBundlePath(outputs["dev"], "dev"): true,
+		"realisations/" + inHex + ".json":      true,
+	}
+	mu.Lock()
+	if len(objs) != len(wantKeys) {
+		t.Fatalf("unexpected remote keys (%d): %v", len(objs), objs)
+	}
+	for k := range objs {
+		if strings.HasPrefix(k, "objects/") {
+			t.Fatalf("unexpected legacy objects/ key in remote cache: %q", k)
+		}
+		if !wantKeys[k] {
+			t.Fatalf("unexpected remote key: %q", k)
+		}
+	}
+	var info CacheInfo
+	if err := json.Unmarshal(objs["cache-info.json"], &info); err != nil {
+		t.Fatalf("unmarshaling cache-info.json: %v", err)
+	}
+	if info.FormatVersion != 1 {
+		t.Fatalf("expected cache-info format_version=1, got %+v", info)
+	}
+	getPaths = nil
+	mu.Unlock()
+
+	// Pulling "out" into a fresh store must take exactly 2 GET requests (realisation + bundle).
+	stDst := store.New(t.TempDir())
+	_, stats1, err := client.PullRealisation(ctx, stDst, inputHash, policy, "out")
+	if err != nil {
+		t.Fatalf("PullRealisation(out): %v", err)
+	}
+	mu.Lock()
+	got1 := append([]string(nil), getPaths...)
+	getPaths = nil
+	mu.Unlock()
+	if len(got1) != 2 {
+		t.Fatalf("expected exactly 2 GET requests for out split, got %d: %v", len(got1), got1)
+	}
+	if got1[0] != "realisations/"+inHex+".json" || got1[1] != splitBundlePath(outputs["out"], "out") {
+		t.Fatalf("unexpected GET sequence: %v", got1)
+	}
+	if stats1.DownloadedManifests != 1 || stats1.DownloadedBlobs != 10 {
+		t.Fatalf("unexpected pull stats1: %+v", stats1)
+	}
+	for _, h := range outBlobHashes {
+		if !stDst.HasBlob(h) {
+			t.Fatalf("expected blob %s in local store", h)
+		}
+	}
+	if _, err := stDst.ReadPkgManifestByHash(outputs["dev"], "dev"); !os.IsNotExist(err) {
+		t.Fatalf("expected dev manifest NOT to be pulled, err=%v", err)
+	}
+
+	// Repeating PullRealisation(out) must take only 1 GET (realisation only; bundle skipped).
+	_, stats2, err := client.PullRealisation(ctx, stDst, inputHash, policy, "out")
+	if err != nil {
+		t.Fatalf("PullRealisation(out) repeat: %v", err)
+	}
+	mu.Lock()
+	got2 := append([]string(nil), getPaths...)
+	mu.Unlock()
+	if len(got2) != 1 || got2[0] != "realisations/"+inHex+".json" {
+		t.Fatalf("expected only 1 GET (realisation) on repeat pull, got %v", got2)
+	}
+	if stats2.SkippedManifests != 1 || stats2.SkippedBlobs != 10 || stats2.DownloadedManifests != 0 || stats2.DownloadedBlobs != 0 {
+		t.Fatalf("unexpected pull stats2: %+v", stats2)
+	}
+}

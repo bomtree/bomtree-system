@@ -232,6 +232,62 @@ func (s *Store) PutBlob(r io.Reader) (sha256Hex string, size int64, err error) {
 	return sum, n, nil
 }
 
+// PutVerifiedBlob streams r into a temporary file, verifies its SHA-256 matches
+// expectedSHA256 before committing it into objects/, and deletes the temp file on mismatch.
+func (s *Store) PutVerifiedBlob(r io.Reader, expectedSHA256 string) (size int64, err error) {
+	want := TrimHashPrefix(expectedSHA256)
+	if err := s.EnsureDirs(); err != nil {
+		return 0, err
+	}
+	tmpPath, err := s.tempFilePath("blob-")
+	if err != nil {
+		return 0, err
+	}
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hasher), r)
+	if err != nil {
+		_ = f.Close()
+		return 0, err
+	}
+	if err := f.Close(); err != nil {
+		return 0, err
+	}
+
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if got != want {
+		return 0, fmt.Errorf("tampered blob: got sha256:%s, expected sha256:%s", got, want)
+	}
+	if s.HasBlob(want) {
+		return n, nil
+	}
+	if err := os.Chmod(tmpPath, 0o444); err != nil {
+		return 0, err
+	}
+	dst := s.ObjectPath(want)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		if s.HasBlob(want) {
+			return n, nil
+		}
+		return 0, err
+	}
+	cleanup = false
+	return n, nil
+}
+
 // PutBlobFromFile ingests a local file into objects/.
 func (s *Store) PutBlobFromFile(path string) (sha256Hex string, size int64, err error) {
 	f, err := os.Open(path)
