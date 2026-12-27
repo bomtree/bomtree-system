@@ -29,6 +29,7 @@ type PackageDef struct {
 	PURL         string
 	Homepage     string
 	Maintainer   string
+	Description  string
 	Aliases      map[string]string
 	Default      bool
 	Source       SourceSpec
@@ -341,6 +342,7 @@ func (e *Evaluator) resolveTarget(
 		PURL:         def.PURL,
 		Homepage:     def.Homepage,
 		Maintainer:   def.Maintainer,
+		Description:  def.Description,
 		HostOS:       host.OS,
 		HostArch:     host.Arch,
 		TargetOS:     nodeTargetOS,
@@ -477,6 +479,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			purl        string
 			homepage    string
 			maintainer  string
+			description string
 			featuresV   starlark.Value = starlark.None
 			outputsV    starlark.Value = starlark.None
 			buildDepsV  starlark.Value = starlark.None
@@ -498,6 +501,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"purl?", &purl,
 			"homepage?", &homepage,
 			"maintainer?", &maintainer,
+			"description?", &description,
 			"features?", &featuresV,
 			"outputs?", &outputsV,
 			"build_deps?", &buildDepsV,
@@ -528,6 +532,10 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 				return nil, fmt.Errorf("package(%q:%s): invalid homepage %q (must be an http:// or https:// URL)", name, version, homepage)
 			}
 		}
+		if strings.ContainsAny(description, "\r\n") {
+			return nil, fmt.Errorf("package(%q:%s): invalid description (must be a single line)", name, version)
+		}
+		description = strings.TrimSpace(description)
 
 		srcSpec, err := unpackSourceSpec(srcV)
 		if err != nil {
@@ -554,6 +562,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			PURL:         purl,
 			Homepage:     homepage,
 			Maintainer:   maintainer,
+			Description:  description,
 			Aliases:      aliases,
 			Default:      isDefault,
 			Source:       srcSpec,

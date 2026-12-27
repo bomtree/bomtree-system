@@ -90,6 +90,9 @@ func ExportCycloneDX(g *eval.Graph, st *store.Store, opts Options) ([]byte, erro
 		if n.PURL != "" {
 			comp["purl"] = n.PURL
 		}
+		if n.Description != "" {
+			comp["description"] = n.Description
+		}
 		if n.License != "" {
 			comp["licenses"] = []map[string]any{
 				{"expression": n.License},

@@ -191,6 +191,9 @@ func ExportSPDX3(g *eval.Graph, st *store.Store, opts Options) ([]byte, error) {
 		if n.Homepage != "" {
 			pkg["software_homePage"] = n.Homepage
 		}
+		if n.Description != "" {
+			pkg["summary"] = n.Description
+		}
 		graph = append(graph, pkg)
 	}
 
