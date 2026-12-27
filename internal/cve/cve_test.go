@@ -167,6 +167,376 @@ func TestIsVersionAffected(t *testing.T) {
 			},
 			want: false,
 		},
+		// CVE-2026-86036 exact range: ">= 4.3.0 < 4.9.4"
+		{
+			name: "space separated inline range below",
+			ver:  "4.2.9",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 < 4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "space separated inline range lower bound inclusive",
+			ver:  "4.3.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 < 4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "space separated inline range inside upper",
+			ver:  "4.9.3",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 < 4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "space separated inline range upper bound exclusive",
+			ver:  "4.9.4",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 < 4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "space separated inline range above (weechat 4.10.6)",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 < 4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		// Compact / no-space compound ranges
+		{
+			name: "compact range with space match",
+			ver:  "4.5.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">=4.3.0 <4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "compact range with space above",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">=4.3.0 <4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "compact range no space match",
+			ver:  "4.5.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">=4.3.0<4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "compact range no space above",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">=4.3.0<4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		// && and `and` conjunctions
+		{
+			name: "ampersand conjunction match",
+			ver:  "4.5.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 && < 4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "ampersand conjunction above",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 && < 4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "and keyword conjunction match",
+			ver:  "4.5.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 and < 4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "and keyword conjunction above",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 AND < 4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		// || union ranges
+		{
+			name: "union range branch 1 match",
+			ver:  "1.2.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 1.0.0 < 1.5.0 || >= 2.0.0 < 2.5.0", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "union range gap",
+			ver:  "1.7.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 1.0.0 < 1.5.0 || >= 2.0.0 < 2.5.0", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "union range branch 2 match",
+			ver:  "2.1.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 1.0.0 < 1.5.0 || >= 2.0.0 < 2.5.0", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "union range above",
+			ver:  "2.5.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 1.0.0 < 1.5.0 || >= 2.0.0 < 2.5.0", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "union range with exact version branch",
+			ver:  "3.0.1",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 1.0.0 < 1.5.0 || 3.0.1", Status: "affected"}},
+			},
+			want: true,
+		},
+		// != operator
+		{
+			name: "not equal excludes version",
+			ver:  "1.2.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 1.0.0 != 1.2.0 < 2.0.0", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "not equal allows other version in range",
+			ver:  "1.3.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 1.0.0 != 1.2.0 < 2.0.0", Status: "affected"}},
+			},
+			want: true,
+		},
+		// Hyphen range and prerelease non-regression
+		{
+			name: "hyphen range below",
+			ver:  "4.2.9",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0 - 4.9.3", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "hyphen range lower inclusive",
+			ver:  "4.3.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0 - 4.9.3", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "hyphen range upper inclusive",
+			ver:  "4.9.3",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0 - 4.9.3", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "hyphen range above upper",
+			ver:  "4.9.4",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0 - 4.9.3", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "hyphen range far above",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0 - 4.9.3", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "prerelease exact version not treated as hyphen range",
+			ver:  "1.24.0-0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "1.24.0-0", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "prerelease exact version does not match different version",
+			ver:  "1.24.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "1.24.0-0", Status: "affected"}},
+			},
+			want: false,
+		},
+		// Malformed expressions
+		{
+			name: "malformed comma only",
+			ver:  "1.0.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ",", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "malformed missing bound",
+			ver:  "1.0.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">=", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "malformed trailing token",
+			ver:  "4.5.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 foo", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "malformed dangling conjunction",
+			ver:  "4.5.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0 &&", Status: "affected"}},
+			},
+			want: false,
+		},
+		// Inline operator in Version with LessThan
+		{
+			name: "inline gte in Version with LessThan matches inside",
+			ver:  "4.3.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0", LessThan: "4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "inline gte in Version with LessThan rejects above",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: ">= 4.3.0", LessThan: "4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "inline gt in Version with LessThan excludes lower",
+			ver:  "4.3.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "> 4.3.0", LessThan: "4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		{
+			name: "inline gt in Version with LessThan includes higher",
+			ver:  "4.3.1",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "> 4.3.0", LessThan: "4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		// Redundant operator in LessThan
+		{
+			name: "redundant operator in LessThan match",
+			ver:  "4.9.3",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0", LessThan: "< 4.9.4", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "redundant operator in LessThan excluded",
+			ver:  "4.9.4",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0", LessThan: "< 4.9.4", Status: "affected"}},
+			},
+			want: false,
+		},
+		// Wildcard in LessThanOrEqual
+		{
+			name: "wildcard lte numeric patch match",
+			ver:  "4.9.3",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0", LessThanOrEqual: "4.9.*", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "wildcard lte alpha suffix match",
+			ver:  "4.9a",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0", LessThanOrEqual: "4.9.*", Status: "affected"}},
+			},
+			want: true,
+		},
+		{
+			name: "wildcard lte next minor excluded",
+			ver:  "4.10.0",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0", LessThanOrEqual: "4.9.*", Status: "affected"}},
+			},
+			want: false,
+		},
+		// Placeholder upper bound
+		{
+			name: "placeholder upper bound none ignored",
+			ver:  "4.10.6",
+			aff: Affected{
+				Versions: []VersionEntry{{Version: "4.3.0", LessThan: "none", Status: "affected"}},
+			},
+			want: false,
+		},
+		// Out-of-order Changes
+		{
+			name: "out of order changes unaffected at latest",
+			ver:  "2.1.0",
+			aff: Affected{
+				Versions: []VersionEntry{{
+					Version: "1.0.0",
+					Status:  "affected",
+					Changes: []VersionChange{
+						{At: "2.0.0", Status: "unaffected"},
+						{At: "1.5.0", Status: "affected"},
+					},
+				}},
+			},
+			want: false,
+		},
+		{
+			name: "out of order changes affected between transitions",
+			ver:  "1.6.0",
+			aff: Affected{
+				Versions: []VersionEntry{{
+					Version: "1.0.0",
+					Status:  "affected",
+					Changes: []VersionChange{
+						{At: "2.0.0", Status: "unaffected"},
+						{At: "1.5.0", Status: "affected"},
+					},
+				}},
+			},
+			want: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -176,6 +546,42 @@ func TestIsVersionAffected(t *testing.T) {
 				t.Errorf("IsVersionAffected(%q, %+v) = %v, want %v", tc.ver, tc.aff, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestCVE202686036WeechatRange(t *testing.T) {
+	pkgs := []eval.PackageSummary{
+		{Name: "weechat", Version: "4.2.9", Kind: "binary"},
+		{Name: "weechat", Version: "4.3.0", Kind: "binary"},
+		{Name: "weechat", Version: "4.9.3", Kind: "binary"},
+		{Name: "weechat", Version: "4.9.4", Kind: "binary"},
+		{Name: "weechat", Version: "4.10.6", Kind: "binary"},
+	}
+	feed := &Feed{
+		Records: []*Record{
+			{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-86036", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:  "weechat",
+							Product: "weechat",
+							Versions: []VersionEntry{
+								{Version: ">= 4.3.0 < 4.9.4", Status: "affected"},
+							},
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	matches := Check(pkgs, feed)
+	if len(matches) != 2 {
+		t.Fatalf("expected 2 matches (4.3.0 and 4.9.3), got %d: %+v", len(matches), matches)
+	}
+	if matches[0].Version != "4.3.0" || matches[1].Version != "4.9.3" {
+		t.Errorf("got matched versions [%s, %s], want [4.3.0, 4.9.3]", matches[0].Version, matches[1].Version)
 	}
 }
 

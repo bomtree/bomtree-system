@@ -144,7 +144,7 @@ func CompareVersions(a, b string) int {
 
 func isUnboundedLower(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "", "0", "*", "n/a", "unspecified", "all", "before", "unknown":
+	case "", "0", "*", "n/a", "unspecified", "all", "before", "unknown", "none", "-":
 		return true
 	default:
 		return false
@@ -153,7 +153,7 @@ func isUnboundedLower(v string) bool {
 
 func isUnboundedUpper(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "*", "n/a", "unspecified", "unknown":
+	case "*", "n/a", "unspecified", "unknown", "none", "tbd", "-":
 		return true
 	default:
 		return false
@@ -162,11 +162,16 @@ func isUnboundedUpper(v string) bool {
 
 func isPlaceholderVersion(v string) bool {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "", "n/a", "unspecified", "unknown":
+	case "", "n/a", "unspecified", "unknown", "none", "tbd", "-":
 		return true
 	default:
 		return false
 	}
+}
+
+func isWildcardVersion(v string) bool {
+	p := strings.TrimSpace(v)
+	return strings.HasSuffix(p, ".*") || strings.HasSuffix(p, ".x") || strings.HasSuffix(p, ".X")
 }
 
 // matchVersionWildcard checks patterns such as "3.3.*" or "1.2.x".
@@ -175,7 +180,7 @@ func matchVersionWildcard(pkgVer, pattern string) bool {
 	if len(p) >= 2 && (p[0] == 'v' || p[0] == 'V') && unicode.IsDigit(rune(p[1])) {
 		p = p[1:]
 	}
-	if !strings.HasSuffix(p, ".*") && !strings.HasSuffix(p, ".x") && !strings.HasSuffix(p, ".X") {
+	if !isWildcardVersion(p) {
 		return false
 	}
 	prefix := p[:len(p)-1] // keep trailing "."
@@ -186,58 +191,255 @@ func matchVersionWildcard(pkgVer, pattern string) bool {
 	return strings.HasPrefix(v, prefix)
 }
 
-// matchInlineExpression handles version strings such as "< 8.10.0", "<= 1.2.3", ">= 1.0, < 2.0".
-func matchInlineExpression(pkgVer, expr string) (bool, bool) {
-	s := strings.TrimSpace(expr)
-	if !strings.ContainsAny(s, "<>=") {
+func isInlineRangeSep(b byte) bool {
+	switch b {
+	case ',', '<', '>', '=', '!', '&', '|':
+		return true
+	default:
+		return false
+	}
+}
+
+func isSingleVersionToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return false
+		}
+		if r < 128 && isInlineRangeSep(byte(r)) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasAndKeyword(s string, i int) bool {
+	if i+3 > len(s) || !strings.EqualFold(s[i:i+3], "and") {
+		return false
+	}
+	if i+3 == len(s) {
+		return false
+	}
+	next := s[i+3]
+	return next == ' ' || next == '\t' || next == '\n' || next == '\r' ||
+		next == '<' || next == '>' || next == '=' || next == '!'
+}
+
+func evalWildcardLE(pkgVer, bound string) bool {
+	if matchVersionWildcard(pkgVer, bound) {
+		return true
+	}
+	base := strings.TrimSpace(bound)
+	base = base[:len(base)-2] // strip ".*" / ".x" / ".X"
+	pa := parseVersion(pkgVer)
+	pb := parseVersion(base)
+	if len(pb.core) == 0 {
+		return CompareVersions(pkgVer, bound) <= 0
+	}
+	// Compare up to the wildcard prefix length so suffixes like "4.9a" stay <= "4.9.*".
+	coreA := pa.core
+	if len(coreA) > len(pb.core) {
+		coreA = coreA[:len(pb.core)]
+	}
+	return compareTokenLists(coreA, pb.core, true) <= 0
+}
+
+func evalComparator(pkgVer, op, bound string) bool {
+	if isWildcardVersion(bound) {
+		switch op {
+		case "==":
+			return matchVersionWildcard(pkgVer, bound)
+		case "!=":
+			return !matchVersionWildcard(pkgVer, bound)
+		case "<=":
+			return evalWildcardLE(pkgVer, bound)
+		}
+	}
+	cmp := CompareVersions(pkgVer, bound)
+	switch op {
+	case "<":
+		return cmp < 0
+	case "<=":
+		return cmp <= 0
+	case ">":
+		return cmp > 0
+	case ">=":
+		return cmp >= 0
+	case "==":
+		return cmp == 0
+	case "!=":
+		return cmp != 0
+	default:
+		return false
+	}
+}
+
+func evalInlineBranch(pkgVer, rawBranch string, allowExact bool) (bool, bool) {
+	branch := strings.TrimSpace(rawBranch)
+	if branch == "" {
 		return false, false
 	}
-	clauses := strings.Split(s, ",")
+
+	if strings.Contains(branch, " - ") {
+		parts := strings.Split(branch, " - ")
+		if len(parts) != 2 {
+			return false, false
+		}
+		low := strings.TrimSpace(parts[0])
+		high := strings.TrimSpace(parts[1])
+		if !isSingleVersionToken(low) || !isSingleVersionToken(high) {
+			return false, false
+		}
+		lowOK := isUnboundedLower(low) || CompareVersions(pkgVer, low) >= 0
+		highOK := isUnboundedUpper(high) || evalComparator(pkgVer, "<=", high)
+		return lowOK && highOK, true
+	}
+
+	if !strings.ContainsAny(branch, "<>=") {
+		if allowExact && isSingleVersionToken(branch) && strings.ContainsAny(branch, "0123456789") {
+			if isWildcardVersion(branch) {
+				return matchVersionWildcard(pkgVer, branch), true
+			}
+			return CompareVersions(pkgVer, branch) == 0, true
+		}
+		return false, false
+	}
+
 	matched := true
-	for _, rawClause := range clauses {
-		c := strings.TrimSpace(rawClause)
-		if c == "" {
+	clauseCount := 0
+	needClause := false
+	i := 0
+	for i < len(branch) {
+		for i < len(branch) && (branch[i] == ' ' || branch[i] == '\t' || branch[i] == '\n' || branch[i] == '\r' || branch[i] == ',') {
+			i++
+		}
+		if i >= len(branch) {
+			break
+		}
+		if strings.HasPrefix(branch[i:], "&&") {
+			if clauseCount == 0 || needClause {
+				return false, false
+			}
+			needClause = true
+			i += 2
 			continue
 		}
-		var op, bound string
+		if clauseCount > 0 && hasAndKeyword(branch, i) {
+			if needClause {
+				return false, false
+			}
+			needClause = true
+			i += 3
+			continue
+		}
+
+		var op string
 		switch {
-		case strings.HasPrefix(c, "<="):
-			op, bound = "<=", strings.TrimSpace(c[2:])
-		case strings.HasPrefix(c, ">="):
-			op, bound = ">=", strings.TrimSpace(c[2:])
-		case strings.HasPrefix(c, "=="):
-			op, bound = "==", strings.TrimSpace(c[2:])
-		case strings.HasPrefix(c, "<"):
-			op, bound = "<", strings.TrimSpace(c[1:])
-		case strings.HasPrefix(c, ">"):
-			op, bound = ">", strings.TrimSpace(c[1:])
-		case strings.HasPrefix(c, "="):
-			op, bound = "==", strings.TrimSpace(c[1:])
+		case strings.HasPrefix(branch[i:], "<="):
+			op = "<="
+			i += 2
+		case strings.HasPrefix(branch[i:], ">="):
+			op = ">="
+			i += 2
+		case strings.HasPrefix(branch[i:], "=="):
+			op = "=="
+			i += 2
+		case strings.HasPrefix(branch[i:], "!="):
+			op = "!="
+			i += 2
+		case strings.HasPrefix(branch[i:], "<"):
+			op = "<"
+			i++
+		case strings.HasPrefix(branch[i:], ">"):
+			op = ">"
+			i++
+		case strings.HasPrefix(branch[i:], "="):
+			op = "=="
+			i++
 		default:
 			return false, false
 		}
+
+		for i < len(branch) && (branch[i] == ' ' || branch[i] == '\t' || branch[i] == '\n' || branch[i] == '\r') {
+			i++
+		}
+		start := i
+		for i < len(branch) && branch[i] != ' ' && branch[i] != '\t' && branch[i] != '\n' && branch[i] != '\r' && !isInlineRangeSep(branch[i]) {
+			i++
+		}
+		bound := branch[start:i]
 		if bound == "" {
 			return false, false
 		}
-		cmp := CompareVersions(pkgVer, bound)
-		ok := false
-		switch op {
-		case "<":
-			ok = cmp < 0
-		case "<=":
-			ok = cmp <= 0
-		case ">":
-			ok = cmp > 0
-		case ">=":
-			ok = cmp >= 0
-		case "==":
-			ok = cmp == 0
-		}
-		if !ok {
+		if !evalComparator(pkgVer, op, bound) {
 			matched = false
 		}
+		clauseCount++
+		needClause = false
+	}
+
+	if clauseCount == 0 || needClause {
+		return false, false
 	}
 	return matched, true
+}
+
+// matchInlineExpression handles version strings such as "< 8.10.0", "<= 1.2.3",
+// ">= 1.0, < 2.0", ">= 4.3.0 < 4.9.4", ">= 1.0 && < 2.0 || >= 3.0 < 4.0", and "4.3.0 - 4.9.3".
+func matchInlineExpression(pkgVer, expr string) (bool, bool) {
+	s := strings.TrimSpace(expr)
+	if !strings.ContainsAny(s, "<>=") && !strings.Contains(s, "||") && !strings.Contains(s, " - ") {
+		return false, false
+	}
+	hasComparator := strings.ContainsAny(s, "<>=")
+	branches := strings.Split(s, "||")
+	allowExact := len(branches) > 1
+	anyMatched := false
+	for _, b := range branches {
+		matched, ok := evalInlineBranch(pkgVer, b, allowExact)
+		if !ok {
+			return false, hasComparator
+		}
+		if matched {
+			anyMatched = true
+		}
+	}
+	return anyMatched, true
+}
+
+func lowerBoundMatches(pkgVer, ver string) bool {
+	if isUnboundedLower(ver) {
+		return true
+	}
+	if ok, isExpr := matchInlineExpression(pkgVer, ver); isExpr {
+		return ok
+	}
+	return CompareVersions(pkgVer, ver) >= 0
+}
+
+func upperBoundMatches(pkgVer, bound string, inclusive bool) (bool, string) {
+	b := strings.TrimSpace(bound)
+	switch {
+	case strings.HasPrefix(b, "<="):
+		inclusive = true
+		b = strings.TrimSpace(b[2:])
+	case strings.HasPrefix(b, "<"):
+		inclusive = false
+		b = strings.TrimSpace(b[1:])
+	}
+	if b == "" || isUnboundedUpper(b) {
+		return false, ""
+	}
+	op := "<"
+	if inclusive {
+		op = "<="
+	}
+	if !evalComparator(pkgVer, op, b) {
+		return false, ""
+	}
+	return true, op + " " + b
 }
 
 func isGitCommitHash(s string) bool {
@@ -265,20 +467,20 @@ func versionEntryBoundsMatch(pkgVer string, ve VersionEntry) (bool, string) {
 	}
 
 	if lt != "" && !isUnboundedUpper(lt) {
-		if !isUnboundedLower(ver) && CompareVersions(pkgVer, ver) < 0 {
+		if !lowerBoundMatches(pkgVer, ver) {
 			return false, ""
 		}
-		if CompareVersions(pkgVer, lt) < 0 {
-			return true, formatRange(ver, "< "+lt)
+		if ok, upperStr := upperBoundMatches(pkgVer, lt, false); ok {
+			return true, formatRange(ver, upperStr)
 		}
 		return false, ""
 	}
 	if lte != "" && !isUnboundedUpper(lte) {
-		if !isUnboundedLower(ver) && CompareVersions(pkgVer, ver) < 0 {
+		if !lowerBoundMatches(pkgVer, ver) {
 			return false, ""
 		}
-		if CompareVersions(pkgVer, lte) <= 0 {
-			return true, formatRange(ver, "<= "+lte)
+		if ok, upperStr := upperBoundMatches(pkgVer, lte, true); ok {
+			return true, formatRange(ver, upperStr)
 		}
 		return false, ""
 	}
@@ -287,7 +489,10 @@ func versionEntryBoundsMatch(pkgVer string, ve VersionEntry) (bool, string) {
 		if isUnboundedLower(ver) {
 			return true, "*"
 		}
-		if CompareVersions(pkgVer, ver) >= 0 {
+		if lowerBoundMatches(pkgVer, ver) {
+			if strings.ContainsAny(ver, "<>=") {
+				return true, ver
+			}
 			return true, ">= " + ver
 		}
 		return false, ""
@@ -297,9 +502,12 @@ func versionEntryBoundsMatch(pkgVer string, ve VersionEntry) (bool, string) {
 		return false, ""
 	}
 	if len(ve.Changes) > 0 {
-		if isUnboundedLower(ver) || CompareVersions(pkgVer, ver) >= 0 {
-			if isUnboundedLower(ver) {
-				return true, "*"
+		if isUnboundedLower(ver) {
+			return true, "*"
+		}
+		if lowerBoundMatches(pkgVer, ver) {
+			if strings.ContainsAny(ver, "<>=") {
+				return true, ver
 			}
 			return true, ">= " + ver
 		}
@@ -314,7 +522,7 @@ func versionEntryBoundsMatch(pkgVer string, ve VersionEntry) (bool, string) {
 		}
 		return false, ""
 	}
-	if strings.HasSuffix(ver, ".*") || strings.HasSuffix(ver, ".x") || strings.HasSuffix(ver, ".X") {
+	if isWildcardVersion(ver) {
 		if matchVersionWildcard(pkgVer, ver) {
 			return true, ver
 		}
@@ -330,6 +538,9 @@ func formatRange(lower, upper string) string {
 	if isUnboundedLower(lower) {
 		return upper
 	}
+	if strings.ContainsAny(lower, "<>=") {
+		return fmt.Sprintf("%s, %s", lower, upper)
+	}
 	return fmt.Sprintf(">= %s, %s", lower, upper)
 }
 
@@ -342,13 +553,17 @@ func statusAtVersion(pkgVer string, ve VersionEntry) (string, bool, string) {
 	if status == "" {
 		status = "affected"
 	}
+	var latestAt string
+	hasLatest := false
 	for _, ch := range ve.Changes {
 		at := strings.TrimSpace(ch.At)
 		if at == "" {
 			continue
 		}
-		if CompareVersions(pkgVer, at) >= 0 {
+		if CompareVersions(pkgVer, at) >= 0 && (!hasLatest || CompareVersions(at, latestAt) >= 0) {
 			if s := strings.ToLower(strings.TrimSpace(ch.Status)); s != "" {
+				hasLatest = true
+				latestAt = at
 				status = s
 				if status == "affected" {
 					rng = ">= " + at
