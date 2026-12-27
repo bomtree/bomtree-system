@@ -16,7 +16,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/store"
@@ -479,5 +481,61 @@ func TestFetchHTTPSTarballLzip(t *testing.T) {
 		t.Fatalf("expected unsafe tar path error, got: %v", err)
 	}
 }
+
+func TestDownloadToTempRetries(t *testing.T) {
+	origDelay := downloadRetryDelay
+	origAttempts := downloadMaxAttempts
+	downloadRetryDelay = time.Millisecond
+	downloadMaxAttempts = 3
+	t.Cleanup(func() {
+		downloadRetryDelay = origDelay
+		downloadMaxAttempts = origAttempts
+	})
+
+	payload := []byte("retry-ok\n")
+	sum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(sum[:])
+
+	var flakyHits atomic.Int32
+	var notFoundHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/flaky":
+			n := flakyHits.Add(1)
+			if n < 3 {
+				http.Error(w, "temporary error", http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write(payload)
+		case "/missing":
+			notFoundHits.Add(1)
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	tmpDir := t.TempDir()
+	p, gotHex, err := downloadToTemp(context.Background(), tmpDir, srv.URL+"/flaky")
+	if err != nil {
+		t.Fatalf("expected flaky download to succeed on retry, got: %v", err)
+	}
+	_ = os.Remove(p)
+	if gotHex != wantHex {
+		t.Fatalf("hash = %s, want %s", gotHex, wantHex)
+	}
+	if flakyHits.Load() != 3 {
+		t.Fatalf("flaky hits = %d, want 3", flakyHits.Load())
+	}
+
+	if _, _, err := downloadToTemp(context.Background(), tmpDir, srv.URL+"/missing"); err == nil {
+		t.Fatalf("expected 404 download to fail")
+	}
+	if notFoundHits.Load() != 1 {
+		t.Fatalf("404 hits = %d, want 1 (must not retry 404)", notFoundHits.Load())
+	}
+}
+
 
 
