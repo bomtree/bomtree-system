@@ -782,8 +782,8 @@ func TestLoadFeedZipAndNestedZip(t *testing.T) {
 		"delta.json":                   meta,
 	})
 	outer := makeZipBytes(t, map[string][]byte{
-		"inner.zip":                   inner,
-		"updates/CVE-2026-1001.json":  rec1New,
+		"inner.zip":                  inner,
+		"updates/CVE-2026-1001.json": rec1New,
 	})
 
 	zipPath := filepath.Join(t.TempDir(), "test.zip")
@@ -1112,3 +1112,105 @@ func TestMatcherSuppressesPatchedCVEs(t *testing.T) {
 	}
 }
 
+func TestMatcherIgnoresRedHatDistroADPEntries(t *testing.T) {
+	pkgs := []eval.PackageSummary{
+		{Name: "bind", Version: "9.18.48", Kind: "binary"},
+		{Name: "bind", Version: "9.18.50", Kind: "binary"},
+		{Name: "bind", Version: "9.20.22", Kind: "binary"},
+		{Name: "bind", Version: "9.20.32", Kind: "binary"},
+		{Name: "libfoo", Version: "2.0.0", Kind: "binary"},
+	}
+	m := NewMatcher(pkgs)
+
+	bindRec := &Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-5946", State: "PUBLISHED"},
+		Containers: Containers{
+			CNA: CNAContainer{
+				Affected: []Affected{{
+					Vendor:        "ISC",
+					Product:       "BIND 9",
+					DefaultStatus: "unaffected",
+					Versions: []VersionEntry{
+						{Version: "9.18.0", LessThanOrEqual: "9.18.48", Status: "affected", VersionType: "custom"},
+						{Version: "9.20.0", LessThanOrEqual: "9.20.22", Status: "affected", VersionType: "custom"},
+					},
+				}},
+			},
+			ADP: []ADPContainer{{
+				Affected: []Affected{
+					{
+						CollectionURL: "https://access.redhat.com/downloads/content/package-browser/",
+						CPEs:          []string{"cpe:/o:redhat:enterprise_linux:10.2"},
+						DefaultStatus: "affected",
+						PackageName:   "bind",
+						Product:       "Red Hat Enterprise Linux 10",
+						Vendor:        "Red Hat",
+						Versions: []VersionEntry{{
+							LessThan:    "*",
+							Status:      "unaffected",
+							Version:     "32:9.18.33-15.el10_2.2",
+							VersionType: "rpm",
+						}},
+					},
+					{
+						CollectionURL: "https://access.redhat.com/downloads/content/package-browser/",
+						CPEs:          []string{"cpe:/o:redhat:enterprise_linux:6"},
+						DefaultStatus: "affected",
+						PackageName:   "bind",
+						Product:       "Red Hat Enterprise Linux 6",
+						Vendor:        "Red Hat",
+					},
+				},
+			}},
+		},
+	}
+
+	got := m.MatchRecord(bindRec)
+	gotVersions := make(map[string]bool)
+	for _, match := range got {
+		gotVersions[match.Package+":"+match.Version] = true
+	}
+	for _, want := range []string{"bind:9.18.48", "bind:9.20.22"} {
+		if !gotVersions[want] {
+			t.Errorf("expected %s to match via ISC CNA, got %+v", want, got)
+		}
+	}
+	for _, unwant := range []string{"bind:9.18.50", "bind:9.20.32"} {
+		if gotVersions[unwant] {
+			t.Errorf("expected %s NOT to match Red Hat distro ADP entries, got %+v", unwant, got)
+		}
+	}
+
+	libfooRec := &Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-9001", State: "PUBLISHED"},
+		Containers: Containers{
+			ADP: []ADPContainer{{
+				Affected: []Affected{
+					{
+						CollectionURL: "https://access.redhat.com/downloads/content/package-browser/",
+						DefaultStatus: "affected",
+						PackageName:   "libfoo",
+						Product:       "Red Hat Enterprise Linux 9",
+						Vendor:        "Red Hat",
+						Versions: []VersionEntry{{
+							LessThan:    "*",
+							Status:      "unaffected",
+							Version:     "1.0.0-3.el9",
+							VersionType: "rpm",
+						}},
+					},
+					{
+						CollectionURL: "https://access.redhat.com/downloads/content/package-browser/",
+						DefaultStatus: "affected",
+						PackageName:   "libfoo",
+						Product:       "Red Hat Enterprise Linux 8",
+						Vendor:        "Red Hat",
+					},
+				},
+			}},
+		},
+	}
+	if matches := m.MatchRecord(libfooRec); len(matches) != 0 {
+		t.Fatalf("expected generic libfoo NOT to match Red Hat distro ADP entries, got %+v", matches)
+	}
+}

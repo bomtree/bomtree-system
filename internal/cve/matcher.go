@@ -17,6 +17,7 @@ type pkgRule struct {
 
 var knownPackages = map[string]pkgRule{
 	"bash":            {products: []string{"bash"}, vendors: []string{"gnu"}},
+	"bind":            {products: []string{"bind", "bind 9", "bind9"}, vendors: []string{"isc", "internet systems consortium"}, requireVendor: true},
 	"binutils":        {products: []string{"binutils"}, vendors: []string{"gnu"}},
 	"bison":           {products: []string{"bison"}, vendors: []string{"gnu"}},
 	"busybox":         {products: []string{"busybox"}, vendors: []string{"busybox"}},
@@ -154,6 +155,9 @@ func (m *Matcher) MatchRecord(rec *Record) []Match {
 	recIDUpper := strings.ToUpper(rec.ID())
 
 	for _, aff := range rec.AllAffected() {
+		if isDistroPackageAffected(aff) {
+			continue
+		}
 		candidates := m.candidateIndices(aff)
 		if len(candidates) == 0 {
 			continue
@@ -616,5 +620,52 @@ func vendorMatches(allowed []string, vendor string) bool {
 			return true
 		}
 	}
+	return false
+}
+
+// isDistroPackageAffected reports whether aff describes a downstream Linux distro
+// package (e.g. Red Hat SADP RPM entries) rather than an upstream software release.
+func isDistroPackageAffected(aff Affected) bool {
+	if len(aff.Versions) > 0 {
+		allDistro := true
+		for _, ve := range aff.Versions {
+			vt := strings.ToLower(strings.TrimSpace(ve.VersionType))
+			if vt != "rpm" && vt != "dpkg" && vt != "apk" {
+				allDistro = false
+				break
+			}
+		}
+		if allDistro {
+			return true
+		}
+	}
+
+	if rawURL := strings.TrimSpace(aff.CollectionURL); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil {
+			switch strings.ToLower(u.Hostname()) {
+			case "access.redhat.com",
+				"packages.fedoraproject.org",
+				"security.suse.com",
+				"build.opensuse.org",
+				"packages.ubuntu.com",
+				"pkgs.alpinelinux.org":
+				return true
+			}
+		}
+	}
+
+	normVendor := normalizeToken(aff.Vendor)
+	if (normVendor == "red hat" || normVendor == "redhat") &&
+		strings.TrimSpace(aff.PackageName) != "" &&
+		strings.TrimSpace(aff.Product) != "" {
+		prodLower := strings.ToLower(aff.Product)
+		if strings.Contains(prodLower, "red hat") ||
+			strings.Contains(prodLower, "rhel") ||
+			strings.Contains(prodLower, "openshift") ||
+			strings.Contains(prodLower, "fedora") {
+			return true
+		}
+	}
+
 	return false
 }
