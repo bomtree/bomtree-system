@@ -57,6 +57,7 @@ type ScanResult struct {
 	CVEsScanned     int
 	RejectedSkipped int
 	Matches         []Match
+	Ignored         []Match
 }
 
 type githubRelease struct {
@@ -441,11 +442,19 @@ func ScanFeed(ctx context.Context, pkgs []eval.PackageSummary, opts FeedOptions)
 	}
 
 	if len(finalMatches) > 0 {
-		res.Matches = make([]Match, 0, len(finalMatches))
 		for _, m := range finalMatches {
-			res.Matches = append(res.Matches, m)
+			if m.IgnoreReason != "" {
+				res.Ignored = append(res.Ignored, m)
+			} else {
+				res.Matches = append(res.Matches, m)
+			}
 		}
-		SortMatches(res.Matches)
+		if len(res.Matches) > 0 {
+			SortMatches(res.Matches)
+		}
+		if len(res.Ignored) > 0 {
+			SortMatches(res.Ignored)
+		}
 	}
 	return res, nil
 }

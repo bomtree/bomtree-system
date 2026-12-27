@@ -1214,3 +1214,64 @@ func TestMatcherIgnoresRedHatDistroADPEntries(t *testing.T) {
 		t.Fatalf("expected generic libfoo NOT to match Red Hat distro ADP entries, got %+v", matches)
 	}
 }
+
+func TestCheckWithIgnored(t *testing.T) {
+	feed := &Feed{
+		Records: []*Record{
+			{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-152877", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Title: "lighttpd mod_webdav_lock DoS",
+						Affected: []Affected{
+							{
+								Vendor:  "lighttpd",
+								Product: "lighttpd",
+								Versions: []VersionEntry{
+									{Version: "0", LessThanOrEqual: "1.4.85", Status: "affected", VersionType: "semver"},
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-999999", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Title: "lighttpd other issue",
+						Affected: []Affected{
+							{
+								Vendor:  "lighttpd",
+								Product: "lighttpd",
+								Versions: []VersionEntry{
+									{Version: "0", LessThanOrEqual: "1.4.85", Status: "affected", VersionType: "semver"},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	pkgs := []eval.PackageSummary{
+		{
+			Name:     "lighttpd",
+			Version:  "1.4.85",
+			Kind:     "binary",
+			Homepage: "https://www.lighttpd.net/",
+			IgnoredCVEs: map[string]string{
+				"CVE-2026-152877": "mod_webdav_lock() is disabled at build time",
+			},
+		},
+	}
+
+	active, ignored := CheckWithIgnored(pkgs, feed)
+	if len(active) != 1 || active[0].CVEID != "CVE-2026-999999" {
+		t.Fatalf("expected only CVE-2026-999999 active, got %+v", active)
+	}
+	if len(ignored) != 1 || ignored[0].CVEID != "CVE-2026-152877" || ignored[0].IgnoreReason != "mod_webdav_lock() is disabled at build time" {
+		t.Fatalf("expected CVE-2026-152877 ignored with reason, got %+v", ignored)
+	}
+}

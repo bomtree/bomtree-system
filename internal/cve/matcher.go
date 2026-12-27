@@ -56,6 +56,7 @@ type indexedPkg struct {
 	homeRepo    string
 	base        string
 	patchedCVEs map[string]bool
+	ignoredCVEs map[string]string
 }
 
 // Matcher pre-indexes Bomtree packages so scanning hundreds of thousands of CVEs is fast.
@@ -93,6 +94,19 @@ func NewMatcher(pkgs []eval.PackageSummary) *Matcher {
 			patchedCVEs[norm] = true
 		}
 
+		var ignoredCVEs map[string]string
+		for id, reason := range pkg.IgnoredCVEs {
+			norm := strings.ToUpper(strings.TrimSpace(id))
+			trimmed := strings.TrimSpace(reason)
+			if norm == "" || trimmed == "" {
+				continue
+			}
+			if ignoredCVEs == nil {
+				ignoredCVEs = make(map[string]string, len(pkg.IgnoredCVEs))
+			}
+			ignoredCVEs[norm] = trimmed
+		}
+
 		m.pkgs[i] = indexedPkg{
 			pkg:         pkg,
 			rule:        rule,
@@ -102,6 +116,7 @@ func NewMatcher(pkgs []eval.PackageSummary) *Matcher {
 			homeRepo:    homeRepo,
 			base:        base,
 			patchedCVEs: patchedCVEs,
+			ignoredCVEs: ignoredCVEs,
 		}
 
 		if hasRule && rule.goStdlib {
@@ -184,6 +199,10 @@ func (m *Matcher) MatchRecord(rec *Record) []Match {
 			if best == nil {
 				best = make(map[matchKey]rankedMatch)
 			}
+			ignoreReason := ""
+			if len(ip.ignoredCVEs) > 0 {
+				ignoreReason = ip.ignoredCVEs[recIDUpper]
+			}
 			match := Match{
 				CVEID:          rec.ID(),
 				State:          rec.CVEMetadata.State,
@@ -202,6 +221,7 @@ func (m *Matcher) MatchRecord(rec *Record) []Match {
 				AffectedRange:  rng,
 				Summary:        summary,
 				References:     refs,
+				IgnoreReason:   ignoreReason,
 			}
 			k := matchKey{cveID: match.CVEID, pkg: match.Package, version: match.Version}
 			if prev, ok := best[k]; !ok || rank > prev.rank {
@@ -350,11 +370,19 @@ func SortMatches(matches []Match) {
 	})
 }
 
-// Check evaluates all pkgs against feed and returns deterministic, deduplicated CVE matches
+// Check evaluates all pkgs against feed and returns deterministic, deduplicated active CVE matches
 // sorted by severity descending, score descending, package, version, and CVE ID.
+// CVEs listed in a package's IgnoredCVEs map are excluded.
 func Check(pkgs []eval.PackageSummary, feed *Feed) []Match {
+	active, _ := CheckWithIgnored(pkgs, feed)
+	return active
+}
+
+// CheckWithIgnored evaluates all pkgs against feed and returns deterministic, deduplicated
+// active CVE matches alongside matches suppressed by a package's IgnoredCVEs map.
+func CheckWithIgnored(pkgs []eval.PackageSummary, feed *Feed) ([]Match, []Match) {
 	if feed == nil || len(pkgs) == 0 || len(feed.Records) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	matcher := NewMatcher(pkgs)
@@ -373,14 +401,23 @@ func Check(pkgs []eval.PackageSummary, feed *Feed) []Match {
 	}
 
 	if len(best) == 0 {
-		return nil
+		return nil, nil
 	}
-	out := make([]Match, 0, len(best))
+	var active, ignored []Match
 	for _, match := range best {
-		out = append(out, match)
+		if match.IgnoreReason != "" {
+			ignored = append(ignored, match)
+		} else {
+			active = append(active, match)
+		}
 	}
-	SortMatches(out)
-	return out
+	if len(active) > 0 {
+		SortMatches(active)
+	}
+	if len(ignored) > 0 {
+		SortMatches(ignored)
+	}
+	return active, ignored
 }
 
 func firstNonEmpty(vals ...string) string {

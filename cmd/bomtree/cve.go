@@ -111,6 +111,7 @@ func cmdCVECheck(ctx context.Context, args []string) error {
 		CVEsScanned:     scanRes.CVEsScanned,
 		Summary:         cve.ComputeSeveritySummary(matches),
 		Matches:         matches,
+		Ignored:         scanRes.Ignored,
 	}
 
 	if *jsonOut != "" {
@@ -159,9 +160,12 @@ func cmdCVECheck(ctx context.Context, args []string) error {
 		fmt.Printf("Severity overview: CRITICAL=%d HIGH=%d MEDIUM=%d LOW=%d UNKNOWN=%d (total=%d)\n",
 			report.Summary.Critical, report.Summary.High, report.Summary.Medium,
 			report.Summary.Low, report.Summary.Unknown, report.Summary.Total)
-		if len(report.Matches) == 0 {
+		if len(report.Matches) == 0 && len(report.Ignored) == 0 {
 			fmt.Println("No matching CVEs found.")
 		} else {
+			if len(report.Matches) == 0 {
+				fmt.Println("No active matching CVEs found.")
+			}
 			for _, m := range report.Matches {
 				sev := m.Severity
 				if sev == "" {
@@ -183,6 +187,9 @@ func cmdCVECheck(ctx context.Context, args []string) error {
 				if len(m.References) > 0 {
 					fmt.Printf("  ref: %s\n", strings.Join(m.References, ", "))
 				}
+			}
+			for _, m := range report.Ignored {
+				fmt.Printf("[IGNORED] %s: %s:%s — %s\n", m.CVEID, m.Package, m.Version, m.IgnoreReason)
 			}
 		}
 	}

@@ -28,6 +28,7 @@ type PackageSummary struct {
 	Source      *SourceSpec       `json:"source,omitempty"`
 	Patches     []string          `json:"patches,omitempty"`
 	PatchedCVEs []string          `json:"patched_cves,omitempty"`
+	IgnoredCVEs map[string]string `json:"ignored_cves,omitempty"`
 	Outputs     []string          `json:"outputs,omitempty"`
 	Features    []string          `json:"features,omitempty"`
 	FilePath    string            `json:"file_path"`
@@ -115,6 +116,7 @@ func (e *Evaluator) ListPackages(rr repo.ResolvedRepo, opts ListOptions) ([]Pack
 				Homepage:    def.Homepage,
 				Maintainer:  def.Maintainer,
 				Description: def.Description,
+				IgnoredCVEs: def.IgnoredCVEs,
 				Default:     def.Default,
 				FilePath:    relPath,
 			}

@@ -32,6 +32,7 @@ type PackageDef struct {
 	Homepage     string
 	Maintainer   string
 	Description  string
+	IgnoredCVEs  map[string]string
 	PkgDir       string
 	Aliases      map[string]string
 	Default      bool
@@ -508,16 +509,17 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			isDefault                  = false
 			purl        string
 			homepage    string
-			maintainer  string
-			description string
-			featuresV   starlark.Value = starlark.None
-			outputsV    starlark.Value = starlark.None
-			buildDepsV  starlark.Value = starlark.None
-			runtimeDeps starlark.Value = starlark.None
-			sourceDepsV starlark.Value = starlark.None
-			buildCmdV   starlark.Value = starlark.String("")
-			testCmdV    starlark.Value = starlark.String("")
-			envV        starlark.Value = starlark.None
+			maintainer   string
+			description  string
+			ignoredCVEsV starlark.Value = starlark.None
+			featuresV    starlark.Value = starlark.None
+			outputsV     starlark.Value = starlark.None
+			buildDepsV   starlark.Value = starlark.None
+			runtimeDeps  starlark.Value = starlark.None
+			sourceDepsV  starlark.Value = starlark.None
+			buildCmdV    starlark.Value = starlark.String("")
+			testCmdV     starlark.Value = starlark.String("")
+			envV         starlark.Value = starlark.None
 		)
 		if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
 			"name", &name,
@@ -533,6 +535,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"homepage?", &homepage,
 			"maintainer?", &maintainer,
 			"description?", &description,
+			"ignored_cves?", &ignoredCVEsV,
 			"features?", &featuresV,
 			"outputs?", &outputsV,
 			"build_deps?", &buildDepsV,
@@ -583,6 +586,25 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		if err != nil {
 			return nil, err
 		}
+		rawIgnoredCVEs, err := unpackStringDict(fn.Name(), "ignored_cves", ignoredCVEsV)
+		if err != nil {
+			return nil, err
+		}
+		var ignoredCVEs map[string]string
+		if len(rawIgnoredCVEs) > 0 {
+			ignoredCVEs = make(map[string]string, len(rawIgnoredCVEs))
+			for cveID, reason := range rawIgnoredCVEs {
+				normID := strings.ToUpper(strings.TrimSpace(cveID))
+				if !cveIDRe.MatchString(normID) {
+					return nil, fmt.Errorf("package(%q:%s): invalid ignored_cves key %q (expected CVE-YYYY-NNNN...)", name, version, cveID)
+				}
+				trimmedReason := strings.TrimSpace(reason)
+				if trimmedReason == "" {
+					return nil, fmt.Errorf("package(%q:%s): ignored_cves[%q] justification must not be empty", name, version, cveID)
+				}
+				ignoredCVEs[normID] = trimmedReason
+			}
+		}
 		features, err := unpackFeatures(featuresV)
 		if err != nil {
 			return nil, fmt.Errorf("package(%q:%s): %w", name, version, err)
@@ -601,6 +623,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			Homepage:     homepage,
 			Maintainer:   maintainer,
 			Description:  description,
+			IgnoredCVEs:  ignoredCVEs,
 			PkgDir:       path.Dir(filePath),
 			Aliases:      aliases,
 			Default:      isDefault,
