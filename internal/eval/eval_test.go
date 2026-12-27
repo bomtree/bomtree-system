@@ -1048,3 +1048,98 @@ package(
 		t.Fatalf("maintainer must not change InputHash: got %s, want %s", alphaNoMaint.InputHash, alpha.InputHash)
 	}
 }
+
+func TestPackageDescription(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{
+		"REPO.bt": `name = "bomtree"` + "\n",
+		"lib/fetch.bt": `def https_tarball(url, hash, strip_prefix = ""):
+    return source_spec(handler = "https_tarball", url = url, hash = hash, strip_prefix = strip_prefix)
+`,
+		"pkgs/a/alpha/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+package(
+    name = "alpha",
+    version = "1.0.0",
+    license = "MIT",
+    description = "  Tiny test utility  ",
+    src = https_tarball(
+        url = "https://example.invalid/alpha-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/beta/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+package(
+    name = "beta",
+    version = "1.0.0",
+    license = "MIT",
+    src = https_tarball(
+        url = "https://example.invalid/beta-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+    ),
+    build_cmd = "true",
+)
+`,
+		"pkgs/m/multi/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+package(
+    name = "multi",
+    version = "1.0.0",
+    license = "MIT",
+    description = "line one\nline two",
+    src = https_tarball(
+        url = "https://example.invalid/multi-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+    ),
+    build_cmd = "true",
+)
+`,
+		"pkgs/c/crlf/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+package(
+    name = "crlf",
+    version = "1.0.0",
+    license = "MIT",
+    description = "line one\rline two",
+    src = https_tarball(
+        url = "https://example.invalid/crlf-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+    ),
+    build_cmd = "true",
+)
+`,
+	}
+	repoDir, sha := commitRepo(t, files, "")
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": "file://" + filepath.ToSlash(repoDir)})
+	host, _ := ParseArch("x86_64")
+	ev := NewEvaluator(mgr, host, host, nil, nil)
+
+	g, err := ev.EvalRefs(ctx, []string{"bomtree@" + sha + "#alpha", "bomtree@" + sha + "#beta"})
+	if err != nil {
+		t.Fatalf("EvalRefs failed: %v", err)
+	}
+	alpha := g.Nodes[g.Roots[0]]
+	beta := g.Nodes[g.Roots[1]]
+	if alpha.Description != "Tiny test utility" {
+		t.Fatalf("alpha.Description = %q, want %q", alpha.Description, "Tiny test utility")
+	}
+	if beta.Description != "" {
+		t.Fatalf("beta.Description = %q, want empty", beta.Description)
+	}
+
+	// Description is metadata only and must not affect InputHash.
+	alphaNoDesc := *alpha
+	alphaNoDesc.Description = ""
+	alphaNoDesc.InputHash = ""
+	if err := alphaNoDesc.ComputeInputHash(nil); err != nil {
+		t.Fatal(err)
+	}
+	if alphaNoDesc.InputHash != alpha.InputHash {
+		t.Fatalf("description must not change InputHash: got %s, want %s", alphaNoDesc.InputHash, alpha.InputHash)
+	}
+
+	for _, bad := range []string{"multi", "crlf"} {
+		if _, err := ev.EvalRefs(ctx, []string{"bomtree@" + sha + "#" + bad}); err == nil || !strings.Contains(err.Error(), "invalid description") {
+			t.Fatalf("expected invalid description error for %s, got: %v", bad, err)
+		}
+	}
+}

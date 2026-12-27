@@ -150,19 +150,20 @@ func TestExportHomepageInSBOM(t *testing.T) {
 		Roots: []string{nodeID},
 		Nodes: map[string]*eval.Node{
 			nodeID: {
-				ID:         nodeID,
-				Kind:       "binary",
-				RepoURL:    "https://github.com/bomtree/bomtree.git",
-				CommitSHA:  "abc1234",
-				Package:    "curl",
-				Version:    "8.24.0",
-				License:    "curl",
-				PURL:       "pkg:bomtree/curl@8.24.0",
-				Homepage:   "https://curl.se/",
-				HostOS:     "linux",
-				HostArch:   "x86_64",
-				TargetOS:   "linux",
-				TargetArch: "x86_64",
+				ID:          nodeID,
+				Kind:        "binary",
+				RepoURL:     "https://github.com/bomtree/bomtree.git",
+				CommitSHA:   "abc1234",
+				Package:     "curl",
+				Version:     "8.24.0",
+				License:     "curl",
+				PURL:        "pkg:bomtree/curl@8.24.0",
+				Homepage:    "https://curl.se/",
+				Description: "Command line tool and library for transferring data with URLs",
+				HostOS:      "linux",
+				HostArch:    "x86_64",
+				TargetOS:    "linux",
+				TargetArch:  "x86_64",
 				Source: eval.SourceSpec{
 					Handler: "https_tarball",
 					URL:     "https://curl.se/download/curl-8.24.0.tar.xz",
@@ -178,8 +179,13 @@ func TestExportHomepageInSBOM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportSPDX3: %v", err)
 	}
-	if !strings.Contains(string(spdxBytes), `"software_homePage": "https://curl.se/"`) {
-		t.Fatalf("SPDX 3.0 missing software_homePage:\n%s", string(spdxBytes))
+	for _, want := range []string{
+		`"software_homePage": "https://curl.se/"`,
+		`"summary": "Command line tool and library for transferring data with URLs"`,
+	} {
+		if !strings.Contains(string(spdxBytes), want) {
+			t.Fatalf("SPDX 3.0 missing %s:\n%s", want, string(spdxBytes))
+		}
 	}
 
 	cdxBytes, err := ExportCycloneDX(g, st, Options{})
@@ -188,6 +194,7 @@ func TestExportHomepageInSBOM(t *testing.T) {
 	}
 	cdxRaw := string(cdxBytes)
 	for _, want := range []string{
+		`"description": "Command line tool and library for transferring data with URLs"`,
 		`"type": "distribution"`,
 		`"type": "website"`,
 		`"url": "https://curl.se/"`,
