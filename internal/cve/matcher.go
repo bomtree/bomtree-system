@@ -661,14 +661,19 @@ func vendorMatches(allowed []string, vendor string) bool {
 }
 
 // isDistroPackageAffected reports whether aff describes a downstream Linux distro
-// package (e.g. Red Hat SADP RPM entries) rather than an upstream software release.
+// package (e.g. Red Hat SADP RPM or Debian deb entries) rather than an upstream
+// software release. Distro version strings (epochs, "+really" re-versioning,
+// "~" pre-releases, package revisions) are not comparable with upstream versions.
 func isDistroPackageAffected(aff Affected) bool {
 	if len(aff.Versions) > 0 {
 		allDistro := true
 		for _, ve := range aff.Versions {
-			vt := strings.ToLower(strings.TrimSpace(ve.VersionType))
-			if vt != "rpm" && vt != "dpkg" && vt != "apk" {
+			switch strings.ToLower(strings.TrimSpace(ve.VersionType)) {
+			case "rpm", "deb", "dpkg", "debian", "apk", "ebuild":
+			default:
 				allDistro = false
+			}
+			if !allDistro {
 				break
 			}
 		}
@@ -682,10 +687,17 @@ func isDistroPackageAffected(aff Affected) bool {
 			switch strings.ToLower(u.Hostname()) {
 			case "access.redhat.com",
 				"packages.fedoraproject.org",
+				"dl.fedoraproject.org",
+				"src.fedoraproject.org",
 				"security.suse.com",
 				"build.opensuse.org",
+				"packages.debian.org",
+				"security-tracker.debian.org",
+				"tracker.debian.org",
 				"packages.ubuntu.com",
-				"pkgs.alpinelinux.org":
+				"launchpad.net",
+				"pkgs.alpinelinux.org",
+				"packages.gentoo.org":
 				return true
 			}
 		}
