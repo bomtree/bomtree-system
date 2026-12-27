@@ -229,6 +229,7 @@ type Match struct {
 	AffectedRange  string   `json:"affected_range,omitempty"`
 	Summary        string   `json:"summary,omitempty"`
 	References     []string `json:"references,omitempty"`
+	IgnoreReason   string   `json:"ignore_reason,omitempty"`
 }
 
 // SeveritySummary counts CVE matches grouped by severity.
@@ -251,6 +252,7 @@ type Report struct {
 	CVEsScanned     int             `json:"cves_scanned"`
 	Summary         SeveritySummary `json:"summary"`
 	Matches         []Match         `json:"matches"`
+	Ignored         []Match         `json:"ignored,omitempty"`
 }
 
 // SeverityRank maps a severity label to a numeric rank for sorting (higher is more severe).

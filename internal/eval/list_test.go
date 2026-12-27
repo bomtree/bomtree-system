@@ -151,3 +151,81 @@ package(
 		t.Errorf("unexpected go-mod entry: %+v", allPkgs[4])
 	}
 }
+
+func TestIgnoredCVEsValidation(t *testing.T) {
+	validRoot := t.TempDir()
+	writeTestFile(t, filepath.Join(validRoot, "pkgs", "l", "lighttpd", "BUILD.bt"), `
+package(
+    name = "lighttpd",
+    version = "1.4.85",
+    kind = "binary",
+    license = "BSD-3-Clause",
+    ignored_cves = {
+        "cve-2026-152877": "  mod_webdav_lock() is disabled at build time  ",
+    },
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://download.lighttpd.net/lighttpd/releases-1.4.x/lighttpd-1.4.85.tar.xz",
+        hash = "sha256:0123456789abcdef0123456789abcdef",
+    ),
+    build_cmd = "true",
+)
+`)
+	pkgs, err := ListDirPackages(validRoot, ListOptions{})
+	if err != nil {
+		t.Fatalf("expected valid ignored_cves to succeed: %v", err)
+	}
+	if len(pkgs) != 1 {
+		t.Fatalf("expected 1 package, got %d", len(pkgs))
+	}
+	got := pkgs[0].IgnoredCVEs["CVE-2026-152877"]
+	if got != "mod_webdav_lock() is disabled at build time" {
+		t.Fatalf("unexpected ignored_cves entry: %+v", pkgs[0].IgnoredCVEs)
+	}
+
+	// Invalid CVE ID should fail.
+	badIDRoot := t.TempDir()
+	writeTestFile(t, filepath.Join(badIDRoot, "pkgs", "l", "lighttpd", "BUILD.bt"), `
+package(
+    name = "lighttpd",
+    version = "1.4.85",
+    kind = "binary",
+    license = "BSD-3-Clause",
+    ignored_cves = {
+        "NOT-A-CVE": "some reason",
+    },
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://download.lighttpd.net/lighttpd/releases-1.4.x/lighttpd-1.4.85.tar.xz",
+        hash = "sha256:0123456789abcdef0123456789abcdef",
+    ),
+    build_cmd = "true",
+)
+`)
+	if _, err := ListDirPackages(badIDRoot, ListOptions{}); err == nil {
+		t.Fatalf("expected invalid CVE ID key to fail")
+	}
+
+	// Empty justification should fail.
+	emptyReasonRoot := t.TempDir()
+	writeTestFile(t, filepath.Join(emptyReasonRoot, "pkgs", "l", "lighttpd", "BUILD.bt"), `
+package(
+    name = "lighttpd",
+    version = "1.4.85",
+    kind = "binary",
+    license = "BSD-3-Clause",
+    ignored_cves = {
+        "CVE-2026-152877": "   ",
+    },
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://download.lighttpd.net/lighttpd/releases-1.4.x/lighttpd-1.4.85.tar.xz",
+        hash = "sha256:0123456789abcdef0123456789abcdef",
+    ),
+    build_cmd = "true",
+)
+`)
+	if _, err := ListDirPackages(emptyReasonRoot, ListOptions{}); err == nil {
+		t.Fatalf("expected empty ignored_cves justification to fail")
+	}
+}
