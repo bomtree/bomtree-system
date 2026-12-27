@@ -19,9 +19,12 @@ var allowedSourceHandlers = map[string]bool{
 	"oci":           true,
 }
 
+var cveIDRe = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,}$`)
+
 func baseBuiltins() starlark.StringDict {
 	return starlark.StringDict{
 		"feature":     starlark.NewBuiltin("feature", featureBuiltin),
+		"patch":       starlark.NewBuiltin("patch", patchBuiltin),
 		"source_spec": starlark.NewBuiltin("source_spec", sourceSpecBuiltin),
 		"struct":      starlark.NewBuiltin("struct", starlarkstruct.Make),
 	}
@@ -424,4 +427,142 @@ func structStringField(st *starlarkstruct.Struct, name string) (string, error) {
 		return "", fmt.Errorf("struct field %q must be a string, got %s", name, v.Type())
 	}
 	return string(s), nil
+}
+
+type patchDecl struct {
+	Name  string
+	Fixes []string
+}
+
+func patchBuiltin(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	var (
+		file   string
+		fixesV starlark.Value = starlark.None
+	)
+	if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
+		"file", &file,
+		"fixes?", &fixesV,
+	); err != nil {
+		return nil, err
+	}
+	if err := validatePatchName(file); err != nil {
+		return nil, fmt.Errorf("patch(): %w", err)
+	}
+	var fixesTuple starlark.Tuple
+	if fixesV != starlark.None {
+		rawFixes, err := unpackStringList("patch", "fixes", fixesV)
+		if err != nil {
+			return nil, err
+		}
+		fixes, err := normalizePatchFixes(rawFixes)
+		if err != nil {
+			return nil, fmt.Errorf("patch(%q): %w", file, err)
+		}
+		if len(fixes) > 0 {
+			fixesTuple = make(starlark.Tuple, len(fixes))
+			for i, id := range fixes {
+				fixesTuple[i] = starlark.String(id)
+			}
+		}
+	}
+	return starlarkstruct.FromStringDict(starlark.String("patch"), starlark.StringDict{
+		"file":  starlark.String(file),
+		"fixes": fixesTuple,
+	}), nil
+}
+
+func normalizePatchFixes(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		id := strings.ToUpper(strings.TrimSpace(item))
+		if !cveIDRe.MatchString(id) {
+			return nil, fmt.Errorf("invalid CVE ID %q (expected CVE-YYYY-NNNN)", item)
+		}
+		if seen[id] {
+			return nil, fmt.Errorf("duplicate CVE ID %q", id)
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func unpackPatchDecls(owner, field string, v starlark.Value) ([]patchDecl, error) {
+	if v == nil || v == starlark.None {
+		return nil, nil
+	}
+	var iterable starlark.Iterable
+	switch tv := v.(type) {
+	case *starlark.List:
+		iterable = tv
+	case starlark.Tuple:
+		iterable = tv
+	default:
+		return nil, fmt.Errorf("%s.%s must be a list or tuple of patch filenames or patch(...) entries, got %s", owner, field, v.Type())
+	}
+	iter := iterable.Iterate()
+	defer iter.Done()
+	seen := make(map[string]bool)
+	var out []patchDecl
+	var elem starlark.Value
+	for iter.Next(&elem) {
+		var pd patchDecl
+		switch ev := elem.(type) {
+		case starlark.String:
+			name := string(ev)
+			if err := validatePatchName(name); err != nil {
+				return nil, err
+			}
+			pd.Name = name
+		case *starlarkstruct.Struct:
+			if ev.Constructor() != starlark.String("patch") {
+				return nil, fmt.Errorf("%s.%s elements must be patch filename strings or patch(...) structs, got struct %s", owner, field, ev.Constructor())
+			}
+			name, err := structStringField(ev, "file")
+			if err != nil {
+				return nil, fmt.Errorf("%s.%s: %w", owner, field, err)
+			}
+			if err := validatePatchName(name); err != nil {
+				return nil, err
+			}
+			pd.Name = name
+			if fv, err := ev.Attr("fixes"); err == nil && fv != starlark.None {
+				rawFixes, err := unpackStringList("patch", "fixes", fv)
+				if err != nil {
+					return nil, fmt.Errorf("%s.%s(%q): %w", owner, field, name, err)
+				}
+				fixes, err := normalizePatchFixes(rawFixes)
+				if err != nil {
+					return nil, fmt.Errorf("%s.%s(%q): %w", owner, field, name, err)
+				}
+				pd.Fixes = fixes
+			}
+		default:
+			return nil, fmt.Errorf("%s.%s elements must be strings or patch(...) entries, got %s", owner, field, elem.Type())
+		}
+		if seen[pd.Name] {
+			return nil, fmt.Errorf("duplicate patch %q", pd.Name)
+		}
+		seen[pd.Name] = true
+		out = append(out, pd)
+	}
+	return out, nil
+}
+
+func evalPatchDecls(thread *starlark.Thread, evalCtx *starlarkstruct.Struct, v starlark.Value, pkg, field string) ([]patchDecl, error) {
+	if v == nil || v == starlark.None {
+		return nil, nil
+	}
+	if fn, ok := v.(starlark.Callable); ok {
+		res, err := starlark.Call(thread, fn, starlark.Tuple{evalCtx}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%s.%s callback error: %w", pkg, field, err)
+		}
+		v = res
+	}
+	return unpackPatchDecls(pkg, field, v)
 }

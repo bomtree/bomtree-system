@@ -20,6 +20,16 @@ type SourceSpec struct {
 	StripPrefix string `json:"strip_prefix,omitempty"`
 }
 
+// PatchSpec describes a unified diff patch file applied to a package's source tree
+// before compilation.
+type PatchSpec struct {
+	Name    string   `json:"name"`
+	Path    string   `json:"path,omitempty"`
+	SHA256  string   `json:"sha256"`
+	Fixes   []string `json:"fixes,omitempty"`
+	Content string   `json:"-"` // raw patch text; omitted from JSON so eval output stays compact
+}
+
 // FeatureDef declares a package feature flag and its default value.
 type FeatureDef struct {
 	Default bool   `json:"default"`
@@ -53,6 +63,7 @@ type Node struct {
 	Outputs        []string              `json:"outputs,omitempty"`
 	Source         SourceSpec            `json:"source"`
 	ExtraSources   map[string]SourceSpec `json:"extra_sources,omitempty"`
+	Patches        []PatchSpec           `json:"patches,omitempty"`
 	BuildDeps      []string              `json:"build_deps,omitempty"`
 	RuntimeDeps    []string              `json:"runtime_deps,omitempty"`
 	SourceDeps     []string              `json:"source_deps,omitempty"`
@@ -123,6 +134,18 @@ func (n *Node) ComputeInputHash(nodes map[string]*Node) error {
 	copy(outputs, n.Outputs)
 	sort.Strings(outputs)
 
+	type patchHashInput struct {
+		Name   string `json:"name"`
+		SHA256 string `json:"sha256"`
+	}
+	var patchHashes []patchHashInput
+	if len(n.Patches) > 0 {
+		patchHashes = make([]patchHashInput, len(n.Patches))
+		for i, p := range n.Patches {
+			patchHashes[i] = patchHashInput{Name: p.Name, SHA256: p.SHA256}
+		}
+	}
+
 	// encoding/json marshals maps with sorted keys, guaranteeing deterministic bytes.
 	payload := struct {
 		Kind         string                `json:"kind"`
@@ -136,6 +159,7 @@ func (n *Node) ComputeInputHash(nodes map[string]*Node) error {
 		Outputs      []string              `json:"outputs,omitempty"`
 		Source       SourceSpec            `json:"source"`
 		ExtraSources map[string]SourceSpec `json:"extra_sources,omitempty"`
+		Patches      []patchHashInput      `json:"patches,omitempty"`
 		BuildDeps    []string              `json:"build_deps,omitempty"`
 		RuntimeDeps  []string              `json:"runtime_deps,omitempty"`
 		SourceDeps   []string              `json:"source_deps,omitempty"`
@@ -154,6 +178,7 @@ func (n *Node) ComputeInputHash(nodes map[string]*Node) error {
 		Outputs:      outputs,
 		Source:       n.Source,
 		ExtraSources: n.ExtraSources,
+		Patches:      patchHashes,
 		BuildDeps:    buildHashes,
 		RuntimeDeps:  runtimeHashes,
 		SourceDeps:   sourceHashes,

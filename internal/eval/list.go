@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 
+	"go.starlark.net/starlark"
+
 	"github.com/bomtree/bomtree-system/internal/repo"
 )
 
@@ -24,6 +26,8 @@ type PackageSummary struct {
 	Default     bool              `json:"default,omitempty"`
 	Aliases     map[string]string `json:"aliases,omitempty"`
 	Source      *SourceSpec       `json:"source,omitempty"`
+	Patches     []string          `json:"patches,omitempty"`
+	PatchedCVEs []string          `json:"patched_cves,omitempty"`
 	Outputs     []string          `json:"outputs,omitempty"`
 	Features    []string          `json:"features,omitempty"`
 	FilePath    string            `json:"file_path"`
@@ -124,6 +128,33 @@ func (e *Evaluator) ListPackages(rr repo.ResolvedRepo, opts ListOptions) ([]Pack
 			if def.Source.URL != "" || def.Source.Handler != "" {
 				src := def.Source
 				summary.Source = &src
+			}
+			if def.Patches != nil && def.Patches != starlark.None {
+				if _, isCallable := def.Patches.(starlark.Callable); !isCallable {
+					decls, err := unpackPatchDecls("package", "patches", def.Patches)
+					if err != nil {
+						return nil, fmt.Errorf("%s:%s: %w", def.Name, def.Version, err)
+					}
+					if len(decls) > 0 {
+						patchNames := make([]string, len(decls))
+						seenCVE := make(map[string]bool)
+						var patchedCVEs []string
+						for i, pd := range decls {
+							patchNames[i] = pd.Name
+							for _, id := range pd.Fixes {
+								if !seenCVE[id] {
+									seenCVE[id] = true
+									patchedCVEs = append(patchedCVEs, id)
+								}
+							}
+						}
+						summary.Patches = patchNames
+						if len(patchedCVEs) > 0 {
+							sort.Strings(patchedCVEs)
+							summary.PatchedCVEs = patchedCVEs
+						}
+					}
+				}
 			}
 			if len(def.Outputs) > 0 {
 				outputs := make([]string, len(def.Outputs))

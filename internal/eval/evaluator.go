@@ -2,6 +2,8 @@ package eval
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"path"
@@ -30,10 +32,12 @@ type PackageDef struct {
 	Homepage     string
 	Maintainer   string
 	Description  string
+	PkgDir       string
 	Aliases      map[string]string
 	Default      bool
 	Source       SourceSpec
 	ExtraSources starlark.Value
+	Patches      starlark.Value
 	Features     map[string]FeatureDef
 	Outputs      []string
 	BuildDeps    starlark.Value
@@ -309,6 +313,30 @@ func (e *Evaluator) resolveTarget(
 	if err != nil {
 		return "", err
 	}
+	patchDecls, err := evalPatchDecls(thread, evalCtx, def.Patches, def.Name, "patches")
+	if err != nil {
+		return "", err
+	}
+	var patches []PatchSpec
+	if len(patchDecls) > 0 {
+		rfs := &repo.RepoFS{Root: rr.TreeDir}
+		patches = make([]PatchSpec, 0, len(patchDecls))
+		for _, pd := range patchDecls {
+			repoRel := path.Join(def.PkgDir, pd.Name)
+			raw, readErr := rfs.ReadFile(repoRel)
+			if readErr != nil {
+				return "", fmt.Errorf("%s:%s: reading patch %q (%s): %w", def.Name, def.Version, pd.Name, repoRel, readErr)
+			}
+			sum := sha256.Sum256(raw)
+			patches = append(patches, PatchSpec{
+				Name:    pd.Name,
+				Path:    repoRel,
+				SHA256:  "sha256:" + hex.EncodeToString(sum[:]),
+				Fixes:   pd.Fixes,
+				Content: string(raw),
+			})
+		}
+	}
 
 	// build_deps resolve for the build host platform (host -> host).
 	buildDeps, err := e.resolveDepList(ctx, rr, buildDepLabels, host, host, false)
@@ -351,6 +379,7 @@ func (e *Evaluator) resolveTarget(
 		Outputs:      outputs,
 		Source:       def.Source,
 		ExtraSources: extraSources,
+		Patches:      patches,
 		BuildDeps:    buildDeps,
 		RuntimeDeps:  runtimeDeps,
 		SourceDeps:   sourceDeps,
@@ -472,6 +501,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			version     string
 			srcV        starlark.Value
 			extraSrcsV  starlark.Value = starlark.None
+			patchesV    starlark.Value = starlark.None
 			license     string
 			kind                       = "binary"
 			aliasesV    starlark.Value = starlark.None
@@ -494,6 +524,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"version", &version,
 			"src", &srcV,
 			"extra_srcs?", &extraSrcsV,
+			"patches?", &patchesV,
 			"license", &license,
 			"kind?", &kind,
 			"aliases?", &aliasesV,
@@ -536,6 +567,13 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			return nil, fmt.Errorf("package(%q:%s): invalid description (must be a single line)", name, version)
 		}
 		description = strings.TrimSpace(description)
+		if patchesV != starlark.None {
+			if _, isCallable := patchesV.(starlark.Callable); !isCallable {
+				if _, err := unpackPatchDecls(fn.Name(), "patches", patchesV); err != nil {
+					return nil, fmt.Errorf("package(%q:%s): %w", name, version, err)
+				}
+			}
+		}
 
 		srcSpec, err := unpackSourceSpec(srcV)
 		if err != nil {
@@ -563,10 +601,12 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			Homepage:     homepage,
 			Maintainer:   maintainer,
 			Description:  description,
+			PkgDir:       path.Dir(filePath),
 			Aliases:      aliases,
 			Default:      isDefault,
 			Source:       srcSpec,
 			ExtraSources: extraSrcsV,
+			Patches:      patchesV,
 			Features:     features,
 			Outputs:      outputs,
 			BuildDeps:    buildDepsV,
@@ -661,4 +701,28 @@ func (e *Evaluator) loadModule(rr repo.ResolvedRepo, module string, loading map[
 	globals.Freeze()
 	e.moduleCache[key] = globals
 	return globals, nil
+}
+
+func validatePatchName(name string) error {
+	if name == "" {
+		return fmt.Errorf("invalid patch path %q: must not be empty", name)
+	}
+	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || strings.Contains(name, `\`) {
+		return fmt.Errorf("invalid patch path %q: must be a relative slash-separated path inside the package directory", name)
+	}
+	if strings.HasSuffix(name, "/") || name == "." {
+		return fmt.Errorf("invalid patch path %q: must refer to a .patch file", name)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("invalid patch path %q: must not contain empty, '.' or '..' segments", name)
+		}
+	}
+	if path.Clean(name) != name {
+		return fmt.Errorf("invalid patch path %q: must be clean", name)
+	}
+	if !strings.HasSuffix(name, ".patch") {
+		return fmt.Errorf("invalid patch path %q: must end with .patch", name)
+	}
+	return nil
 }

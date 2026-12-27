@@ -1143,3 +1143,328 @@ package(
 		}
 	}
 }
+
+func TestPackagePatches(t *testing.T) {
+	ctx := context.Background()
+	patchA := "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-old\n+newA\n"
+	patchB := "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-newA\n+newB\n"
+	patchLinux := "--- a/foo.c\n+++ b/foo.c\n@@ -1 +1 @@\n-old\n+linux\n"
+
+	files := map[string]string{
+		"REPO.bt": `name = "bomtree"
+`,
+		"pkgs/p/plain/BUILD.bt": `
+package(
+    name = "plain",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/plain-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    build_cmd = "true",
+)
+`,
+		"pkgs/p/patched/a.patch": patchA,
+		"pkgs/p/patched/b.patch": patchB,
+		"pkgs/p/patched/BUILD.bt": `
+package(
+    name = "patched",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/patched-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = [
+        "a.patch",
+        patch("b.patch", fixes = ["cve-2026-1234", "CVE-2026-1235"]),
+    ],
+    build_cmd = "true",
+)
+`,
+		"pkgs/d/dyn/linux.patch": patchLinux,
+		"pkgs/d/dyn/BUILD.bt": `
+package(
+    name = "dyn",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/dyn-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    features = {"extra": feature(default = False)},
+    patches = lambda ctx: ["linux.patch"] if ctx.target.os == "linux" and ctx.features.extra else [],
+    build_cmd = "true",
+)
+`,
+		"pkgs/m/missing/BUILD.bt": `
+package(
+    name = "missing",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/missing-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = ["nope.patch"],
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/bad-trav/BUILD.bt": `
+package(
+    name = "bad-trav",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/bad-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = ["../escape.patch"],
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/bad-abs/BUILD.bt": `
+package(
+    name = "bad-abs",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/bad-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = ["/abs.patch"],
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/bad-ext/BUILD.bt": `
+package(
+    name = "bad-ext",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/bad-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = ["not-a-patch.txt"],
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/bad-dup/BUILD.bt": `
+package(
+    name = "bad-dup",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/bad-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = ["a.patch", patch("a.patch", fixes = ["CVE-2026-1234"])],
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/bad-cve/BUILD.bt": `
+package(
+    name = "bad-cve",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/bad-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = [patch("a.patch", fixes = ["not-a-cve"])],
+    build_cmd = "true",
+)
+`,
+		"pkgs/b/bad-dup-cve/BUILD.bt": `
+package(
+    name = "bad-dup-cve",
+    version = "1.0.0",
+    license = "MIT",
+    src = source_spec(
+        handler = "https_tarball",
+        url = "https://example.invalid/bad-1.0.0.tar.gz",
+        hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+    ),
+    patches = [patch("a.patch", fixes = ["cve-2026-1234", "CVE-2026-1234"])],
+    build_cmd = "true",
+)
+`,
+	}
+
+	repoDir, sha1 := commitRepo(t, files, "")
+
+	gitRun := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoDir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// Commit 2: reorder patches.
+	reordered := strings.Replace(
+		files["pkgs/p/patched/BUILD.bt"],
+		"        \"a.patch\",\n        patch(\"b.patch\", fixes = [\"cve-2026-1234\", \"CVE-2026-1235\"]),",
+		"        patch(\"b.patch\", fixes = [\"cve-2026-1234\", \"CVE-2026-1235\"]),\n        \"a.patch\",",
+		1,
+	)
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/p/patched/BUILD.bt"), []byte(reordered), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", ".")
+	gitRun("commit", "-m", "reorder patches")
+	sha2 := gitRun("rev-parse", "HEAD")
+
+	// Commit 3: restore order, change patch content.
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/p/patched/BUILD.bt"), []byte(files["pkgs/p/patched/BUILD.bt"]), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/p/patched/a.patch"), []byte(strings.Replace(patchA, "newA", "newA2", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", ".")
+	gitRun("commit", "-m", "edit patch content")
+	sha3 := gitRun("rev-parse", "HEAD")
+
+	// Commit 4: keep patch content same as sha3, change only fixes metadata -> InputHash MUST NOT change.
+	fixesChanged := strings.Replace(files["pkgs/p/patched/BUILD.bt"], `["cve-2026-1234", "CVE-2026-1235"]`, `["CVE-2026-9999"]`, 1)
+	if err := os.WriteFile(filepath.Join(repoDir, "pkgs/p/patched/BUILD.bt"), []byte(fixesChanged), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", ".")
+	gitRun("commit", "-m", "update patch fixes metadata")
+	sha4 := gitRun("rev-parse", "HEAD")
+
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": "file://" + filepath.ToSlash(repoDir)})
+	host, _ := ParseArch("x86_64")
+
+	evalOne := func(refStr string) (*Node, error) {
+		ev := NewEvaluator(mgr, host, host, nil, nil)
+		g, err := ev.EvalRefs(ctx, []string{refStr})
+		if err != nil {
+			return nil, err
+		}
+		return g.Nodes[g.Roots[0]], nil
+	}
+
+	// Plain package has no patches and InputHash matches recomputation with empty slice.
+	nPlain, err := evalOne("bomtree@" + sha1 + "#plain")
+	if err != nil {
+		t.Fatalf("eval plain: %v", err)
+	}
+	if len(nPlain.Patches) != 0 {
+		t.Fatalf("expected no patches on plain, got %+v", nPlain.Patches)
+	}
+	nPlainEmpty := *nPlain
+	nPlainEmpty.Patches = []PatchSpec{}
+	nPlainEmpty.InputHash = ""
+	if err := nPlainEmpty.ComputeInputHash(nil); err != nil {
+		t.Fatal(err)
+	}
+	if nPlainEmpty.InputHash != nPlain.InputHash {
+		t.Fatalf("empty patches slice must match nil InputHash: got %s want %s", nPlainEmpty.InputHash, nPlain.InputHash)
+	}
+
+	// Mixed string and patch(..., fixes=...) entries loaded with normalized uppercase Fixes.
+	n1, err := evalOne("bomtree@" + sha1 + "#patched")
+	if err != nil {
+		t.Fatalf("eval patched sha1: %v", err)
+	}
+	if len(n1.Patches) != 2 || n1.Patches[0].Name != "a.patch" || n1.Patches[1].Name != "b.patch" {
+		t.Fatalf("unexpected patches: %+v", n1.Patches)
+	}
+	if len(n1.Patches[0].Fixes) != 0 {
+		t.Fatalf("expected no fixes on a.patch, got %+v", n1.Patches[0].Fixes)
+	}
+	if len(n1.Patches[1].Fixes) != 2 || n1.Patches[1].Fixes[0] != "CVE-2026-1234" || n1.Patches[1].Fixes[1] != "CVE-2026-1235" {
+		t.Fatalf("unexpected normalized fixes on b.patch: %+v", n1.Patches[1].Fixes)
+	}
+	if n1.Patches[0].Path != "pkgs/p/patched/a.patch" || n1.Patches[0].Content != patchA || !strings.HasPrefix(n1.Patches[0].SHA256, "sha256:") {
+		t.Fatalf("unexpected patch[0]: %+v", n1.Patches[0])
+	}
+
+	// Reordering patches changes InputHash.
+	n2, err := evalOne("bomtree@" + sha2 + "#patched")
+	if err != nil {
+		t.Fatalf("eval patched sha2: %v", err)
+	}
+	if n2.InputHash == n1.InputHash {
+		t.Fatalf("reordering patches must change InputHash (%s)", n1.InputHash)
+	}
+
+	// Modifying patch content changes InputHash.
+	n3, err := evalOne("bomtree@" + sha3 + "#patched")
+	if err != nil {
+		t.Fatalf("eval patched sha3: %v", err)
+	}
+	if n3.InputHash == n1.InputHash {
+		t.Fatalf("editing patch content must change InputHash (%s)", n1.InputHash)
+	}
+
+	// Updating only fixes metadata must NOT change InputHash.
+	n4, err := evalOne("bomtree@" + sha4 + "#patched")
+	if err != nil {
+		t.Fatalf("eval patched sha4: %v", err)
+	}
+	if len(n4.Patches[1].Fixes) != 1 || n4.Patches[1].Fixes[0] != "CVE-2026-9999" {
+		t.Fatalf("expected updated fixes on sha4, got %+v", n4.Patches[1].Fixes)
+	}
+	if n4.InputHash != n3.InputHash {
+		t.Fatalf("changing fixes metadata must not change InputHash: sha3=%s sha4=%s", n3.InputHash, n4.InputHash)
+	}
+
+	// Callable patches respond to ctx.features.
+	nDynOff, err := evalOne("bomtree@" + sha1 + "#dyn")
+	if err != nil {
+		t.Fatalf("eval dyn default: %v", err)
+	}
+	if len(nDynOff.Patches) != 0 {
+		t.Fatalf("expected no patches when extra=false, got %+v", nDynOff.Patches)
+	}
+	nDynOn, err := evalOne("bomtree@" + sha1 + "#dyn[extra]")
+	if err != nil {
+		t.Fatalf("eval dyn[extra]: %v", err)
+	}
+	if len(nDynOn.Patches) != 1 || nDynOn.Patches[0].Name != "linux.patch" {
+		t.Fatalf("expected linux.patch when extra=true, got %+v", nDynOn.Patches)
+	}
+
+	// Error cases.
+	if _, err := evalOne("bomtree@" + sha1 + "#missing"); err == nil || !strings.Contains(err.Error(), "nope.patch") {
+		t.Fatalf("expected missing patch error, got: %v", err)
+	}
+	for _, tc := range []struct {
+		pkg  string
+		want string
+	}{
+		{"bad-trav", "invalid patch path"},
+		{"bad-abs", "invalid patch path"},
+		{"bad-ext", ".patch"},
+		{"bad-dup", "duplicate patch"},
+		{"bad-cve", "invalid CVE ID"},
+		{"bad-dup-cve", "duplicate CVE ID"},
+	} {
+		if _, err := evalOne("bomtree@" + sha1 + "#" + tc.pkg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: expected error containing %q, got: %v", tc.pkg, tc.want, err)
+		}
+	}
+}
+
