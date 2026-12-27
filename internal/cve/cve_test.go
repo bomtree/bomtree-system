@@ -669,3 +669,40 @@ func TestScanFeedFullArchiveAPIFallback(t *testing.T) {
 		t.Fatalf("unexpected fallback matches: %+v", res.Matches)
 	}
 }
+
+func TestMatcherSuppressesPatchedCVEs(t *testing.T) {
+	pkgs := []eval.PackageSummary{
+		{
+			Name:        "libpng",
+			Version:     "1.6.59",
+			Kind:        "binary",
+			Patches:     []string{"fix-bounds.patch", "revert-cve-2026-9999-regression.patch"},
+			PatchedCVEs: []string{"CVE-2026-1234", "cve-2026-5678"},
+		},
+	}
+	m := NewMatcher(pkgs)
+
+	makeRec := func(id string) *Record {
+		return &Record{
+			CVEMetadata: Metadata{CVEID: id, State: "PUBLISHED"},
+			Containers: Containers{CNA: CNAContainer{
+				Affected: []Affected{{
+					Vendor:   "libpng",
+					Product:  "libpng",
+					Versions: []VersionEntry{{Version: "1.6.0", LessThan: "1.6.60", Status: "affected"}},
+				}},
+			}},
+		}
+	}
+
+	if got := m.MatchRecord(makeRec("CVE-2026-1234")); len(got) != 0 {
+		t.Fatalf("expected CVE-2026-1234 to be suppressed by explicit patched_cves, got %+v", got)
+	}
+	if got := m.MatchRecord(makeRec("CVE-2026-5678")); len(got) != 0 {
+		t.Fatalf("expected CVE-2026-5678 to be suppressed case-insensitively, got %+v", got)
+	}
+	if got := m.MatchRecord(makeRec("CVE-2026-9999")); len(got) != 1 || got[0].CVEID != "CVE-2026-9999" {
+		t.Fatalf("expected filename-only CVE-2026-9999 NOT to be suppressed, got %+v", got)
+	}
+}
+

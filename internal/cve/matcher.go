@@ -47,13 +47,14 @@ var knownPackages = map[string]pkgRule{
 }
 
 type indexedPkg struct {
-	pkg      eval.PackageSummary
-	rule     pkgRule
-	hasRule  bool
-	eco      string
-	coord    string
-	homeRepo string
-	base     string
+	pkg         eval.PackageSummary
+	rule        pkgRule
+	hasRule     bool
+	eco         string
+	coord       string
+	homeRepo    string
+	base        string
+	patchedCVEs map[string]bool
 }
 
 // Matcher pre-indexes Bomtree packages so scanning hundreds of thousands of CVEs is fast.
@@ -79,14 +80,27 @@ func NewMatcher(pkgs []eval.PackageSummary) *Matcher {
 		eco, coord := parseEcosystemTarget(pkg)
 		homeRepo := normalizeRepoURL(pkg.Homepage)
 
+		var patchedCVEs map[string]bool
+		for _, id := range pkg.PatchedCVEs {
+			norm := strings.ToUpper(strings.TrimSpace(id))
+			if norm == "" {
+				continue
+			}
+			if patchedCVEs == nil {
+				patchedCVEs = make(map[string]bool, len(pkg.PatchedCVEs))
+			}
+			patchedCVEs[norm] = true
+		}
+
 		m.pkgs[i] = indexedPkg{
-			pkg:      pkg,
-			rule:     rule,
-			hasRule:  hasRule,
-			eco:      eco,
-			coord:    coord,
-			homeRepo: homeRepo,
-			base:     base,
+			pkg:         pkg,
+			rule:        rule,
+			hasRule:     hasRule,
+			eco:         eco,
+			coord:       coord,
+			homeRepo:    homeRepo,
+			base:        base,
+			patchedCVEs: patchedCVEs,
 		}
 
 		if hasRule && rule.goStdlib {
@@ -137,6 +151,7 @@ func (m *Matcher) MatchRecord(rec *Record) []Match {
 	var summary string
 	var refs []string
 	metaLoaded := false
+	recIDUpper := strings.ToUpper(rec.ID())
 
 	for _, aff := range rec.AllAffected() {
 		candidates := m.candidateIndices(aff)
@@ -145,6 +160,9 @@ func (m *Matcher) MatchRecord(rec *Record) []Match {
 		}
 		for _, idx := range candidates {
 			ip := m.pkgs[idx]
+			if len(ip.patchedCVEs) > 0 && ip.patchedCVEs[recIDUpper] {
+				continue
+			}
 			matchedBy, rank := matchAffected(ip.pkg, ip.rule, ip.hasRule, aff)
 			if matchedBy == "" {
 				continue

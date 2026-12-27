@@ -129,6 +129,40 @@ func (b *Builder) buildSourceNode(ctx context.Context, node *eval.Node) (*NodeRe
 	if err != nil {
 		return nil, err
 	}
+	if len(node.Patches) > 0 {
+		patchDir, err := os.MkdirTemp(filepath.Join(b.Store.Root, "tmp"), "src-patch-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(patchDir)
+		if err := b.Store.MaterializeManifest(m, patchDir); err != nil {
+			return nil, fmt.Errorf("materializing source for patching: %w", err)
+		}
+		if err := ApplyPatches(patchDir, node.Patches); err != nil {
+			return nil, fmt.Errorf("applying patches: %w", err)
+		}
+		entries, treeHash, err := b.Store.IngestDir(patchDir)
+		if err != nil {
+			return nil, fmt.Errorf("ingesting patched source tree: %w", err)
+		}
+		patched := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "source",
+			Package:       node.Package,
+			Version:       node.Version,
+			Output:        "src",
+			TargetOS:      m.TargetOS,
+			TargetArch:    m.TargetArch,
+			License:       node.License,
+			PURL:          node.PURL,
+			Entries:       entries,
+			OutputHash:    treeHash,
+		}
+		if _, err := b.Store.WriteSrcManifest(patched); err != nil {
+			return nil, fmt.Errorf("writing patched source manifest: %w", err)
+		}
+		m = patched
+	}
 	return &NodeResult{
 		NodeID:    node.ID,
 		Package:   node.Package,
@@ -361,6 +395,11 @@ func (b *Builder) buildBinaryNode(
 	srcMainDir := filepath.Join(stageDir, "src_main")
 	if err := b.Store.MaterializeManifest(srcManifest, srcMainDir); err != nil {
 		return nil, fmt.Errorf("materializing src/main: %w", err)
+	}
+	if len(node.Patches) > 0 {
+		if err := ApplyPatches(srcMainDir, node.Patches); err != nil {
+			return nil, fmt.Errorf("applying patches: %w", err)
+		}
 	}
 
 	// Fetch and stage /src/extra/<name> for extra_srcs.
@@ -831,6 +870,18 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 		}
 	}
 
+	type patchHashInput struct {
+		Name   string `json:"name"`
+		SHA256 string `json:"sha256"`
+	}
+	var patchHashes []patchHashInput
+	if len(node.Patches) > 0 {
+		patchHashes = make([]patchHashInput, len(node.Patches))
+		for i, p := range node.Patches {
+			patchHashes[i] = patchHashInput{Name: p.Name, SHA256: p.SHA256}
+		}
+	}
+
 	payload := struct {
 		Package           string              `json:"package"`
 		Version           string              `json:"version"`
@@ -840,6 +891,7 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 		Outputs           []string            `json:"outputs,omitempty"`
 		SourceHash        string              `json:"source_hash"`
 		ExtraSourceHashes map[string]string   `json:"extra_source_hashes,omitempty"`
+		Patches           []patchHashInput    `json:"patches,omitempty"`
 		BuildDeps         []map[string]string `json:"build_deps,omitempty"`
 		RuntimeDeps       []map[string]string `json:"runtime_deps,omitempty"`
 		SourceDeps        []map[string]string `json:"source_deps,omitempty"`
@@ -855,6 +907,7 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 		Outputs:           outs,
 		SourceHash:        node.Source.Hash,
 		ExtraSourceHashes: extraHashes,
+		Patches:           patchHashes,
 		BuildDeps:         bDeps,
 		RuntimeDeps:       rDeps,
 		SourceDeps:        sDeps,

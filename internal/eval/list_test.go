@@ -49,6 +49,7 @@ package(
     description = "Command line tool and library for transferring data with URLs",
     aliases = {"8": "8.24.0"},
     outputs = ["out", "dev", "doc"],
+    patches = [patch("cve-2026-1234.patch", fixes = ["CVE-2026-1234", "CVE-2026-1235"]), "openssl4-compat.patch"],
     features = {
         "http3": feature(default = False, doc = "HTTP/3 support"),
         "brotli": feature(default = True, doc = "Brotli compression"),
@@ -120,13 +121,19 @@ package(
 	if len(c.Outputs) != 3 || c.Outputs[0] != "out" || c.Outputs[1] != "dev" || c.Outputs[2] != "doc" {
 		t.Errorf("unexpected curl outputs: %+v", c.Outputs)
 	}
+	if len(c.Patches) != 2 || c.Patches[0] != "cve-2026-1234.patch" || c.Patches[1] != "openssl4-compat.patch" {
+		t.Errorf("unexpected curl patches: %+v", c.Patches)
+	}
+	if len(c.PatchedCVEs) != 2 || c.PatchedCVEs[0] != "CVE-2026-1234" || c.PatchedCVEs[1] != "CVE-2026-1235" {
+		t.Errorf("unexpected curl patched_cves: %+v", c.PatchedCVEs)
+	}
 	if len(c.Features) != 2 || c.Features[0] != "brotli" || c.Features[1] != "http3" {
 		t.Errorf("unexpected curl features (expected sorted): %+v", c.Features)
 	}
-	if binOnly[1].Name != "go" || binOnly[1].Version != "1.23.2" || binOnly[1].Default {
+	if binOnly[1].Name != "go" || binOnly[1].Version != "1.23.2" || binOnly[1].Default || len(binOnly[1].Patches) != 0 || len(binOnly[1].PatchedCVEs) != 0 {
 		t.Errorf("unexpected second package: %+v", binOnly[1])
 	}
-	if binOnly[2].Name != "go" || binOnly[2].Version != "1.24.3" || !binOnly[2].Default {
+	if binOnly[2].Name != "go" || binOnly[2].Version != "1.24.3" || !binOnly[2].Default || len(binOnly[2].Patches) != 0 || len(binOnly[2].PatchedCVEs) != 0 {
 		t.Errorf("unexpected third package: %+v", binOnly[2])
 	}
 

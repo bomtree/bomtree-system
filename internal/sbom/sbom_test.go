@@ -274,3 +274,85 @@ func TestSBOMExtraSources(t *testing.T) {
 		}
 	}
 }
+
+func TestSBOMPatches(t *testing.T) {
+	patchHash := "sha256:" + strings.Repeat("c", 64)
+	compatHash := "sha256:" + strings.Repeat("e", 64)
+	g := &eval.Graph{
+		Roots: []string{"openssl-id"},
+		Nodes: map[string]*eval.Node{
+			"openssl-id": {
+				ID:         "openssl-id",
+				Kind:       "binary",
+				RepoURL:    "https://github.com/bomtree/bomtree.git",
+				CommitSHA:  "abc1234",
+				Package:    "openssl",
+				Version:    "3.5.0",
+				License:    "Apache-2.0",
+				PURL:       "pkg:bomtree/openssl@3.5.0",
+				HostOS:     "linux",
+				HostArch:   "x86_64",
+				TargetOS:   "linux",
+				TargetArch: "x86_64",
+				Source: eval.SourceSpec{
+					Handler: "https_tarball",
+					URL:     "https://example.invalid/openssl-3.5.0.tar.gz",
+					Hash:    "sha256:" + strings.Repeat("1", 64),
+				},
+				Patches: []eval.PatchSpec{
+					{
+						Name:   "cve-2026-1234.patch",
+						Path:   "pkgs/o/openssl/cve-2026-1234.patch",
+						SHA256: patchHash,
+						Fixes:  []string{"CVE-2026-1234", "CVE-2026-1235"},
+					},
+					{
+						Name:   "compat.patch",
+						Path:   "pkgs/o/openssl/compat.patch",
+						SHA256: compatHash,
+					},
+				},
+				InputHash: "sha256:" + strings.Repeat("d", 64),
+			},
+		},
+	}
+	st := store.New(t.TempDir())
+
+	spdxBytes, err := ExportSPDX3(g, st, Options{})
+	if err != nil {
+		t.Fatalf("ExportSPDX3: %v", err)
+	}
+	spdxRaw := string(spdxBytes)
+	for _, want := range []string{
+		`"hashValue": "` + strings.Repeat("c", 64) + `"`,
+		`"comment": "bomtree:patch:cve-2026-1234.patch (fixes: CVE-2026-1234, CVE-2026-1235)"`,
+		`"hashValue": "` + strings.Repeat("e", 64) + `"`,
+		`"comment": "bomtree:patch:compat.patch"`,
+	} {
+		if !strings.Contains(spdxRaw, want) {
+			t.Fatalf("SPDX 3.0 missing %s:\n%s", want, spdxRaw)
+		}
+	}
+
+	cdxBytes, err := ExportCycloneDX(g, st, Options{})
+	if err != nil {
+		t.Fatalf("ExportCycloneDX: %v", err)
+	}
+	cdxRaw := string(cdxBytes)
+	for _, want := range []string{
+		`"name": "bomtree:patch:cve-2026-1234.patch"`,
+		`"value": "` + patchHash + `"`,
+		`"name": "bomtree:patch_fixes:cve-2026-1234.patch"`,
+		`"value": "CVE-2026-1234,CVE-2026-1235"`,
+		`"name": "bomtree:patch:compat.patch"`,
+		`"value": "` + compatHash + `"`,
+	} {
+		if !strings.Contains(cdxRaw, want) {
+			t.Fatalf("CycloneDX missing %s:\n%s", want, cdxRaw)
+		}
+	}
+	if strings.Contains(cdxRaw, "bomtree:patch_fixes:compat.patch") {
+		t.Fatalf("CycloneDX must not emit bomtree:patch_fixes for compat.patch:\n%s", cdxRaw)
+	}
+}
+

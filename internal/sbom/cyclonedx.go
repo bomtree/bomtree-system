@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/ref"
@@ -75,6 +76,14 @@ func ExportCycloneDX(g *eval.Graph, st *store.Store, opts Options) ([]byte, erro
 				spec := n.ExtraSources[k]
 				if spec.Hash != "" {
 					props = append(props, map[string]string{"name": "bomtree:extra_source:" + k, "value": spec.Hash})
+				}
+			}
+		}
+		for _, p := range n.Patches {
+			if p.SHA256 != "" {
+				props = append(props, map[string]string{"name": "bomtree:patch:" + p.Name, "value": p.SHA256})
+				if len(p.Fixes) > 0 {
+					props = append(props, map[string]string{"name": "bomtree:patch_fixes:" + p.Name, "value": strings.Join(p.Fixes, ",")})
 				}
 			}
 		}

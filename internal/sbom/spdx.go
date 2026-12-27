@@ -153,6 +153,20 @@ func ExportSPDX3(g *eval.Graph, st *store.Store, opts Options) ([]byte, error) {
 				}
 			}
 		}
+		for _, p := range n.Patches {
+			if p.SHA256 != "" {
+				comment := "bomtree:patch:" + p.Name
+				if len(p.Fixes) > 0 {
+					comment += " (fixes: " + strings.Join(p.Fixes, ", ") + ")"
+				}
+				hashes = append(hashes, map[string]any{
+					"type":      "Hash",
+					"algorithm": "sha256",
+					"hashValue": store.TrimHashPrefix(p.SHA256),
+					"comment":   comment,
+				})
+			}
+		}
 		if n.InputHash != "" {
 			hashes = append(hashes, map[string]any{
 				"type":      "Hash",
