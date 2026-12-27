@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -816,5 +817,115 @@ func TestPerSplitBundleRequestCountAndDeduplication(t *testing.T) {
 	}
 	if stats2.SkippedManifests != 1 || stats2.SkippedBlobs != 10 || stats2.DownloadedManifests != 0 || stats2.DownloadedBlobs != 0 {
 		t.Fatalf("unexpected pull stats2: %+v", stats2)
+	}
+}
+
+func TestPullRealisationMatchingRejectsEffectiveHashMismatch(t *testing.T) {
+	ctx := context.Background()
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := &TrustPolicy{
+		Keys:   map[string]*store.Verifier{"b1": pub},
+		Quorum: 1,
+	}
+
+	stSeed := store.New(t.TempDir())
+	digest, size, err := stSeed.PutBlob(bytes.NewReader([]byte("payload\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &store.Manifest{
+		FormatVersion: store.FormatVersion,
+		Kind:          "binary",
+		Package:       "cmake",
+		Version:       "4.5.2",
+		Output:        "out",
+		TargetArch:    "x86_64",
+		Entries: []store.Entry{
+			{Path: "usr/bin/cmake", Type: "reg", Mode: 0o755, Size: size, SHA256: digest},
+		},
+	}
+	outHash, err := m.ComputeOutputHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.OutputHash = outHash
+	if _, err := stSeed.WritePkgManifest(m); err != nil {
+		t.Fatal(err)
+	}
+
+	inputHash := "sha256:" + strings.Repeat("a", 64)
+	effOld := "sha256:" + strings.Repeat("b", 64)
+	effNew := "sha256:" + strings.Repeat("c", 64)
+	inHex := store.TrimHashPrefix(inputHash)
+
+	r := &store.Realisation{
+		FormatVersion:      store.FormatVersion,
+		InputHash:          inputHash,
+		EffectiveInputHash: effOld,
+		Package:            "cmake",
+		Version:            "4.5.2",
+		TargetArch:         "x86_64",
+		Outputs:            map[string]string{"out": outHash},
+	}
+	if err := stSeed.WriteRealisation(inputHash, r); err != nil {
+		t.Fatal(err)
+	}
+
+	remoteDir := t.TempDir()
+	seedClient, err := NewClient("file://" + remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seedClient.PushRealisation(ctx, stSeed, inputHash, priv, "ci", "b1"); err != nil {
+		t.Fatalf("PushRealisation: %v", err)
+	}
+
+	var mu sync.Mutex
+	var getPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		rel := strings.TrimPrefix(req.URL.Path, "/")
+		mu.Lock()
+		getPaths = append(getPaths, rel)
+		mu.Unlock()
+		data, readErr := os.ReadFile(filepath.Join(remoteDir, filepath.FromSlash(rel)))
+		if readErr != nil {
+			http.NotFound(w, req)
+			return
+		}
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mismatched effective hash must fail before downloading any bundle or writing realisation.
+	stDst := store.New(t.TempDir())
+	if _, _, err := client.PullRealisationMatching(ctx, stDst, inputHash, effNew, policy, "out"); !errors.Is(err, ErrEffectiveHashMismatch) {
+		t.Fatalf("expected ErrEffectiveHashMismatch, got %v", err)
+	}
+	mu.Lock()
+	gotPaths := append([]string(nil), getPaths...)
+	getPaths = nil
+	mu.Unlock()
+	if len(gotPaths) != 1 || gotPaths[0] != "realisations/"+inHex+".json" {
+		t.Fatalf("expected only realisation GET on mismatch, got %v", gotPaths)
+	}
+	if _, err := stDst.ReadRealisation(inputHash); !os.IsNotExist(err) {
+		t.Fatalf("expected mismatched realisation NOT stored locally, got err=%v", err)
+	}
+
+	// Matching effective hash must succeed and pull the bundle.
+	pulled, stats, err := client.PullRealisationMatching(ctx, stDst, inputHash, effOld, policy, "out")
+	if err != nil {
+		t.Fatalf("PullRealisationMatching(matching): %v", err)
+	}
+	if pulled.EffectiveInputHash != effOld || stats.DownloadedManifests != 1 {
+		t.Fatalf("unexpected result: pulled=%+v stats=%+v", pulled, stats)
 	}
 }
