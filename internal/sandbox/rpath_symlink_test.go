@@ -3,11 +3,17 @@ package sandbox
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestRelocateSharedLibsRefusesSymlinks(t *testing.T) {
+	testSharedLibName := "libfoo.so.1"
+	if runtime.GOOS == "darwin" {
+		testSharedLibName = "libfoo.1.dylib"
+	}
+
 	t.Run("symlinked_pkgconfig_dir", func(t *testing.T) {
 		tmp := t.TempDir()
 		secretDir := filepath.Join(tmp, "secrets")
@@ -25,7 +31,7 @@ func TestRelocateSharedLibsRefusesSymlinks(t *testing.T) {
 		if err := os.MkdirAll(usrLib, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(usrLib, "libfoo.so.1"), []byte("fake-so"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(usrLib, testSharedLibName), []byte("fake-lib"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(secretDir, filepath.Join(usrLib, "pkgconfig")); err != nil {
@@ -103,7 +109,7 @@ func TestRelocateSharedLibsRefusesSymlinks(t *testing.T) {
 		if err := os.MkdirAll(usrLib, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(usrLib, "libfoo.so.1"), []byte("fake-so"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(usrLib, testSharedLibName), []byte("fake-lib"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(secretDir, filepath.Join(usrLib, "bomtree")); err != nil {
@@ -138,6 +144,44 @@ func TestRelocateSharedLibsRefusesSymlinks(t *testing.T) {
 		}
 		if string(got) != orig {
 			t.Fatalf("symlinked target file was modified: got %q", string(got))
+		}
+	})
+
+	t.Run("darwin_spec_symlinked_bomtree_and_pkgconfig", func(t *testing.T) {
+		darwinSpec := libRelocSpec{
+			isSharedLib:     isMachODylibName,
+			isLinkerSymlink: isMachOLinkerSymlink,
+			defaultLibDir:   "/usr/lib",
+		}
+		for _, linkName := range []string{"bomtree", "pkgconfig"} {
+			tmp := t.TempDir()
+			secretDir := filepath.Join(tmp, "secrets")
+			if err := os.MkdirAll(secretDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			secretFile := filepath.Join(secretDir, "builder.key")
+			if err := os.WriteFile(secretFile, []byte("super-secret-key"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			outDir := filepath.Join(tmp, "out")
+			usrLib := filepath.Join(outDir, "usr", "lib")
+			if err := os.MkdirAll(usrLib, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(usrLib, "libfoo.1.dylib"), []byte("fake-dylib"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(secretDir, filepath.Join(usrLib, linkName)); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := relocateSharedLibsWithSpec(outDir, filepath.Join(tmp, "dev"), "evil", true, darwinSpec)
+			if err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("darwin spec symlinked usr/lib/%s: expected symlink refusal error, got %v", linkName, err)
+			}
+			data, rerr := os.ReadFile(secretFile)
+			if rerr != nil || string(data) != "super-secret-key" {
+				t.Fatalf("secret file was disturbed for usr/lib/%s: data=%q err=%v", linkName, string(data), rerr)
+			}
 		}
 	})
 }
