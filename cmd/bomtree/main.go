@@ -609,6 +609,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 		SkipTests:        *noTest,
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
+		OnProgress:       newCLIProgressReporter(os.Stderr),
 	})
 	res, err := b.BuildGraph(ctx, g)
 	if err != nil {
@@ -775,6 +776,7 @@ func buildClosureHelper(
 		HostProvidedPkgs: parseHostPkgs(hostToolchain, "gcc,glibc"),
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
+		OnProgress:       newCLIProgressReporter(os.Stderr),
 	})
 	bres, err := b.BuildGraph(ctx, g)
 	if err != nil {

@@ -323,6 +323,7 @@ func cmdOCI(ctx context.Context, args []string) error {
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
 		PullSplits:       outputs,
+		OnProgress:       newCLIProgressReporter(os.Stderr),
 	})
 
 	var (

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/bomtree/bomtree-system/internal/cache"
 	"github.com/bomtree/bomtree-system/internal/eval"
@@ -18,6 +19,39 @@ import (
 	"github.com/bomtree/bomtree-system/internal/sandbox"
 	"github.com/bomtree/bomtree-system/internal/store"
 )
+
+// ProgressPhase describes the active lifecycle stage of a BuildGraph node.
+type ProgressPhase string
+
+const (
+	PhaseFetching ProgressPhase = "fetching"
+	PhaseBuilding ProgressPhase = "building"
+	PhaseTesting  ProgressPhase = "testing"
+	PhaseDone     ProgressPhase = "done"
+)
+
+// ProgressEvent reports per-node progress during BuildGraph.
+type ProgressEvent struct {
+	Index       int           // 1-based position across all nodes in topological order
+	Total       int           // total number of nodes in topological order
+	BinaryIndex int           // 1-based position across binary nodes (0 for source nodes)
+	BinaryTotal int           // total number of binary nodes in topological order
+	Phase       ProgressPhase // fetching, building, testing, or done
+	NodeID      string
+	Package     string
+	Version     string
+	Kind        string
+	Status      BuildStatus   // populated on PhaseDone
+	Duration    time.Duration // populated on PhaseDone
+}
+
+// Remaining returns the number of binary packages remaining after the current one.
+func (e ProgressEvent) Remaining() int {
+	if e.BinaryTotal > e.BinaryIndex {
+		return e.BinaryTotal - e.BinaryIndex
+	}
+	return 0
+}
 
 // Options configures a Builder instance.
 type Options struct {
@@ -31,7 +65,8 @@ type Options struct {
 	SigningKey       *store.Signer
 	RemoteCache      *cache.Client
 	TrustPolicy      *cache.TrustPolicy
-	PullSplits       []string // optional root/runtime splits to verify/pull from cache (defaults to ["out"]; build deps always include "out" and "dev")
+	PullSplits       []string            // optional root/runtime splits to verify/pull from cache (defaults to ["out"]; build deps always include "out" and "dev")
+	OnProgress       func(ProgressEvent) // optional callback invoked during BuildGraph
 }
 
 // BuildStatus describes how a node was satisfied during BuildGraph.
@@ -98,8 +133,42 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 	}
 	reqSplits := computeRequiredSplits(g, b.Opts.PullSplits)
 
+	binaryTotal := 0
 	for _, id := range order {
+		if g.Nodes[id].Kind != "source" {
+			binaryTotal++
+		}
+	}
+	binaryIndex := 0
+
+	for i, id := range order {
 		node := g.Nodes[id]
+		if node.Kind != "source" {
+			binaryIndex++
+		}
+		curBinIdx := 0
+		if node.Kind != "source" {
+			curBinIdx = binaryIndex
+		}
+		emit := func(phase ProgressPhase, status BuildStatus, dur time.Duration) {
+			if b.Opts.OnProgress == nil {
+				return
+			}
+			b.Opts.OnProgress(ProgressEvent{
+				Index:       i + 1,
+				Total:       len(order),
+				BinaryIndex: curBinIdx,
+				BinaryTotal: binaryTotal,
+				Phase:       phase,
+				NodeID:      node.ID,
+				Package:     node.Package,
+				Version:     node.Version,
+				Kind:        node.Kind,
+				Status:      status,
+				Duration:    dur,
+			})
+		}
+		nodeStart := time.Now()
 		var nr *NodeResult
 		if node.Kind == "source" {
 			nr, err = b.buildSourceNode(ctx, node)
@@ -114,12 +183,13 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 				Outputs:   map[string]string{},
 			}
 		} else {
-			nr, err = b.buildBinaryNode(ctx, g, node, res.Nodes, reqSplits[id])
+			nr, err = b.buildBinaryNode(ctx, g, node, res.Nodes, reqSplits[id], emit)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("building %s:%s: %w", node.Package, node.Version, err)
 		}
 		res.Nodes[id] = nr
+		emit(PhaseDone, nr.Status, time.Since(nodeStart))
 	}
 	return res, nil
 }
@@ -180,6 +250,7 @@ func (b *Builder) buildBinaryNode(
 	node *eval.Node,
 	results map[string]*NodeResult,
 	splits []string,
+	emit func(ProgressPhase, BuildStatus, time.Duration),
 ) (*NodeResult, error) {
 	// 1. Pre-build input_hash cache hit check (avoids Phase 1 & Phase 2 completely).
 	if cached, err := b.Store.ReadRealisation(node.InputHash); err == nil {
@@ -257,6 +328,9 @@ func (b *Builder) buildBinaryNode(
 	}
 
 	// 3. Cache miss -> Phase 1 fetch + Phase 2 sandboxed build.
+	if emit != nil {
+		emit(PhaseFetching, "", 0)
+	}
 	srcManifest, err := fetch.FetchSource(ctx, b.Store, node.Package, node.Version, node.License, node.PURL, node.Source)
 	if err != nil {
 		return nil, fmt.Errorf("phase 1 fetch: %w", err)
@@ -473,6 +547,9 @@ func (b *Builder) buildBinaryNode(
 	}
 
 	// Execute Phase 2 sandbox.
+	if emit != nil {
+		emit(PhaseBuilding, "", 0)
+	}
 	_, err = sandbox.Run(ctx, sandbox.Config{
 		WorkDir:        filepath.Join(stageDir, "work"),
 		UsrDir:         usrStage,
@@ -521,6 +598,10 @@ func (b *Builder) buildBinaryNode(
 		return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
 	}
 
+	if emit != nil && strings.TrimSpace(node.TestCmd) != "" && !b.Opts.SkipTests &&
+		!(node.HostOS != "" && node.TargetOS != "" && (node.HostOS != node.TargetOS || node.HostArch != node.TargetArch)) {
+		emit(PhaseTesting, "", 0)
+	}
 	if err := b.runPostBuildTest(ctx, g, node, results, stageDir, extraUsr, outRoot); err != nil {
 		return nil, err
 	}
