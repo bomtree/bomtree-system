@@ -1275,3 +1275,75 @@ func TestCheckWithIgnored(t *testing.T) {
 		t.Fatalf("expected CVE-2026-152877 ignored with reason, got %+v", ignored)
 	}
 }
+
+func TestMatcherIgnoresDebianAndEPELDistroEntries(t *testing.T) {
+	pkgs := []eval.PackageSummary{
+		{Name: "graphicsmagick", Version: "1.3.47", Kind: "binary"},
+		{Name: "graphicsmagick", Version: "1.3.50", Kind: "binary"},
+	}
+	m := NewMatcher(pkgs)
+
+	// Shape of CVE-2026-77118: upstream fixed in 1.3.48, plus Debian ("+really"
+	// re-versioned deb) and Fedora EPEL rpm entries.
+	rec := &Record{
+		CVEMetadata: Metadata{CVEID: "CVE-2026-77118", State: "PUBLISHED"},
+		Containers: Containers{
+			CNA: CNAContainer{
+				Affected: []Affected{
+					{
+						Vendor:        "GraphicsMagick Group",
+						Product:       "GraphicsMagick",
+						DefaultStatus: "unaffected",
+						CPEs:          []string{"cpe:2.3:a:graphicsmagick:graphicsmagick:*:*:*:*:*:*:*:*"},
+						Versions: []VersionEntry{
+							{Version: "1.0.0", LessThan: "1.3.48", Status: "affected", VersionType: "semver"},
+						},
+					},
+					{
+						Vendor:        "Debian",
+						Product:       "graphicsmagick",
+						PackageName:   "graphicsmagick",
+						CollectionURL: "https://packages.debian.org",
+						DefaultStatus: "unaffected",
+						Versions: []VersionEntry{
+							{Version: "0", LessThan: "1.4+really1.3.48-1", Status: "affected", VersionType: "deb"},
+						},
+					},
+					{
+						Vendor:        "Fedora Project",
+						Product:       "GraphicsMagick",
+						PackageName:   "GraphicsMagick",
+						CollectionURL: "https://dl.fedoraproject.org/pub/epel",
+						DefaultStatus: "unaffected",
+						Versions: []VersionEntry{
+							{Version: "0", LessThan: "1.3.48", Status: "affected", VersionType: "rpm"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	got := m.MatchRecord(rec)
+	gotVersions := make(map[string]Match)
+	for _, match := range got {
+		gotVersions[match.Version] = match
+	}
+	if match, ok := gotVersions["1.3.47"]; !ok {
+		t.Errorf("expected graphicsmagick 1.3.47 to match upstream entry, got %+v", got)
+	} else if match.MatchedVendor != "GraphicsMagick Group" {
+		t.Errorf("expected 1.3.47 match via upstream vendor, got %q", match.MatchedVendor)
+	}
+	if _, ok := gotVersions["1.3.50"]; ok {
+		t.Errorf("expected graphicsmagick 1.3.50 NOT to match Debian '+really' distro entry, got %+v", got)
+	}
+
+	for _, aff := range rec.Containers.CNA.Affected[1:] {
+		if !isDistroPackageAffected(aff) {
+			t.Errorf("expected %s entry to be classified as distro package", aff.Vendor)
+		}
+	}
+	if isDistroPackageAffected(rec.Containers.CNA.Affected[0]) {
+		t.Errorf("upstream entry must not be classified as distro package")
+	}
+}
