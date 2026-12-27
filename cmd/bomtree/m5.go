@@ -84,6 +84,7 @@ func cmdApply(ctx context.Context, args []string) error {
 		HostProvidedPkgs: parseHostPkgs(*hostToolchain, *hostPkgs),
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
+		OnProgress:       newCLIProgressReporter(os.Stderr),
 	})
 	bres, err := b.BuildGraph(ctx, g)
 	if err != nil {

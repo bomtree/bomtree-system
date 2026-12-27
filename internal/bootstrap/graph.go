@@ -184,6 +184,19 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 			AllowHostUsr:   stg == Stage0HostSeed,
 			ExtraUsrDir:    prevUsrDir,
 			DisableSeccomp: opts.DisableSeccomp,
+			OnProgress: func(ev builder.ProgressEvent) {
+				if ev.Kind == "source" || ev.BinaryTotal == 0 {
+					return
+				}
+				switch ev.Phase {
+				case builder.PhaseFetching, builder.PhaseBuilding, builder.PhaseTesting:
+					logf("%s [%d/%d] %s %s:%s...", stg, ev.BinaryIndex, ev.BinaryTotal, ev.Phase, ev.Package, ev.Version)
+				case builder.PhaseDone:
+					if ev.Status == builder.StatusBuilt || ev.Status == builder.StatusSubstituted || ev.Status == builder.StatusEarlyCutoff {
+						logf("%s [%d/%d] %s %s:%s (%s)", stg, ev.BinaryIndex, ev.BinaryTotal, ev.Status, ev.Package, ev.Version, ev.Duration.Round(100*time.Millisecond))
+					}
+				}
+			},
 		}
 		if stg == Stage0HostSeed {
 			bOpts.HostProvidedPkgs = map[string]bool{"gcc": true, "glibc": true}
