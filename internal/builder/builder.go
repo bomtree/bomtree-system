@@ -274,6 +274,13 @@ func (b *Builder) buildBinaryNode(
 				continue
 			}
 			m, err := b.Store.ReadPkgManifestByHash(outHash, split)
+			if err != nil && errors.Is(err, os.ErrNotExist) && b.Opts.RemoteCache != nil && b.Opts.TrustPolicy != nil {
+				_, _, pullErr := b.Opts.RemoteCache.PullRealisation(ctx, b.Store, depRes.InputHash, b.Opts.TrustPolicy, split)
+				if pullErr != nil && errors.Is(pullErr, os.ErrNotExist) && depRes.EffectiveInputHash != "" && depRes.EffectiveInputHash != depRes.InputHash {
+					_, _, _ = b.Opts.RemoteCache.PullRealisation(ctx, b.Store, depRes.EffectiveInputHash, b.Opts.TrustPolicy, split)
+				}
+				m, err = b.Store.ReadPkgManifestByHash(outHash, split)
+			}
 			if err != nil {
 				return fmt.Errorf("reading %s manifest for %s: %w", split, depID, err)
 			}

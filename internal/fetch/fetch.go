@@ -19,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/store"
@@ -126,7 +127,36 @@ func validateHTTPURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func downloadToTemp(ctx context.Context, tmpDir, rawURL string) (pathOut, shaHex string, err error) {
+var (
+	downloadMaxAttempts = 3
+	downloadRetryDelay  = 2 * time.Second
+)
+
+func shouldRetryDownloadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.statusCode == http.StatusTooManyRequests || statusErr.statusCode >= 500
+	}
+	return true
+}
+
+type httpStatusError struct {
+	url        string
+	statusCode int
+	status     string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("GET %s: unexpected HTTP status %s", e.url, e.status)
+}
+
+func downloadOnce(ctx context.Context, tmpDir, rawURL string) (pathOut, shaHex string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", "", err
@@ -137,7 +167,11 @@ func downloadToTemp(ctx context.Context, tmpDir, rawURL string) (pathOut, shaHex
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("GET %s: unexpected HTTP status %s", rawURL, resp.Status)
+		return "", "", &httpStatusError{
+			url:        rawURL,
+			statusCode: resp.StatusCode,
+			status:     resp.Status,
+		}
 	}
 
 	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
@@ -165,6 +199,35 @@ func downloadToTemp(ctx context.Context, tmpDir, rawURL string) (pathOut, shaHex
 	}
 	cleanup = false
 	return p, hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func downloadToTemp(ctx context.Context, tmpDir, rawURL string) (pathOut, shaHex string, err error) {
+	attempts := downloadMaxAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			delay := downloadRetryDelay * (1 << (attempt - 1))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", "", ctx.Err()
+			case <-timer.C:
+			}
+		}
+		p, h, err := downloadOnce(ctx, tmpDir, rawURL)
+		if err == nil {
+			return p, h, nil
+		}
+		lastErr = err
+		if !shouldRetryDownloadError(err) {
+			return "", "", err
+		}
+	}
+	return "", "", lastErr
 }
 
 func fetchHTTPS(ctx context.Context, st *store.Store, pkg, ver, license, purl string, spec eval.SourceSpec, expectedHex string) (*store.Manifest, error) {
