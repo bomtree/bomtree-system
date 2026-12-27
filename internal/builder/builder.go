@@ -252,8 +252,16 @@ func (b *Builder) buildBinaryNode(
 	splits []string,
 	emit func(ProgressPhase, BuildStatus, time.Duration),
 ) (*NodeResult, error) {
+	// Compute effective_input_hash from resolved dependency output hashes so both local
+	// and remote cache lookups reject realisations built against different dep outputs
+	// (e.g. a rebuilt shared library with a different relocated /usr/lib/bomtree/<pkg>-<hash>).
+	effHash, err := computeEffectiveInputHash(node, results)
+	if err != nil {
+		return nil, err
+	}
+
 	// 1. Pre-build input_hash cache hit check (avoids Phase 1 & Phase 2 completely).
-	if cached, err := b.Store.ReadRealisation(node.InputHash); err == nil {
+	if cached, err := b.Store.ReadRealisation(node.InputHash); err == nil && realisationMatchesEffectiveHash(cached, effHash) {
 		if libDir, ok := b.verifyRealisationOutputs(cached, splits); ok {
 			return &NodeResult{
 				NodeID:             node.ID,
@@ -271,7 +279,7 @@ func (b *Builder) buildBinaryNode(
 
 	// 1b. Remote binary cache substitution (strictly verified before accepting).
 	if b.Opts.RemoteCache != nil && b.Opts.TrustPolicy != nil {
-		pulled, _, pullErr := b.Opts.RemoteCache.PullRealisation(ctx, b.Store, node.InputHash, b.Opts.TrustPolicy, splits...)
+		pulled, _, pullErr := b.Opts.RemoteCache.PullRealisationMatching(ctx, b.Store, node.InputHash, effHash, b.Opts.TrustPolicy, splits...)
 		if pullErr == nil {
 			libDir, _ := b.verifyRealisationOutputs(pulled, splits)
 			return &NodeResult{
@@ -286,16 +294,14 @@ func (b *Builder) buildBinaryNode(
 				Outputs:            pulled.Outputs,
 			}, nil
 		}
-		if !errors.Is(pullErr, os.ErrNotExist) && !errors.Is(pullErr, store.ErrUntrustedSigner) {
+		if !errors.Is(pullErr, os.ErrNotExist) &&
+			!errors.Is(pullErr, store.ErrUntrustedSigner) &&
+			!errors.Is(pullErr, cache.ErrEffectiveHashMismatch) {
 			return nil, fmt.Errorf("remote cache error for %s: %w", node.InputHash, pullErr)
 		}
 	}
 
 	// 2. Effective input hash check (early cutoff from content-addressed dependency outputs).
-	effHash, err := computeEffectiveInputHash(node, results)
-	if err != nil {
-		return nil, err
-	}
 	if cached, err := b.Store.ReadRealisation(effHash); err == nil {
 		if libDir, ok := b.verifyRealisationOutputs(cached, splits); ok {
 			alias := &store.Realisation{
@@ -903,6 +909,13 @@ func (b *Builder) verifyRealisationOutputs(r *store.Realisation, splits []string
 		return "", false
 	}
 	return libDir, true
+}
+
+func realisationMatchesEffectiveHash(r *store.Realisation, effHash string) bool {
+	if r == nil || effHash == "" || r.EffectiveInputHash == "" || r.EffectiveInputHash == r.InputHash {
+		return true
+	}
+	return r.EffectiveInputHash == effHash
 }
 
 func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) (string, error) {

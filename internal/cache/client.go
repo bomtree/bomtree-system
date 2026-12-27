@@ -360,6 +360,10 @@ func (c *Client) PushRealisation(
 	return stats, nil
 }
 
+// ErrEffectiveHashMismatch indicates that a cached remote realisation was built
+// against different dependency output hashes than requested.
+var ErrEffectiveHashMismatch = errors.New("remote realisation effective_input_hash mismatch")
+
 // PullRealisation fetches a remote realisation, strictly verifies its hybrid PQ quorum
 // FIRST (before downloading any bundles), then fetches one pkg/<out>-<split>.tar.zst bundle
 // per requested missing split, verifying manifest.json's computed OutputHash and every blob's
@@ -371,6 +375,21 @@ func (c *Client) PullRealisation(
 	ctx context.Context,
 	st *store.Store,
 	inputHash string,
+	policy *TrustPolicy,
+	splits ...string,
+) (*store.Realisation, *PullStats, error) {
+	return c.PullRealisationMatching(ctx, st, inputHash, "", policy, splits...)
+}
+
+// PullRealisationMatching behaves like PullRealisation, but when expectedEffHash is non-empty
+// and the remote realisation carries a distinct EffectiveInputHash (i.e. EffectiveInputHash !=
+// InputHash), it returns ErrEffectiveHashMismatch before downloading any split bundles or
+// writing the realisation into st.
+func (c *Client) PullRealisationMatching(
+	ctx context.Context,
+	st *store.Store,
+	inputHash string,
+	expectedEffHash string,
 	policy *TrustPolicy,
 	splits ...string,
 ) (*store.Realisation, *PullStats, error) {
@@ -417,6 +436,11 @@ func (c *Client) PullRealisation(
 	// or unmet quorum wrap store.ErrUntrustedSigner.
 	if err := store.VerifyRealisation(&r, policy.Keys, policy.Quorum); err != nil {
 		return nil, nil, fmt.Errorf("remote realisation rejected: %w", err)
+	}
+
+	if expectedEffHash != "" && r.EffectiveInputHash != "" &&
+		r.EffectiveInputHash != r.InputHash && r.EffectiveInputHash != expectedEffHash {
+		return nil, nil, fmt.Errorf("%w: remote %s != expected %s", ErrEffectiveHashMismatch, r.EffectiveInputHash, expectedEffHash)
 	}
 
 	stats := &PullStats{}
