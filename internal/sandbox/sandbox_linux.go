@@ -137,6 +137,13 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	if err != nil {
 		msg := strings.TrimSpace(res.Stderr)
+		if msg == "" {
+			outLines := strings.Split(strings.TrimSpace(res.Stdout), "\n")
+			if len(outLines) > 60 {
+				outLines = outLines[len(outLines)-60:]
+			}
+			msg = strings.TrimSpace(strings.Join(outLines, "\n"))
+		}
 		hint := UsernsRestrictionHint(err)
 		if hint == "" && !cfg.AllowHostUsr && strings.Contains(msg, "fork/exec /bin/sh: no such file or directory") {
 			hint = "hint: no /bin/sh found in the hermetic build sandbox. Run 'bomtree bootstrap --run --stage 1' (or re-run install-user.sh / install-daemon.sh) to bootstrap the native base, or pass --host-toolchain."
