@@ -72,7 +72,7 @@ step_2() {
     echo "into /root/demo/bomtree.bt pointing at the local repo at /srv/bomtree-repo."
     echo ""
     run_cmd "cat /root/demo/bomtree.bt"
-    run_cmd "which jq || echo 'jq is NOT installed in host /usr'"
+    run_cmd "command -v jq || echo 'jq is NOT installed in host /usr'"
     run_cmd "bomtree run -f /root/demo/bomtree.bt bomtree#jq -- jq --version"
     echo "Tip: run 'cd ~/demo && bomtree shell' to enter a merged-/usr dev shell."
     echo "     When you type 'exit', the host /usr remains completely untouched."
@@ -110,6 +110,9 @@ step_5() {
     run_cmd "bomtree generations"
     echo "Try rolling back atomically and rebooting into the 5s systemd-boot menu:"
     echo "  bomtree rollback --with-etc 1"
+    if [ -d /run/systemd/system ]; then
+        echo "  systemctl soft-reboot   # fast userspace switch (no kernel reboot)"
+    fi
     echo "  reboot"
     echo ""
     echo "When finished experimenting, switch back to Generation 2 with:"
