@@ -364,14 +364,43 @@ else
     chmod 0755 "${USR_OVERLAY}/usr/bin/bomtreed"
     # Provide /usr/bin/sh -> bash in the OS overlay (keeping bash + busybox conflict-free in bootstrap).
     ln -sf bash "${USR_OVERLAY}/usr/bin/sh"
+    # glibc installs ldconfig under /usr/sbin; systemd with -Dsplit-bin=false looks up /usr/bin.
+    ln -sf ../sbin/ldconfig "${USR_OVERLAY}/usr/bin/ldconfig"
 
     cp "${SCRIPT_DIR}/vm-smoke-systemd.sh" "${USR_OVERLAY}/usr/lib/bomtree/vm-smoke-systemd.sh"
     chmod 0755 "${USR_OVERLAY}/usr/lib/bomtree/vm-smoke-systemd.sh"
 
     cp "${SCRIPT_DIR}/systemd/"*.service "${SCRIPT_DIR}/systemd/"*.timer "${USR_OVERLAY}/usr/lib/systemd/system/"
-    cp "${SCRIPT_DIR}/systemd/90-bomtree.preset" "${USR_OVERLAY}/usr/lib/systemd/system-preset/"
+    cp "${SCRIPT_DIR}/systemd/50-bomtree.preset" "${USR_OVERLAY}/usr/lib/systemd/system-preset/"
     cp "${SCRIPT_DIR}/systemd/sysusers.d/bomtree.conf" "${USR_OVERLAY}/usr/lib/sysusers.d/"
     cp "${SCRIPT_DIR}/systemd/tmpfiles.d/bomtree.conf" "${USR_OVERLAY}/usr/lib/tmpfiles.d/"
+
+    # Static enablement symlinks for core Bomtree OS plumbing.
+    mkdir -p \
+        "${USR_OVERLAY}/usr/lib/systemd/system/soft-reboot.target.wants" \
+        "${USR_OVERLAY}/usr/lib/systemd/system/sysinit.target.wants" \
+        "${USR_OVERLAY}/usr/lib/systemd/system/multi-user.target.wants"
+    ln -sf ../bomtree-soft-reboot-prepare.service "${USR_OVERLAY}/usr/lib/systemd/system/soft-reboot.target.wants/bomtree-soft-reboot-prepare.service"
+    ln -sf ../bomtree-generation-cleanup.service "${USR_OVERLAY}/usr/lib/systemd/system/sysinit.target.wants/bomtree-generation-cleanup.service"
+    ln -sf ../bomtree-smoke.service "${USR_OVERLAY}/usr/lib/systemd/system/multi-user.target.wants/bomtree-smoke.service"
+
+    # Factory default enablement symlinks in /etc/systemd/system (admin-disableable via systemctl disable).
+    mkdir -p \
+        "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/multi-user.target.wants" \
+        "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/sockets.target.wants" \
+        "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/timers.target.wants" \
+        "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/getty.target.wants"
+    for svc in bomtreed.service sshd.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service dbus.service; do
+        ln -sf "/usr/lib/systemd/system/${svc}" "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/multi-user.target.wants/${svc}"
+    done
+    ln -sf /usr/lib/systemd/system/dbus.socket "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/sockets.target.wants/dbus.socket"
+    ln -sf /usr/lib/systemd/system/bomtree-gc.timer "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/timers.target.wants/bomtree-gc.timer"
+    ln -sf /usr/lib/systemd/system/getty@.service "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/getty.target.wants/getty@tty1.service"
+
+    cat > "${USR_OVERLAY}/usr/share/factory/etc/ld.so.conf" <<'EOF'
+/usr/lib
+/usr/lib64
+EOF
 
     cat > "${USR_OVERLAY}/usr/lib/os-release" <<'EOF'
 NAME="Bomtree Linux"
