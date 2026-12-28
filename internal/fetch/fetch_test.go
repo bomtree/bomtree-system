@@ -539,3 +539,46 @@ func TestDownloadToTempRetries(t *testing.T) {
 
 
 
+
+func TestExtractTarSkipUnsafeSymlinks(t *testing.T) {
+	build := func() []byte {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, h := range []*tar.Header{
+			{Name: "pkg/abs", Typeflag: tar.TypeSymlink, Linkname: "/prj/abs/target", Mode: 0o777},
+			{Name: "pkg/esc", Typeflag: tar.TypeSymlink, Linkname: "../../outside", Mode: 0o777},
+			{Name: "pkg/ok", Typeflag: tar.TypeSymlink, Linkname: "file.txt", Mode: 0o777},
+		} {
+			if err := tw.WriteHeader(h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: "pkg/file.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tw.Write([]byte("hi"))
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	// Default: unsafe symlinks are a hard error.
+	if err := extractTarOpts(bytes.NewReader(build()), t.TempDir(), "pkg", false); err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("expected unsafe symlink error, got: %v", err)
+	}
+
+	// Opt-in: unsafe symlinks are skipped, safe ones are kept.
+	dst := t.TempDir()
+	if err := extractTarOpts(bytes.NewReader(build()), dst, "pkg", true); err != nil {
+		t.Fatalf("extract with skipUnsafeSymlinks: %v", err)
+	}
+	for _, name := range []string{"abs", "esc"} {
+		if _, err := os.Lstat(filepath.Join(dst, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s should have been skipped, lstat err = %v", name, err)
+		}
+	}
+	if target, err := os.Readlink(filepath.Join(dst, "ok")); err != nil || target != "file.txt" {
+		t.Fatalf("safe symlink missing: target=%q err=%v", target, err)
+	}
+}
