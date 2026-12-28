@@ -579,6 +579,17 @@ func matchAffected(pkg eval.PackageSummary, rule pkgRule, hasRule bool, aff Affe
 }
 
 func matchEcosystem(eco, coord string, aff Affected) bool {
+	if hasConflictingEcosystemSource(eco, aff) {
+		return false
+	}
+	if eco == "cargo" && !isEcosystemCollectionURL("cargo", aff.CollectionURL) {
+		if rule, ok := knownPackages[coord]; ok {
+			normVendor := normalizeToken(aff.Vendor)
+			if !strings.Contains(normVendor, "rust") && vendorMatches(rule.vendors, normVendor) {
+				return false
+			}
+		}
+	}
 	candidates := []string{
 		strings.ToLower(strings.TrimSpace(aff.PackageName)),
 		strings.ToLower(strings.TrimSpace(aff.Product)),
@@ -598,6 +609,67 @@ func matchEcosystem(eco, coord string, aff Affected) bool {
 	if affRepo := normalizeRepoURL(aff.Repo); affRepo != "" {
 		if affRepo == coord || strings.HasPrefix(coord, affRepo+"/") {
 			return true
+		}
+	}
+	return false
+}
+
+func ecosystemForCollectionHost(host string) string {
+	host = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(host)), "www.")
+	switch host {
+	case "crates.io", "static.crates.io", "docs.rs":
+		return "cargo"
+	case "pkg.go.dev", "proxy.golang.org", "sum.golang.org", "golang.org":
+		return "golang"
+	case "pypi.org", "pypi.python.org", "files.pythonhosted.org":
+		return "pypi"
+	case "drupal.org",
+		"npmjs.com", "registry.npmjs.org", "yarnpkg.com",
+		"rubygems.org",
+		"packagist.org",
+		"wordpress.org", "plugins.svn.wordpress.org",
+		"search.maven.org", "central.sonatype.com", "repo.maven.apache.org", "repo1.maven.org",
+		"nuget.org",
+		"hex.pm",
+		"cran.r-project.org",
+		"metacpan.org", "cpan.org",
+		"pub.dev",
+		"cocoapods.org",
+		"hackage.haskell.org",
+		"extensions.joomla.org",
+		"extensions.typo3.org":
+		return "other"
+	default:
+		return ""
+	}
+}
+
+func isEcosystemCollectionURL(eco, rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	return ecosystemForCollectionHost(u.Hostname()) == eco
+}
+
+func hasConflictingEcosystemSource(eco string, aff Affected) bool {
+	if rawURL := strings.TrimSpace(aff.CollectionURL); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+			if owner := ecosystemForCollectionHost(u.Hostname()); owner != "" && owner != eco {
+				return true
+			}
+		}
+	}
+	if rawRepo := strings.TrimSpace(aff.Repo); rawRepo != "" {
+		if u, err := url.Parse(rawRepo); err == nil {
+			host := strings.TrimPrefix(strings.ToLower(u.Hostname()), "www.")
+			if host == "git.drupalcode.org" {
+				return true
+			}
 		}
 	}
 	return false
