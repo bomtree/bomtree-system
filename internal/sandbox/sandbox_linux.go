@@ -107,6 +107,13 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		return nil, err
 	}
 
+	hostBuildDir := filepath.Join(cfg.WorkDir, "build")
+	hostTmpDir := filepath.Join(cfg.WorkDir, "tmp")
+	_ = os.RemoveAll(hostBuildDir)
+	_ = os.RemoveAll(hostTmpDir)
+	defer os.RemoveAll(hostBuildDir)
+	defer os.RemoveAll(hostTmpDir)
+
 	cmd := exec.CommandContext(ctx, "/proc/self/exe")
 	cmd.Env = []string{
 		initEnvKey + "=1",
@@ -137,22 +144,46 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	}
 	if err != nil {
 		msg := strings.TrimSpace(res.Stderr)
+		stdoutTail := tailLines(res.Stdout, 40, 4096)
 		hint := UsernsRestrictionHint(err)
 		if hint == "" && !cfg.AllowHostUsr && strings.Contains(msg, "fork/exec /bin/sh: no such file or directory") {
 			hint = "hint: no /bin/sh found in the hermetic build sandbox. Run 'bomtree bootstrap --run --stage 1' (or re-run install-user.sh / install-daemon.sh) to bootstrap the native base, or pass --host-toolchain."
 		}
-		if msg != "" && hint != "" {
-			return res, fmt.Errorf("sandbox build %s:%s failed: %w\n%s\n%s", cfg.Package, cfg.Version, err, msg, hint)
-		}
+		var extra strings.Builder
 		if msg != "" {
-			return res, fmt.Errorf("sandbox build %s:%s failed: %w\n%s", cfg.Package, cfg.Version, err, msg)
+			extra.WriteByte('\n')
+			extra.WriteString(msg)
+		}
+		if stdoutTail != "" {
+			extra.WriteString("\n--- stdout (tail) ---\n")
+			extra.WriteString(stdoutTail)
 		}
 		if hint != "" {
-			return res, fmt.Errorf("sandbox build %s:%s failed: %w\n%s", cfg.Package, cfg.Version, err, hint)
+			extra.WriteByte('\n')
+			extra.WriteString(hint)
 		}
-		return res, fmt.Errorf("sandbox build %s:%s failed: %w", cfg.Package, cfg.Version, err)
+		return res, fmt.Errorf("sandbox build %s:%s failed: %w%s", cfg.Package, cfg.Version, err, extra.String())
 	}
 	return res, nil
+}
+
+func tailLines(s string, maxLines, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || maxLines <= 0 || maxBytes <= 0 {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > maxBytes {
+		out = out[len(out)-maxBytes:]
+		if idx := strings.IndexByte(out, '\n'); idx >= 0 && idx+1 < len(out) {
+			out = out[idx+1:]
+		}
+	}
+	return strings.TrimSpace(out)
 }
 
 func runInit(cfg Config) (int, error) {
@@ -256,10 +287,18 @@ func runInit(cfg Config) (int, error) {
 		return 125, fmt.Errorf("bind mount /out: %w", err)
 	}
 
-	// Writable /build directory seeded from /src/main (if present).
+	// Writable /build directory bind-mounted from disk (under cfg.WorkDir) and
+	// seeded from /src/main (if present), avoiding RAM-backed tmpfs exhaustion on large builds.
+	hostBuildDir := filepath.Join(cfg.WorkDir, "build")
+	if err := os.MkdirAll(hostBuildDir, 0o755); err != nil {
+		return 125, err
+	}
 	buildDir := filepath.Join(newRoot, "build")
 	if err := os.MkdirAll(buildDir, 0o755); err != nil {
 		return 125, err
+	}
+	if err := unix.Mount(hostBuildDir, buildDir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+		return 125, fmt.Errorf("bind mount /build: %w", err)
 	}
 	if cfg.SrcMainDir != "" {
 		if err := copyTree(cfg.SrcMainDir, buildDir); err != nil {
@@ -267,13 +306,20 @@ func runInit(cfg Config) (int, error) {
 		}
 	}
 
-	// /tmp (writable tmpfs).
-	tmpDir := filepath.Join(newRoot, "tmp")
-	if err := os.MkdirAll(tmpDir, 0o1777); err != nil {
+	// Writable /tmp directory bind-mounted from disk (under cfg.WorkDir) with sticky bit.
+	hostTmpDir := filepath.Join(cfg.WorkDir, "tmp")
+	if err := os.MkdirAll(hostTmpDir, os.ModeSticky|0o777); err != nil {
 		return 125, err
 	}
-	if err := unix.Mount("tmpfs", tmpDir, "tmpfs", 0, "mode=1777"); err != nil {
-		return 125, fmt.Errorf("mount tmpfs /tmp: %w", err)
+	if err := os.Chmod(hostTmpDir, os.ModeSticky|0o777); err != nil {
+		return 125, err
+	}
+	tmpDir := filepath.Join(newRoot, "tmp")
+	if err := os.MkdirAll(tmpDir, os.ModeSticky|0o777); err != nil {
+		return 125, err
+	}
+	if err := unix.Mount(hostTmpDir, tmpDir, "", unix.MS_BIND|unix.MS_REC, ""); err != nil {
+		return 125, fmt.Errorf("bind mount /tmp: %w", err)
 	}
 
 	// /proc.
