@@ -90,10 +90,15 @@ check_cfs_exists() {
 }
 
 check_single_cfs_mount() {
-    local cnt
+    local cnt stale
     cnt="$(findmnt -rn -t erofs | grep -c '/run/bomtree/cfs-' || true)"
     echo "[smoke] active erofs cfs mounts: ${cnt}"
-    [ "$cnt" -eq 1 ]
+    stale="$(findmnt -rn -t erofs -o TARGET | grep '/run/bomtree/cfs-' | grep -v "$(cat /run/bomtree/cfs-mount 2>/dev/null || echo __none__)" || true)"
+    if [ -n "$stale" ]; then
+        echo "[smoke] stale erofs cfs mounts: ${stale}"
+        return 1
+    fi
+    [ "$cnt" -le 1 ]
 }
 
 check "PID 1 is systemd" check_pid1
