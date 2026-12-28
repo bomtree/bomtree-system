@@ -507,7 +507,7 @@ APPLETS=(
     uname hostname findfs losetup insmod modprobe sleep sync
     df free ps ip vi id chmod readlink dirname basename cut tr
     wc sort uniq dmesg clear env echo test "[" true false seq
-    setsid cttyhack which xargs tar gzip gunzip less stat sha256sum
+    setsid cttyhack udhcpc ping nslookup which xargs tar gzip gunzip less stat sha256sum
     date pwd whoami kill pgrep tee diff printf expr
 )
 
@@ -534,6 +534,9 @@ prepare_base_usr() {
     cp "${SCRIPT_DIR}/vm-init.sh" "${dst}/usr/sbin/init"
     chmod 0755 "${dst}/usr/sbin/init"
     ln -sf init "${dst}/usr/sbin/bomtree-smoke"
+
+    cp "${SCRIPT_DIR}/udhcpc.script" "${dst}/usr/sbin/udhcpc.script"
+    chmod 0755 "${dst}/usr/sbin/udhcpc.script"
 
     cat > "${dst}/usr/share/factory/etc/os-release" <<EOF
 NAME="Bomtree Linux"
@@ -563,8 +566,13 @@ EOF
     cat > "${dst}/usr/share/factory/etc/nsswitch.conf" <<'EOF'
 passwd: files
 group:  files
-hosts:  files
+hosts:  files dns
 EOF
+    cat > "${dst}/usr/share/factory/etc/hosts" <<'EOF'
+127.0.0.1 localhost
+::1 localhost
+EOF
+    ln -sf /run/bomtree/resolv.conf "${dst}/usr/share/factory/etc/resolv.conf"
     cat > "${dst}/usr/share/factory/etc/bomtree/system.bt" <<EOF
 repos = {
     "bomtree": repo(url = "file:///srv/bomtree-repo", rev = "${BOMTREE_SHA}"),

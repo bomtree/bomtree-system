@@ -1,0 +1,97 @@
+#!/bin/sh
+# BusyBox udhcpc hook script for Bomtree minimal VM / Demo images.
+# Handles standard DHCP leases and /32 + RFC 3442 classless static routes
+# (option 121) as issued by waarm64's Tailscale/gateway backend.
+
+[ -n "${1:-}" ] || exit 0
+[ -n "${interface:-}" ] || exit 0
+
+RESOLV_CONF="/run/bomtree/resolv.conf"
+if [ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+    RESOLV_CONF="/etc/resolv.conf"
+fi
+
+add_route() {
+    dest="$1"
+    gw="$2"
+    [ "$dest" = "0.0.0.0/0" ] && dest="default"
+    if [ "$gw" = "0.0.0.0" ]; then
+        ip route replace "$dest" dev "$interface" scope link
+    else
+        ip route replace "$dest" via "$gw" dev "$interface" onlink 2>/dev/null || \
+            ip route replace "$dest" via "$gw" dev "$interface"
+    fi
+}
+
+case "$1" in
+    deconfig)
+        ip link set dev "$interface" up 2>/dev/null || true
+        ip addr flush dev "$interface" scope global 2>/dev/null || true
+        ;;
+    renew|bound)
+        ip link set dev "$interface" up 2>/dev/null || true
+        if [ -n "${mtu:-}" ]; then
+            ip link set dev "$interface" mtu "$mtu" 2>/dev/null || true
+        fi
+
+        prefix="${mask:-32}"
+        ip addr flush dev "$interface" scope global 2>/dev/null || true
+        if [ -n "${broadcast:-}" ] && [ "$prefix" != "32" ]; then
+            ip addr add "${ip}/${prefix}" broadcast "$broadcast" dev "$interface"
+        else
+            ip addr add "${ip}/${prefix}" dev "$interface"
+        fi
+
+        if [ -n "${staticroutes:-}" ]; then
+            # BusyBox formats option 121 as alternating "<dest>/<len> <gw>" pairs.
+            # Add on-link host routes (gw 0.0.0.0) first so gateways are reachable.
+            # shellcheck disable=SC2086
+            set -- $staticroutes
+            while [ $# -ge 2 ]; do
+                if [ "$2" = "0.0.0.0" ]; then
+                    add_route "$1" "$2"
+                fi
+                shift 2
+            done
+            # shellcheck disable=SC2086
+            set -- $staticroutes
+            while [ $# -ge 2 ]; do
+                if [ "$2" != "0.0.0.0" ]; then
+                    add_route "$1" "$2"
+                fi
+                shift 2
+            done
+        elif [ -n "${router:-}" ]; then
+            # Use the first offered gateway.
+            # shellcheck disable=SC2086
+            set -- $router
+            gw="$1"
+            if [ "$prefix" = "32" ]; then
+                add_route "${gw}/32" "0.0.0.0"
+            fi
+            add_route "default" "$gw"
+        fi
+
+        # Write DNS configuration atomically to /run/bomtree/resolv.conf
+        # (keeping /etc/resolv.conf as a clean symlink when possible).
+        mkdir -p "$(dirname "$RESOLV_CONF")"
+        tmp="${RESOLV_CONF}.tmp.$$"
+        {
+            if [ -n "${search:-}" ]; then
+                echo "search ${search}"
+            elif [ -n "${domain:-}" ]; then
+                echo "search ${domain}"
+            fi
+            for d in ${dns:-}; do
+                echo "nameserver ${d}"
+            done
+        } > "$tmp"
+        mv -f "$tmp" "$RESOLV_CONF"
+
+        if [ ! -e /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ]; then
+            ln -sf /run/bomtree/resolv.conf /etc/resolv.conf 2>/dev/null || true
+        fi
+        ;;
+esac
+
+exit 0
