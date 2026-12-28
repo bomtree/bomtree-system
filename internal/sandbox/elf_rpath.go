@@ -75,7 +75,7 @@ func patchELFSelfRunpath(path, placeholder, selfLibDir string) (bool, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return false, fmt.Errorf("refusing non-regular or symlinked ELF file %s", path)
 	}
-	origPerm := info.Mode().Perm()
+	origPerm := info.Mode().Perm() | (info.Mode() & os.ModeSetuid)
 
 	data, err := os.ReadFile(path)
 	if err != nil {

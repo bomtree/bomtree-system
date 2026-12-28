@@ -663,3 +663,42 @@ func TestAuditELFRPATH(t *testing.T) {
 		}
 	})
 }
+
+func TestPatchELFSelfRunpathPreservesSetuid(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("gcc not installed")
+	}
+	tmp := t.TempDir()
+	srcC := filepath.Join(tmp, "main.c")
+	if err := os.WriteFile(srcC, []byte("#include <stdio.h>\nint main(void) { puts(\"suid\"); return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(tmp, "out")
+	binDir := filepath.Join(outDir, "usr/bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(binDir, "sudo")
+	placeholder := SelfLibDirPlaceholder("sudo")
+	if out, err := exec.Command("gcc",
+		"-Wl,--enable-new-dtags",
+		"-Wl,-rpath,"+placeholder+":/usr/lib",
+		"-o", binPath, srcC,
+	).CombinedOutput(); err != nil {
+		t.Fatalf("compile sudo: %v\n%s", err, out)
+	}
+	if err := os.Chmod(binPath, 0o755|os.ModeSetuid); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := FinalizePlatformArtifacts(outDir, "sudo", "1.9.17p2", nil); err != nil {
+		t.Fatalf("FinalizePlatformArtifacts: %v", err)
+	}
+	info, err := os.Stat(binPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSetuid == 0 || info.Mode().Perm() != 0o755 {
+		t.Fatalf("patched sudo mode = %v (%o), want setuid 0755", info.Mode(), info.Mode().Perm())
+	}
+}
