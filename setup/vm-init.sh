@@ -119,17 +119,21 @@ if [ -r /run/bomtree/boot-mode ]; then
     BOOT_MODE="$(cat /run/bomtree/boot-mode)"
 fi
 
-echo ""
-echo "=================================================="
-echo "  ${OS_PRETTY}"
-echo "  Kernel: $(uname -r) ($(uname -m))"
-echo "  /usr mode: ${BOOT_MODE} (read-only)"
-if [ -S /run/bomtree/bomtreed.sock ]; then
-    echo "  bomtreed: /run/bomtree/bomtreed.sock"
-fi
-echo "=================================================="
-bomtree generations --store /bomtree 2>/dev/null || true
-echo ""
+print_banner() {
+    echo ""
+    echo "=================================================="
+    echo "  ${OS_PRETTY}"
+    echo "  Kernel: $(uname -r) ($(uname -m))"
+    echo "  /usr mode: ${BOOT_MODE} (read-only)"
+    if [ -S /run/bomtree/bomtreed.sock ]; then
+        echo "  bomtreed: /run/bomtree/bomtreed.sock"
+    fi
+    echo "=================================================="
+    bomtree generations --store /bomtree 2>/dev/null || true
+    echo ""
+}
+
+print_banner
 
 if grep -q 'bomtree.smoke=1' /proc/cmdline 2>/dev/null; then
     run_smoke || true
@@ -138,16 +142,65 @@ if grep -q 'bomtree.smoke=1' /proc/cmdline 2>/dev/null; then
     exit 0
 fi
 
-# Interactive serial/framebuffer console shell
+# Suppress noisy KERN_INFO messages (erofs/loop/overlayfs) over the interactive prompt.
+echo "3 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
+
+# Handle plain `reboot` (SIGTERM), Ctrl+Alt+Del (SIGINT), and `poweroff`/`halt` (SIGUSR2/SIGUSR1).
+trap 'sync; reboot -f' TERM INT
+trap 'sync; poweroff -f' USR1 USR2
+
+PRIMARY_CONSOLE=""
+if [ -r /sys/class/tty/console/active ]; then
+    for c in $(cat /sys/class/tty/console/active); do
+        PRIMARY_CONSOLE="$c"
+    done
+fi
+
+HAVE_SETSID_C=0
+if setsid --help 2>&1 | grep -q -- '-c'; then
+    HAVE_SETSID_C=1
+fi
+
+run_tty_shell() {
+    tty_dev="$1"
+    term_name="$2"
+    if [ "$tty_dev" = "/dev/console" ] && command -v cttyhack >/dev/null 2>&1; then
+        TERM="$term_name" setsid cttyhack sh -l <"$tty_dev" >"$tty_dev" 2>&1
+    elif [ "$HAVE_SETSID_C" -eq 1 ]; then
+        TERM="$term_name" setsid -c sh -l <"$tty_dev" >"$tty_dev" 2>&1
+    else
+        TERM="$term_name" setsid sh -l <"$tty_dev" >"$tty_dev" 2>&1
+    fi
+}
+
+# When the primary /dev/console is serial (e.g. ttyAMA0/ttyS0), also spawn a banner
+# and respawning interactive login shell on /dev/tty1 so the framebuffer console works.
+if [ -c /dev/tty1 ] && [ "$PRIMARY_CONSOLE" != "tty0" ] && [ "$PRIMARY_CONSOLE" != "tty1" ]; then
+    (
+        cd /root 2>/dev/null || true
+        print_banner >/dev/tty1 2>&1
+        if [ -r /etc/motd ]; then
+            cat /etc/motd >/dev/tty1 2>&1
+        fi
+        while true; do
+            run_tty_shell /dev/tty1 linux
+            printf '\n[bomtree] Shell exited; press Enter for a new shell (or run reboot / poweroff).\n' >/dev/tty1 2>&1
+            read -r _dummy </dev/tty1 || break
+        done
+    ) </dev/null >/dev/null 2>&1 &
+fi
+
+# Interactive serial/primary console shell
 if [ -r /etc/motd ]; then
     cat /etc/motd
 fi
 cd /root 2>/dev/null || true
 
 while true; do
-    setsid sh -l </dev/console >/dev/console 2>&1 || /bin/sh </dev/console >/dev/console 2>&1 || /bin/sh
-    echo "[bomtree] Shell exited; type 'poweroff -f' to shut down or press Enter for a new shell."
-    read -r _dummy || break
+    run_tty_shell /dev/console xterm &
+    wait $! || true
+    echo "[bomtree] Shell exited; type 'poweroff' to shut down or press Enter for a new shell."
+    read -r _dummy </dev/console || break
 done
 sync
 poweroff -f

@@ -507,7 +507,7 @@ APPLETS=(
     uname hostname findfs losetup insmod modprobe sleep sync
     df free ps ip vi id chmod readlink dirname basename cut tr
     wc sort uniq dmesg clear env echo test "[" true false seq
-    setsid which xargs tar gzip gunzip less stat sha256sum
+    setsid cttyhack which xargs tar gzip gunzip less stat sha256sum
     date pwd whoami kill pgrep tee diff printf expr
 )
 
