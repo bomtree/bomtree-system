@@ -546,6 +546,9 @@ func cmdImage(args []string) error {
 	initrdPath := fs.String("initrd", "", "optional initrd image path to hash & copy to ESP")
 	rootParam := fs.String("root-param", "LABEL=BOMTREE_ROOT", "kernel root= parameter")
 	extraKargs := fs.String("extra-kargs", "", "extra kernel cmdline args")
+	profile := fs.String("profile", "vm", "generation profile name")
+	bootTimeout := fs.Int("boot-timeout", 0, "systemd-boot menu timeout in seconds (0 preserves existing or defaults to 3)")
+	bootConsoleMode := fs.String("boot-console-mode", "", "systemd-boot console-mode (empty preserves existing or defaults to max)")
 	asJSON := fs.Bool("json", false, "print result as JSON")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
@@ -577,12 +580,14 @@ func cmdImage(args []string) error {
 
 	gm := generation.NewManager(st, *etcDir, *varLibDir, *bootDir)
 	res, err := gm.Apply(generation.ApplyOptions{
-		Profile:                "vm",
+		Profile:                *profile,
 		Manifests:              []*store.Manifest{m},
 		KernelPath:             *kernelPath,
 		InitrdPath:             *initrdPath,
 		RootParam:              *rootParam,
 		ExtraKernelArgs:        *extraKargs,
+		BootTimeoutSeconds:     *bootTimeout,
+		BootConsoleMode:        *bootConsoleMode,
 		MaterializeDirFallback: true,
 	})
 	if err != nil {

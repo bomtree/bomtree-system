@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/bomtree/bomtree-system/internal/store"
@@ -106,6 +107,8 @@ func WriteBootEntry(bootDir string, gen *Generation, opts BootOptions) (string, 
 }
 
 // SetDefaultBootEntry atomically updates <bootDir>/loader/loader.conf to boot genID by default.
+// When timeoutSeconds <= 0 or consoleMode == "", existing values from loader.conf are preserved
+// before falling back to 3 seconds and "max".
 func SetDefaultBootEntry(bootDir string, genID int, timeoutSeconds int, consoleMode string) error {
 	if bootDir == "" {
 		return nil
@@ -113,6 +116,29 @@ func SetDefaultBootEntry(bootDir string, genID int, timeoutSeconds int, consoleM
 	loaderDir := filepath.Join(bootDir, "loader")
 	if err := os.MkdirAll(loaderDir, 0o755); err != nil {
 		return err
+	}
+	confPath := filepath.Join(loaderDir, "loader.conf")
+	if timeoutSeconds <= 0 || consoleMode == "" {
+		if existing, err := os.ReadFile(confPath); err == nil {
+			for _, line := range strings.Split(string(existing), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				switch fields[0] {
+				case "timeout":
+					if timeoutSeconds <= 0 {
+						if n, convErr := strconv.Atoi(fields[1]); convErr == nil && n > 0 {
+							timeoutSeconds = n
+						}
+					}
+				case "console-mode":
+					if consoleMode == "" {
+						consoleMode = fields[1]
+					}
+				}
+			}
+		}
 	}
 	if timeoutSeconds <= 0 {
 		timeoutSeconds = 3
@@ -122,7 +148,7 @@ func SetDefaultBootEntry(bootDir string, genID int, timeoutSeconds int, consoleM
 	}
 	content := fmt.Sprintf("default %s\ntimeout %d\nconsole-mode %s\neditor no\n",
 		EntryFilename(genID), timeoutSeconds, consoleMode)
-	return writeFileAtomic(filepath.Join(loaderDir, "loader.conf"), []byte(content), 0o644)
+	return writeFileAtomic(confPath, []byte(content), 0o644)
 }
 
 func sha256File(path string) (string, error) {

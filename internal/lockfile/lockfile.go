@@ -155,7 +155,11 @@ func Why(lf *Lockfile, pkgQuery string) []WhyEdge {
 		return nil
 	}
 
-	targetPkg, targetVer, hasVer := strings.Cut(pkgQuery, ":")
+	query := pkgQuery
+	if _, after, ok := strings.Cut(pkgQuery, "#"); ok {
+		query = after
+	}
+	targetPkg, targetVer, hasVer := strings.Cut(query, ":")
 	matches := func(n *eval.Node) bool {
 		if n.ID == pkgQuery {
 			return true

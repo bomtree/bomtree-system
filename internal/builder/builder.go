@@ -67,6 +67,7 @@ type Options struct {
 	RemoteCache      *cache.Client
 	TrustPolicy      *cache.TrustPolicy
 	PullSplits       []string            // optional root/runtime splits to verify/pull from cache (defaults to ["out"]; build deps always include "out" and "dev")
+	RuntimeOnly      bool                // if true and !AllowHostUsr, return immediately when all runtime-reachable nodes are cached
 	OnProgress       func(ProgressEvent) // optional callback invoked during BuildGraph
 	WarningWriter    io.Writer           // optional destination for non-fatal build warnings (defaults to os.Stderr)
 }
@@ -143,6 +144,16 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 	}
 	reqSplits := computeRequiredSplits(g, b.Opts.PullSplits)
 
+	if b.Opts.RuntimeOnly && !b.Opts.AllowHostUsr {
+		runtimeSplits := b.Opts.PullSplits
+		if len(runtimeSplits) == 0 {
+			runtimeSplits = []string{"out"}
+		}
+		if fastRes, ok := b.tryResolveCachedRuntimeClosure(g, runtimeSplits); ok {
+			return fastRes, nil
+		}
+	}
+
 	binaryTotal := 0
 	for _, id := range order {
 		if g.Nodes[id].Kind != "source" {
@@ -202,6 +213,98 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 		emit(PhaseDone, nr.Status, time.Since(nodeStart))
 	}
 	return res, nil
+}
+
+// tryResolveCachedRuntimeClosure checks whether every non-source node reachable from
+// g.Roots via RuntimeDeps already has a verified local realisation in b.Store. If so,
+// it returns a BuildResult containing only those runtime nodes with StatusCacheHit,
+// bypassing BuildDeps and SourceDeps completely.
+func (b *Builder) tryResolveCachedRuntimeClosure(g *eval.Graph, runtimeSplits []string) (*BuildResult, bool) {
+	visited := make(map[string]bool)
+	visiting := make(map[string]bool)
+	var order []string
+	var visit func(id string) bool
+	visit = func(id string) bool {
+		if visited[id] {
+			return true
+		}
+		if visiting[id] {
+			return false
+		}
+		n, ok := g.Nodes[id]
+		if !ok || n == nil || n.Kind == "source" {
+			return true
+		}
+		visiting[id] = true
+		deps := append([]string(nil), n.RuntimeDeps...)
+		sort.Strings(deps)
+		for _, depID := range deps {
+			if !visit(depID) {
+				return false
+			}
+		}
+		delete(visiting, id)
+		visited[id] = true
+		order = append(order, id)
+		return true
+	}
+
+	roots := append([]string(nil), g.Roots...)
+	sort.Strings(roots)
+	for _, r := range roots {
+		if !visit(r) {
+			return nil, false
+		}
+	}
+	if len(order) == 0 {
+		return nil, false
+	}
+
+	res := &BuildResult{
+		Nodes: make(map[string]*NodeResult, len(order)),
+		Order: order,
+	}
+	for i, id := range order {
+		node := g.Nodes[id]
+		if node.Kind == "source" {
+			continue
+		}
+		cached, err := b.Store.ReadRealisation(node.InputHash)
+		if err != nil {
+			return nil, false
+		}
+		libDir, ok := b.verifyRealisationOutputs(cached, runtimeSplits)
+		if !ok {
+			return nil, false
+		}
+		nr := &NodeResult{
+			NodeID:             node.ID,
+			Package:            node.Package,
+			Version:            node.Version,
+			Kind:               node.Kind,
+			InputHash:          node.InputHash,
+			EffectiveInputHash: cached.EffectiveInputHash,
+			Status:             StatusCacheHit,
+			LibDir:             libDir,
+			Outputs:            cached.Outputs,
+		}
+		res.Nodes[id] = nr
+		if b.Opts.OnProgress != nil {
+			b.Opts.OnProgress(ProgressEvent{
+				Index:       i + 1,
+				Total:       len(order),
+				BinaryIndex: i + 1,
+				BinaryTotal: len(order),
+				Phase:       PhaseDone,
+				NodeID:      node.ID,
+				Package:     node.Package,
+				Version:     node.Version,
+				Kind:        node.Kind,
+				Status:      StatusCacheHit,
+			})
+		}
+	}
+	return res, true
 }
 
 func (b *Builder) buildSourceNode(ctx context.Context, node *eval.Node) (*NodeResult, error) {

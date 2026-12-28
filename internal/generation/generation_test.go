@@ -169,3 +169,105 @@ func TestGenerationApplySoftRebootFullRebootAndRollback(t *testing.T) {
 		t.Fatalf("expected os-release restored to VERSION=1, got %q", string(osRelRestored))
 	}
 }
+
+func TestBootTimeoutPreservedOnRollback(t *testing.T) {
+	root := t.TempDir()
+	st := store.New(filepath.Join(root, "bomtree"))
+	etcDir := filepath.Join(root, "etc")
+	varLib := filepath.Join(root, "var-lib")
+	bootDir := filepath.Join(root, "boot")
+
+	kernel := filepath.Join(root, "vmlinuz")
+	initrd := filepath.Join(root, "initrd")
+	_ = os.WriteFile(kernel, []byte("kernel"), 0o644)
+	_ = os.WriteFile(initrd, []byte("initrd"), 0o644)
+
+	mgr := NewManager(st, etcDir, varLib, bootDir)
+	m1 := buildTestManifest(t, st, "base", "1.0", map[string]string{
+		"usr/bin/app": "v1",
+	})
+	m2 := buildTestManifest(t, st, "base", "2.0", map[string]string{
+		"usr/bin/app": "v2",
+	})
+
+	if _, err := mgr.Apply(ApplyOptions{
+		Profile:            "demo",
+		Manifests:          []*store.Manifest{m1},
+		KernelPath:         kernel,
+		InitrdPath:         initrd,
+		BootTimeoutSeconds: 5,
+		BootConsoleMode:    "keep",
+	}); err != nil {
+		t.Fatalf("gen1 apply: %v", err)
+	}
+	// Gen 2 passes 0 / "" and should inherit timeout 5 and console-mode keep.
+	if _, err := mgr.Apply(ApplyOptions{
+		Profile:    "demo",
+		Manifests:  []*store.Manifest{m2},
+		KernelPath: kernel,
+		InitrdPath: initrd,
+	}); err != nil {
+		t.Fatalf("gen2 apply: %v", err)
+	}
+	conf, err := os.ReadFile(filepath.Join(bootDir, "loader", "loader.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"default bomtree-gen-2.conf", "timeout 5", "console-mode keep"} {
+		if !strings.Contains(string(conf), want) {
+			t.Fatalf("gen2 loader.conf missing %q:\n%s", want, string(conf))
+		}
+	}
+
+	if _, err := mgr.Rollback(RollbackOptions{TargetID: 1}); err != nil {
+		t.Fatalf("rollback: %v", err)
+	}
+	confAfter, err := os.ReadFile(filepath.Join(bootDir, "loader", "loader.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"default bomtree-gen-1.conf", "timeout 5", "console-mode keep"} {
+		if !strings.Contains(string(confAfter), want) {
+			t.Fatalf("rollback loader.conf missing %q:\n%s", want, string(confAfter))
+		}
+	}
+}
+
+func TestRollbackRelocatedStoreCFS(t *testing.T) {
+	root := t.TempDir()
+	st := store.New(filepath.Join(root, "bomtree"))
+	etcDir := filepath.Join(root, "etc")
+	varLib := filepath.Join(root, "var-lib")
+	bootDir := filepath.Join(root, "boot")
+
+	mgr := NewManager(st, etcDir, varLib, bootDir)
+	m1 := buildTestManifest(t, st, "base", "1.0", map[string]string{"usr/bin/app": "v1"})
+	m2 := buildTestManifest(t, st, "base", "2.0", map[string]string{"usr/bin/app": "v2"})
+
+	res1, err := mgr.Apply(ApplyOptions{Profile: "demo", Manifests: []*store.Manifest{m1}})
+	if err != nil {
+		t.Fatalf("gen1 apply: %v", err)
+	}
+	if _, err := mgr.Apply(ApplyOptions{Profile: "demo", Manifests: []*store.Manifest{m2}}); err != nil {
+		t.Fatalf("gen2 apply: %v", err)
+	}
+
+	// Simulate staged image relocated from a host temp directory.
+	gen1Path := filepath.Join(mgr.GenerationsDir(), "1", "generation.json")
+	raw, err := os.ReadFile(gen1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := strings.Replace(string(raw), res1.Generation.CFSPath, "/tmp/nonexistent-stage/env/"+store.TrimHashPrefix(res1.Generation.ClosureHash)+".cfs", 1)
+	if err := os.WriteFile(gen1Path, []byte(stale), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rb, err := mgr.Rollback(RollbackOptions{TargetID: 1})
+	if err != nil {
+		t.Fatalf("rollback with stale cfs_path failed: %v", err)
+	}
+	if rb.ActiveID != 1 {
+		t.Fatalf("expected ActiveID=1, got %d", rb.ActiveID)
+	}
+}
