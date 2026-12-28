@@ -621,3 +621,204 @@ printf "%s %s\n" "$(cat /src/main/main.txt)" "$(cat "$SRC_EXTRA/helper/helper.tx
 		t.Fatalf("got %q, want %q", string(got), "hello world\n")
 	}
 }
+
+func TestSelfLinkedPackageTestCmdAndCoexistence(t *testing.T) {
+	tarData, tarHash := makeTarGz(t, map[string]string{
+		"libvipsmock.c": "const char *vipsmock_ver(void) { return \"vipsmock 1.0\"; }\n",
+		"vipsmock.c":    "#include <stdio.h>\nextern const char *vipsmock_ver(void);\nint main(void) { puts(vipsmock_ver()); return 0; }\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
+
+	st := store.New(t.TempDir())
+	b := New(st, Options{AllowHostUsr: true})
+	node := &eval.Node{
+		ID:         "vipsmock",
+		Kind:       "binary",
+		Package:    "vipsmock",
+		Version:    "1.0",
+		HostOS:     "linux",
+		HostArch:   "x86_64",
+		TargetOS:   "linux",
+		TargetArch: "x86_64",
+		Outputs:    []string{"out", "dev"},
+		Source:     eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/s.tar.gz", Hash: tarHash},
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/lib" "$OUT/out/usr/bin"
+gcc -shared -fPIC -Wl,-soname,libvipsmock.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libvipsmock.so.1" libvipsmock.c
+ln -s libvipsmock.so.1 "$OUT/out/usr/lib/libvipsmock.so"
+gcc -Wl,--build-id=none -o "$OUT/out/usr/bin/vipsmock" vipsmock.c -L"$OUT/out/usr/lib" -lvipsmock
+`,
+		TestCmd:   `/usr/bin/vipsmock | grep -qx "vipsmock 1.0"`,
+		InputHash: "sha256:" + strings.Repeat("9", 64),
+	}
+
+	res, err := b.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"vipsmock"},
+		Nodes: map[string]*eval.Node{"vipsmock": node},
+	})
+	if err != nil {
+		t.Fatalf("self-linked package BuildGraph failed (test_cmd should pass without LD_LIBRARY_PATH): %v", err)
+	}
+	nr := res.Nodes["vipsmock"]
+	if nr.Status != StatusBuilt {
+		t.Fatalf("expected StatusBuilt, got %s", nr.Status)
+	}
+	if nr.LibDir == "" {
+		t.Fatal("expected non-empty LibDir for vipsmock")
+	}
+
+	m, err := st.ReadPkgManifestByHash(nr.Outputs["out"], "out")
+	if err != nil {
+		t.Fatalf("ReadPkgManifestByHash: %v", err)
+	}
+	dst := t.TempDir()
+	if err := st.MaterializeManifest(m, dst); err != nil {
+		t.Fatalf("MaterializeManifest: %v", err)
+	}
+	binPath := filepath.Join(dst, "usr/bin/vipsmock")
+	ef, err := elf.Open(binPath)
+	if err != nil {
+		t.Fatalf("elf.Open(%s): %v", binPath, err)
+	}
+	defer ef.Close()
+	rps, err := ef.DynString(elf.DT_RUNPATH)
+	if err != nil {
+		t.Fatalf("DynString(DT_RUNPATH): %v", err)
+	}
+	joined := strings.Join(rps, ":")
+	if strings.Contains(joined, sandbox.SelfLibDirHashPlaceholder) {
+		t.Fatalf("DT_RUNPATH still contains placeholder: %q", joined)
+	}
+	if !strings.Contains(joined, nr.LibDir) {
+		t.Fatalf("DT_RUNPATH %q does not contain own LibDir %q", joined, nr.LibDir)
+	}
+}
+
+func TestSynthesizeBomtreeLibSymlinks(t *testing.T) {
+	usrDir := t.TempDir()
+	writeReg := func(rel string) {
+		t.Helper()
+		p := filepath.Join(usrDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Unconflicted soname -> should synthesize symlink.
+	writeReg("lib/bomtree/foo-abc/libfoo.so.1")
+	// Conflicted soname across two variants -> should skip.
+	writeReg("lib/bomtree/dup-111/libdup.so.1")
+	writeReg("lib/bomtree/dup-222/libdup.so.1")
+	// Existing file/symlink at lib/libbar.so.1 -> should preserve.
+	writeReg("lib/bomtree/bar-abc/libbar.so.1")
+	writeReg("lib/libbar.so.1")
+
+	if err := synthesizeBomtreeLibSymlinks(usrDir); err != nil {
+		t.Fatalf("synthesizeBomtreeLibSymlinks: %v", err)
+	}
+
+	tgt, err := os.Readlink(filepath.Join(usrDir, "lib/libfoo.so.1"))
+	if err != nil || tgt != "bomtree/foo-abc/libfoo.so.1" {
+		t.Fatalf("libfoo.so.1 symlink = %q (err=%v), want bomtree/foo-abc/libfoo.so.1", tgt, err)
+	}
+	if _, err := os.Lstat(filepath.Join(usrDir, "lib/libdup.so.1")); !os.IsNotExist(err) {
+		t.Fatalf("expected conflicted libdup.so.1 not to be symlinked, err=%v", err)
+	}
+	if info, err := os.Lstat(filepath.Join(usrDir, "lib/libbar.so.1")); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected existing regular libbar.so.1 to be preserved, info=%v err=%v", info, err)
+	}
+}
+
+func TestBuildWarnsOnMissingDT_RUNPATHCoexistence(t *testing.T) {
+	depTar, depHash := makeTarGz(t, map[string]string{
+		"libcoex.c": "int coex_val(void) { return 42; }\n",
+	})
+	appTar, appHash := makeTarGz(t, map[string]string{
+		"main.c": "#include <stdio.h>\nextern int coex_val(void);\nint main(void) { printf(\"coex=%d\\n\", coex_val()); return 0; }\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dep.tar.gz":
+			_, _ = w.Write(depTar)
+		case "/app.tar.gz":
+			_, _ = w.Write(appTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var warnBuf bytes.Buffer
+	st := store.New(t.TempDir())
+	b := New(st, Options{
+		AllowHostUsr:  true,
+		WarningWriter: &warnBuf,
+	})
+
+	depNode := &eval.Node{
+		ID:         "libcoex",
+		Kind:       "binary",
+		Package:    "libcoex",
+		Version:    "1.0",
+		HostOS:     "linux",
+		HostArch:   "x86_64",
+		TargetOS:   "linux",
+		TargetArch: "x86_64",
+		Outputs:    []string{"out", "dev"},
+		Source:     eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/dep.tar.gz", Hash: depHash},
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/lib"
+gcc -shared -fPIC -Wl,-soname,libcoex.so.1 -Wl,--build-id=none -o "$OUT/out/usr/lib/libcoex.so.1" libcoex.c
+ln -s libcoex.so.1 "$OUT/out/usr/lib/libcoex.so"
+`,
+		InputHash: "sha256:" + strings.Repeat("a", 64),
+	}
+	// Bypass wrappers by invoking /usr/bin/gcc directly so DT_RUNPATH lacks libcoex's bomtree dir.
+	appNode := &eval.Node{
+		ID:          "coexapp",
+		Kind:        "binary",
+		Package:     "coexapp",
+		Version:     "1.0",
+		HostOS:      "linux",
+		HostArch:    "x86_64",
+		TargetOS:    "linux",
+		TargetArch:  "x86_64",
+		RuntimeDeps: []string{"libcoex"},
+		BuildDeps:   []string{"libcoex"},
+		Outputs:     []string{"out"},
+		Source:      eval.SourceSpec{Handler: "https_tarball", URL: srv.URL + "/app.tar.gz", Hash: appHash},
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/bin"
+PATH=/usr/bin:/bin /usr/bin/gcc -Wl,--build-id=none -o "$OUT/out/usr/bin/coexapp" main.c -L/usr/lib -lcoex
+`,
+		TestCmd:   `/usr/bin/coexapp | grep -qx "coex=42"`,
+		InputHash: "sha256:" + strings.Repeat("b", 64),
+	}
+
+	res, err := b.BuildGraph(context.Background(), &eval.Graph{
+		Roots: []string{"coexapp"},
+		Nodes: map[string]*eval.Node{
+			"libcoex": depNode,
+			"coexapp": appNode,
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected warn-only audit and synthesized /usr/lib symlink test_cmd to succeed, got: %v", err)
+	}
+	depLibDir := res.Nodes["libcoex"].LibDir
+	if depLibDir == "" {
+		t.Fatal("expected non-empty LibDir for libcoex")
+	}
+	warnings := warnBuf.String()
+	for _, want := range []string{"warning:", "coexapp:1.0", "usr/bin/coexapp", "libcoex.so.1", depLibDir} {
+		if !strings.Contains(warnings, want) {
+			t.Fatalf("expected warning to contain %q, got:\n%s", want, warnings)
+		}
+	}
+}
