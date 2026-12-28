@@ -409,18 +409,6 @@ root:x:0:
 wheel:x:10:root
 bomtree:x:990:root
 EOF
-    cat > "${USR_OVERLAY}/usr/share/factory/etc/nsswitch.conf" <<'EOF'
-passwd: files systemd
-group:  files systemd
-shadow: files systemd
-gshadow: files systemd
-hosts:  mymachines resolve [!UNAVAIL=return] files myhostname dns
-networks: files
-protocols: files
-services: files
-ethers: files
-rpc:    files
-EOF
     ln -sf ../run/systemd/resolve/stub-resolv.conf "${USR_OVERLAY}/usr/share/factory/etc/resolv.conf"
     ln -sf ../proc/self/mounts "${USR_OVERLAY}/usr/share/factory/etc/mtab"
 
@@ -438,14 +426,7 @@ ExecStart=
 ExecStart=-/usr/bin/agetty -o '-p -f -- \\u' --keep-baud --autologin root 115200,57600,38400,9600 %I $TERM
 EOF
 
-    cat > "${USR_OVERLAY}/usr/share/factory/etc/pam.d/system-auth" <<'EOF'
-auth      required  pam_unix.so nullok
-account   required  pam_unix.so
-password  required  pam_unix.so nullok
-session   required  pam_limits.so
-session   required  pam_env.so
-session   required  pam_unix.so
-EOF
+    # systemd:263 ships factory defaults for nsswitch.conf, pam.d/system-auth, and pam.d/other.
     cat > "${USR_OVERLAY}/usr/share/factory/etc/pam.d/login" <<'EOF'
 auth      include   system-auth
 account   include   system-auth
@@ -477,12 +458,6 @@ auth      include   system-auth
 account   include   system-auth
 password  include   system-auth
 session   include   system-auth
-EOF
-    cat > "${USR_OVERLAY}/usr/share/factory/etc/pam.d/other" <<'EOF'
-auth      required  pam_deny.so
-account   required  pam_deny.so
-password  required  pam_deny.so
-session   required  pam_deny.so
 EOF
 
     echo "%wheel ALL=(ALL:ALL) ALL" > "${USR_OVERLAY}/usr/share/factory/etc/sudoers.d/wheel"
