@@ -114,7 +114,11 @@ func main() {
 	case "bootstrap":
 		err = cmdBootstrap(ctx, args)
 	case "image":
-		err = cmdImage(args)
+		err = cmdImage(ctx, args)
+	case "soft-reboot":
+		err = cmdSoftReboot(args)
+	case "internal":
+		err = cmdInternal(args)
 	case "store":
 		err = cmdStore(args)
 	case "lock":
@@ -160,11 +164,12 @@ Commands:
   remove [flags] <pkg>...          Remove package(s) from system.bt, lock & apply
   upgrade [flags]                  Check for bomtree/bomtreed updates, lock & apply system.bt
   apply [flags]                    Evaluate system.bt, build closure & activate new generation
+  soft-reboot [flags]              Prepare /run/nextroot and run systemctl soft-reboot
   rollback [flags] [<gen-id>]      Switch active generation & systemd-boot default back
   generations [flags]              List OS generations in /bomtree/generations
   etc <diff|merge|snapshots>       Inspect/3-way-merge /etc factory defaults & snapshots
   bootstrap [flags]                Run Stage 0 -> Stage 3 self-hosting bootstrap verification
-  image stage [flags]              Ingest a staged /usr tree into a bootable generation
+  image stage [flags]              Ingest a closure or staged /usr tree into a bootable generation
   gc [flags]                       Run mark-and-sweep garbage collection
   keygen [flags]                   Generate hybrid PQ (ed25519+ml-dsa-65) builder keypair
   cache push|pull|sign-and-push    Push/pull or verify+sign+push cached artifacts

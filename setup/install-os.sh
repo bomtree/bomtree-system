@@ -95,7 +95,14 @@ trap cleanup EXIT
 
 run mount "$ROOT_PART" "$MNT"
 run mkdir -p "${MNT}/boot" "${MNT}/usr" "${MNT}/etc" "${MNT}/var/lib/bomtree" \
+    "${MNT}/var/lib/systemd" "${MNT}/var/log/journal" \
     "${MNT}/proc" "${MNT}/sys" "${MNT}/dev" "${MNT}/run" "${MNT}/tmp" "${MNT}/home" "${MNT}/root"
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] touch ${MNT}/etc/machine-id && chmod 0444 ${MNT}/etc/machine-id"
+else
+    : > "${MNT}/etc/machine-id"
+    chmod 0444 "${MNT}/etc/machine-id"
+fi
 run mount "$ESP_PART" "${MNT}/boot"
 
 for pair in bin:usr/bin sbin:usr/sbin lib:usr/lib lib64:usr/lib64; do

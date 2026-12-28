@@ -4,7 +4,9 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -530,60 +532,265 @@ func cmdBootstrap(ctx context.Context, args []string) error {
 	return nil
 }
 
-func cmdImage(args []string) error {
+func cmdImage(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "stage" {
 		return fmt.Errorf("usage: bomtree image stage [flags]")
 	}
 	fs := flag.NewFlagSet("image stage", flag.ContinueOnError)
 	storeDir := fs.String("store", defaultStoreDir(), "path to target rootfs Bomtree store directory")
+	buildStoreDir := fs.String("build-store", "", "optional host build cache store (copies only runtime closure into --store)")
 	etcDir := fs.String("etc", "", "path to target rootfs /etc directory")
 	varLibDir := fs.String("var-lib", "", "path to target rootfs /var/lib/bomtree directory")
 	bootDir := fs.String("boot", "", "path to target ESP/boot directory (optional)")
 	usrSrc := fs.String("usr-src", "", "directory containing staged usr/... tree to ingest")
-	pkgName := fs.String("pkg-name", "bomtree-base", "package name for staged base manifest")
-	pkgVersion := fs.String("pkg-version", "0.1.0", "package version for staged base manifest")
+	overlayUsr := fs.String("overlay-usr", "", "optional staged usr/... overlay directory merged on top of closure manifests")
+	wsFile := fs.String("f", "", "optional system.bt manifest defining repos and system(packages=[...])")
+	packagesFlag := fs.String("packages", "", "optional comma-separated package refs (overrides system.bt packages)")
+	targetArch := fs.String("target", "", "target architecture (x86_64, aarch64; defaults to host)")
+	cacheURL := fs.String("cache", "", "optional remote binary cache URL (env BOMTREE_CACHE or cache.bt)")
+	keysFile := fs.String("keys", "", "path to keys.bt trust policy (required with --cache; env BOMTREE_KEYS or cache.bt)")
+	hostToolchain := fs.Bool("host-toolchain", false, "layer host /usr underneath sandbox /usr")
+	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
+	pkgName := fs.String("pkg-name", "bomtree-base", "package name for staged base/overlay manifest")
+	pkgVersion := fs.String("pkg-version", "0.1.0", "package version for staged base/overlay manifest")
 	kernelPath := fs.String("kernel", "", "optional kernel image path to hash & copy to ESP")
 	initrdPath := fs.String("initrd", "", "optional initrd image path to hash & copy to ESP")
+	extractKernelOut := fs.String("extract-kernel-out", "", "optional output path to write extracted closure vmlinuz")
+	extractEFIOut := fs.String("extract-efi-out", "", "optional output path to write extracted systemd-boot EFI binary")
 	rootParam := fs.String("root-param", "LABEL=BOMTREE_ROOT", "kernel root= parameter")
 	extraKargs := fs.String("extra-kargs", "", "extra kernel cmdline args")
+	profile := fs.String("profile", "vm", "generation profile name")
+	bootTimeout := fs.Int("timeout", 3, "systemd-boot loader timeout in seconds")
+	materializeDir := fs.Bool("materialize-dir", true, "materialize fallback .dir tree for non-EROFS boots")
 	asJSON := fs.Bool("json", false, "print result as JSON")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if *usrSrc == "" {
-		return fmt.Errorf("bomtree image stage: --usr-src is required")
+
+	overlayDir := *overlayUsr
+	if overlayDir == "" && *wsFile == "" && *packagesFlag == "" {
+		if *usrSrc == "" {
+			return fmt.Errorf("bomtree image stage: --usr-src or -f/--packages is required")
+		}
+	} else if overlayDir == "" {
+		overlayDir = *usrSrc
 	}
 
 	st := store.New(*storeDir)
 	if err := st.EnsureDirs(); err != nil {
 		return err
 	}
-	entries, outHash, err := st.IngestDir(*usrSrc)
-	if err != nil {
-		return fmt.Errorf("ingesting %s: %w", *usrSrc, err)
-	}
-	m := &store.Manifest{
-		FormatVersion: store.FormatVersion,
-		Kind:          "binary",
-		Package:       *pkgName,
-		Version:       *pkgVersion,
-		Output:        "out",
-		Entries:       entries,
-		OutputHash:    outHash,
-	}
-	if _, err := st.WritePkgManifest(m); err != nil {
-		return err
+
+	var manifests []*store.Manifest
+	var realisations []string
+	var repoCommits []string
+	effectiveKernel := *kernelPath
+
+	if *wsFile != "" || *packagesFlag != "" {
+		host := eval.HostPlatform()
+		target := host
+		if *targetArch != "" {
+			var err error
+			target, err = eval.ParseArch(*targetArch)
+			if err != nil {
+				return err
+			}
+		}
+
+		var (
+			ws       *eval.WorkspaceConfig
+			pkgRefs  []string
+			err      error
+		)
+		if *wsFile != "" {
+			ws, err = eval.EvalWorkspace(*wsFile)
+			if err != nil {
+				return err
+			}
+			if ws.System != nil {
+				pkgRefs = append(pkgRefs, ws.System.Packages...)
+			}
+		}
+		if *packagesFlag != "" {
+			pkgRefs = nil
+			for _, p := range strings.Split(*packagesFlag, ",") {
+				p = strings.TrimSpace(p)
+				if p != "" {
+					pkgRefs = append(pkgRefs, p)
+				}
+			}
+		}
+		if len(pkgRefs) == 0 {
+			return fmt.Errorf("bomtree image stage: no packages specified in -f or --packages")
+		}
+
+		remote, policy, err := resolveRemoteCache(fs, *cacheURL, *keysFile)
+		if err != nil {
+			return err
+		}
+
+		workStoreDir := *storeDir
+		if *buildStoreDir != "" {
+			workStoreDir = *buildStoreDir
+		}
+		workStore := store.New(workStoreDir)
+		if err := workStore.EnsureDirs(); err != nil {
+			return err
+		}
+
+		var aliases map[string]string
+		var overrides []eval.OverrideRule
+		var pins map[string]repo.ResolvedRepo
+		if ws != nil {
+			aliases = ws.Aliases()
+			overrides = ws.Overrides
+		}
+		mgr := repo.NewManager(workStoreDir, aliases)
+		if ws != nil {
+			pins, err = resolveWorkspaceRepos(ctx, mgr, ws)
+			if err != nil {
+				return err
+			}
+		}
+		ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
+		g, err := ev.EvalRefs(ctx, pkgRefs)
+		if err != nil {
+			return err
+		}
+
+		b := builder.New(workStore, builder.Options{
+			AllowHostUsr:     *hostToolchain,
+			HostProvidedPkgs: parseHostPkgs(*hostToolchain, *hostPkgs),
+			RemoteCache:      remote,
+			TrustPolicy:      policy,
+			OnProgress:       newCLIProgressReporter(os.Stderr),
+		})
+		bres, err := b.BuildGraph(ctx, g)
+		if err != nil {
+			return err
+		}
+
+		rc, err := builder.CollectRuntimeClosure(g, bres, workStore, builder.RuntimeClosureOptions{
+			Outputs:                []string{"out"},
+			AllowIncompleteClosure: *hostToolchain,
+		})
+		if err != nil {
+			return err
+		}
+
+		sameStore := filepath.Clean(workStoreDir) == filepath.Clean(*storeDir)
+		for _, id := range rc.NodeIDs {
+			nr := bres.Nodes[id]
+			if nr.InputHash == "" {
+				continue
+			}
+			realisations = append(realisations, nr.InputHash)
+			if !sameStore {
+				if r, rerr := workStore.ReadRealisation(nr.InputHash); rerr == nil {
+					if werr := st.WriteRealisation(nr.InputHash, r); werr != nil {
+						return werr
+					}
+				}
+			}
+		}
+		for _, m := range rc.Manifests {
+			if !sameStore {
+				if err := copyManifestToStore(workStore, st, m); err != nil {
+					return fmt.Errorf("copying %s:%s into target store: %w", m.Package, m.Version, err)
+				}
+			}
+			manifests = append(manifests, m)
+		}
+
+		for _, rr := range g.Repos {
+			if rr.TreeDir != "" {
+				repoCommits = append(repoCommits, filepath.Base(filepath.Dir(rr.TreeDir))+"/"+rr.CommitSHA)
+			} else if rr.Alias != "" {
+				repoCommits = append(repoCommits, rr.Alias+"/"+rr.CommitSHA)
+			}
+		}
+		sort.Strings(repoCommits)
+
+		// Optionally extract kernel and systemd-boot EFI binary from the closure.
+		if *extractKernelOut != "" || effectiveKernel == "" {
+			if kPath, ok := findManifestEntryBlob(st, manifests, func(p string) bool {
+				return p == "usr/boot/vmlinuz" || (strings.HasPrefix(p, "usr/lib/modules/") && strings.HasSuffix(p, "/vmlinuz"))
+			}); ok {
+				if *extractKernelOut != "" {
+					if err := copyFileStream(kPath, *extractKernelOut, 0o644); err != nil {
+						return fmt.Errorf("extracting kernel to %s: %w", *extractKernelOut, err)
+					}
+				}
+				if effectiveKernel == "" {
+					effectiveKernel = kPath
+				}
+			}
+		}
+		if *extractEFIOut != "" {
+			efiName := "systemd-bootx64.efi"
+			if target.Arch == "aarch64" {
+				efiName = "systemd-bootaa64.efi"
+			}
+			wantPath := "usr/lib/systemd/boot/efi/" + efiName
+			if ePath, ok := findManifestEntryBlob(st, manifests, func(p string) bool { return p == wantPath }); ok {
+				if err := copyFileStream(ePath, *extractEFIOut, 0o644); err != nil {
+					return fmt.Errorf("extracting EFI binary to %s: %w", *extractEFIOut, err)
+				}
+			}
+		}
+
+		if overlayDir != "" {
+			entries, outHash, err := st.IngestDir(overlayDir)
+			if err != nil {
+				return fmt.Errorf("ingesting overlay %s: %w", overlayDir, err)
+			}
+			om := &store.Manifest{
+				FormatVersion: store.FormatVersion,
+				Kind:          "binary",
+				Package:       *pkgName,
+				Version:       *pkgVersion,
+				Output:        "out",
+				TargetArch:    target.Arch,
+				Entries:       entries,
+				OutputHash:    outHash,
+			}
+			if _, err := st.WritePkgManifest(om); err != nil {
+				return err
+			}
+			manifests = append(manifests, om)
+		}
+	} else {
+		entries, outHash, err := st.IngestDir(*usrSrc)
+		if err != nil {
+			return fmt.Errorf("ingesting %s: %w", *usrSrc, err)
+		}
+		m := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "binary",
+			Package:       *pkgName,
+			Version:       *pkgVersion,
+			Output:        "out",
+			Entries:       entries,
+			OutputHash:    outHash,
+		}
+		if _, err := st.WritePkgManifest(m); err != nil {
+			return err
+		}
+		manifests = append(manifests, m)
 	}
 
 	gm := generation.NewManager(st, *etcDir, *varLibDir, *bootDir)
 	res, err := gm.Apply(generation.ApplyOptions{
-		Profile:                "vm",
-		Manifests:              []*store.Manifest{m},
-		KernelPath:             *kernelPath,
+		Profile:                *profile,
+		Manifests:              manifests,
+		Realisations:           realisations,
+		RepoCommits:            repoCommits,
+		KernelPath:             effectiveKernel,
 		InitrdPath:             *initrdPath,
 		RootParam:              *rootParam,
 		ExtraKernelArgs:        *extraKargs,
-		MaterializeDirFallback: true,
+		MaterializeDirFallback: *materializeDir,
+		BootTimeoutSeconds:     *bootTimeout,
 	})
 	if err != nil {
 		return err
@@ -594,4 +801,165 @@ func cmdImage(args []string) error {
 	fmt.Printf("Staged generation %d: pkg=%s:%s closure=%s cfs=%s\n",
 		res.Generation.ID, *pkgName, *pkgVersion, res.Generation.ClosureHash, res.Generation.CFSPath)
 	return nil
+}
+
+func cmdSoftReboot(args []string) error {
+	fs := flag.NewFlagSet("soft-reboot", flag.ContinueOnError)
+	storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+	runDir := fs.String("run-dir", "/run/bomtree", "path to runtime directory")
+	nextRoot := fs.String("nextroot", "/run/nextroot", "path to systemd-soft-reboot staging directory")
+	genID := fs.Int("gen", 0, "target generation ID (0 selects generations/current)")
+	prepareOnly := fs.Bool("prepare-only", false, "stage /run/nextroot without invoking systemctl soft-reboot")
+	dryRun := fs.Bool("dry-run", false, "resolve target generation and paths without mounting")
+	asJSON := fs.Bool("json", false, "print result as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	res, err := generation.PrepareSoftReboot(generation.SoftRebootOptions{
+		StoreDir: *storeDir,
+		RunDir:   *runDir,
+		NextRoot: *nextRoot,
+		TargetID: *genID,
+		DryRun:   *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if err := printJSON(res); err != nil {
+			return err
+		}
+	} else {
+		fmt.Printf("Prepared soft-reboot for generation %d (%s) at %s\n",
+			res.GenerationID, res.ClosureHash, res.NextRoot)
+	}
+	if *prepareOnly || *dryRun {
+		return nil
+	}
+	cmd := exec.Command("systemctl", "soft-reboot")
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func cmdInternal(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: bomtree internal <prepare-soft-reboot|cleanup-generations> [flags]")
+	}
+	switch args[0] {
+	case "prepare-soft-reboot":
+		fs := flag.NewFlagSet("internal prepare-soft-reboot", flag.ContinueOnError)
+		storeDir := fs.String("store", defaultStoreDir(), "path to Bomtree store directory")
+		runDir := fs.String("run-dir", "/run/bomtree", "path to runtime directory")
+		nextRoot := fs.String("nextroot", "/run/nextroot", "path to systemd-soft-reboot staging directory")
+		genID := fs.Int("gen", 0, "target generation ID (0 selects generations/current)")
+		dryRun := fs.Bool("dry-run", false, "resolve target generation and paths without mounting")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		res, err := generation.PrepareSoftReboot(generation.SoftRebootOptions{
+			StoreDir: *storeDir,
+			RunDir:   *runDir,
+			NextRoot: *nextRoot,
+			TargetID: *genID,
+			DryRun:   *dryRun,
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("bomtree: prepared soft-reboot generation %d (%s) at %s\n",
+			res.GenerationID, res.ClosureHash[:12], res.NextRoot)
+		return nil
+
+	case "cleanup-generations":
+		fs := flag.NewFlagSet("internal cleanup-generations", flag.ContinueOnError)
+		runDir := fs.String("run-dir", "/run/bomtree", "path to runtime directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		removed, err := generation.CleanupStaleCFSMounts(*runDir)
+		if err != nil {
+			return err
+		}
+		for _, mp := range removed {
+			fmt.Printf("bomtree: cleaned up stale cfs mount %s\n", mp)
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown internal subcommand %q", args[0])
+	}
+}
+
+func copyManifestToStore(src, dst *store.Store, m *store.Manifest) error {
+	for _, e := range m.Entries {
+		if e.Type != "reg" || e.SHA256 == "" {
+			continue
+		}
+		if dst.HasBlob(e.SHA256) {
+			continue
+		}
+		srcPath := src.ObjectPath(e.SHA256)
+		dstPath := dst.ObjectPath(e.SHA256)
+		if err := copyFileStream(srcPath, dstPath, 0o444); err != nil {
+			return fmt.Errorf("blob %s (%s): %w", e.SHA256, e.Path, err)
+		}
+	}
+	_, err := dst.WritePkgManifest(m)
+	return err
+}
+
+func copyFileStream(src, dst string, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".bomtree-copy-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := io.Copy(tmp, in); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func findManifestEntryBlob(st *store.Store, manifests []*store.Manifest, match func(string) bool) (string, bool) {
+	for _, m := range manifests {
+		for _, e := range m.Entries {
+			if e.Type != "reg" || e.SHA256 == "" {
+				continue
+			}
+			if match(e.Path) {
+				p := st.ObjectPath(e.SHA256)
+				if _, err := os.Stat(p); err == nil {
+					return p, true
+				}
+			}
+		}
+	}
+	return "", false
 }

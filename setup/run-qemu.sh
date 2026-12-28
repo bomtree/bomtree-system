@@ -7,34 +7,46 @@ set -euo pipefail
 #   ./setup/run-qemu.sh [options] [vm-dir-or-img]
 #
 # Options:
-#   --uefi              Boot via UEFI (OVMF) + systemd-boot instead of direct kernel/initrd
+#   --arch ARCH         Guest arch: x86_64 or aarch64 (default: host arch)
+#   --uefi              Boot via UEFI (OVMF/AAVMF) + systemd-boot instead of direct kernel/initrd
 #   --smoke-test        Boot with bomtree.smoke=1 and exit 0 iff BOMTREE_SMOKE_PASS is printed
-#   --memory MB         Guest RAM in MiB (default: 512)
+#   --memory MB         Guest RAM in MiB (default: 1024)
 #   --cpus N            Guest vCPU count (default: 2)
 #   --timeout SEC       Timeout for --smoke-test in seconds (default: 120)
 #   --ssh-port PORT     Forward host localhost:PORT -> guest:22
+#   --no-net            Disable default user-mode virtio-net NIC
 #   --extra-kargs STR   Extra kernel command-line arguments (direct boot mode)
 
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+    amd64) HOST_ARCH="x86_64" ;;
+    arm64) HOST_ARCH="aarch64" ;;
+esac
+
+ARCH="$HOST_ARCH"
 UEFI=0
 SMOKE_TEST=0
-MEMORY_MB=512
+MEMORY_MB=1024
 CPUS=2
 TIMEOUT_SEC=120
 SSH_PORT=""
+NO_NET=0
 EXTRA_KARGS=""
 TARGET="./dist/vm"
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --arch) ARCH="$2"; shift 2 ;;
         --uefi) UEFI=1; shift ;;
         --smoke-test) SMOKE_TEST=1; shift ;;
         --memory) MEMORY_MB="$2"; shift 2 ;;
         --cpus) CPUS="$2"; shift 2 ;;
         --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
+        --no-net) NO_NET=1; shift ;;
         --extra-kargs) EXTRA_KARGS="$2"; shift 2 ;;
         -h|--help)
-            sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         -*)
@@ -48,8 +60,23 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-if ! command -v qemu-system-x86_64 >/dev/null 2>&1; then
-    echo "ERROR: qemu-system-x86_64 not found (install qemu-system-x86)" >&2
+case "$ARCH" in
+    x86_64)
+        QEMU_BIN="qemu-system-x86_64"
+        CONSOLE_ARG="console=ttyS0,115200"
+        ;;
+    aarch64)
+        QEMU_BIN="qemu-system-aarch64"
+        CONSOLE_ARG="console=ttyAMA0,115200"
+        ;;
+    *)
+        echo "ERROR: unsupported --arch '$ARCH' (expected x86_64 or aarch64)" >&2
+        exit 2
+        ;;
+esac
+
+if ! command -v "$QEMU_BIN" >/dev/null 2>&1; then
+    echo "ERROR: ${QEMU_BIN} not found" >&2
     exit 1
 fi
 
@@ -75,14 +102,22 @@ QEMU_ARGS=(
     -drive "file=${DISK_IMG},format=raw,if=virtio"
 )
 
-if [ -w /dev/kvm ] 2>/dev/null; then
+if [ "$ARCH" = "aarch64" ]; then
+    QEMU_ARGS+=(-M virt)
+fi
+
+if [ "$ARCH" = "$HOST_ARCH" ] && [ -w /dev/kvm ] 2>/dev/null; then
     QEMU_ARGS+=(-enable-kvm -cpu host)
 else
     QEMU_ARGS+=(-accel tcg -cpu max)
 fi
 
-if [ -n "$SSH_PORT" ]; then
-    QEMU_ARGS+=(-netdev "user,id=net0,hostfwd=tcp::${SSH_PORT}-:22" -device virtio-net-pci,netdev=net0)
+if [ "$NO_NET" -eq 0 ]; then
+    NETDEV="user,id=net0"
+    if [ -n "$SSH_PORT" ]; then
+        NETDEV="${NETDEV},hostfwd=tcp::${SSH_PORT}-:22"
+    fi
+    QEMU_ARGS+=(-netdev "$NETDEV" -device virtio-net-pci,netdev=net0)
 fi
 
 if [ "$SMOKE_TEST" -eq 1 ]; then
@@ -102,9 +137,18 @@ trap cleanup EXIT
 if [ "$UEFI" -eq 1 ]; then
     OVMF_CODE=""
     OVMF_VARS=""
-    for pair in \
-        "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd" \
-        "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"; do
+    if [ "$ARCH" = "aarch64" ]; then
+        CANDIDATES=(
+            "/usr/share/AAVMF/AAVMF_CODE.fd:/usr/share/AAVMF/AAVMF_VARS.fd"
+            "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd:/usr/share/AAVMF/AAVMF_VARS.fd"
+        )
+    else
+        CANDIDATES=(
+            "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd"
+            "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd"
+        )
+    fi
+    for pair in "${CANDIDATES[@]}"; do
         c="${pair%%:*}"
         v="${pair##*:}"
         if [ -f "$c" ] && [ -f "$v" ]; then
@@ -114,7 +158,7 @@ if [ "$UEFI" -eq 1 ]; then
         fi
     done
     if [ -z "$OVMF_CODE" ]; then
-        echo "ERROR: OVMF firmware not found (install ovmf)" >&2
+        echo "ERROR: UEFI firmware not found for ${ARCH} (install ovmf or qemu-efi-aarch64)" >&2
         exit 1
     fi
     OVMF_VARS_TMP="$(mktemp -t bomtree-ovmf-vars-XXXXXX.fd)"
@@ -130,7 +174,7 @@ else
         echo "ERROR: vmlinuz/initrd.img not found in ${VM_DIR} (pass --uefi or rebuild image)" >&2
         exit 1
     fi
-    APPEND="root=LABEL=BOMTREE_ROOT ro console=ttyS0,115200 panic=1"
+    APPEND="root=LABEL=BOMTREE_ROOT ro ${CONSOLE_ARG} panic=1"
     if [ "$SMOKE_TEST" -eq 1 ]; then
         APPEND="${APPEND} bomtree.smoke=1"
     fi
@@ -143,9 +187,9 @@ fi
 if [ "$SMOKE_TEST" -eq 1 ]; then
     LOG="$(mktemp -t bomtree-qemu-smoke-XXXXXX.log)"
     trap 'cleanup; rm -f "$LOG"' EXIT
-    echo "[run-qemu] Running smoke test (timeout=${TIMEOUT_SEC}s)..."
+    echo "[run-qemu] Running smoke test (arch=${ARCH}, uefi=${UEFI}, timeout=${TIMEOUT_SEC}s)..."
     set +e
-    timeout "${TIMEOUT_SEC}" qemu-system-x86_64 "${QEMU_ARGS[@]}" </dev/null 2>&1 | tee "$LOG"
+    timeout "${TIMEOUT_SEC}" "$QEMU_BIN" "${QEMU_ARGS[@]}" </dev/null 2>&1 | tee "$LOG"
     RC=${PIPESTATUS[0]}
     set -e
     if grep -q 'BOMTREE_SMOKE_PASS' "$LOG"; then
@@ -156,4 +200,4 @@ if [ "$SMOKE_TEST" -eq 1 ]; then
     exit 1
 fi
 
-exec qemu-system-x86_64 "${QEMU_ARGS[@]}"
+exec "$QEMU_BIN" "${QEMU_ARGS[@]}"

@@ -386,6 +386,9 @@ func CompileEROFS(tree *MergedTree, outPath string) error {
 			perm := uint16(0o644)
 			if n.entry.Mode&0o111 != 0 {
 				perm = 0o755
+				if n.entry.Mode&0o4000 != 0 {
+					perm |= 0o4000
+				}
 			}
 			iMode = posixSIFREG | perm
 		case "dir":

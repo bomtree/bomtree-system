@@ -129,6 +129,76 @@ func TestIngestDeterminismAndMaterialize(t *testing.T) {
 	}
 }
 
+func TestIngestAndMaterializeSetuid(t *testing.T) {
+	st := New(t.TempDir())
+	src := t.TempDir()
+	binDir := filepath.Join(src, "usr/bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	suidPath := filepath.Join(binDir, "sudo")
+	exePath := filepath.Join(binDir, "plain")
+	txtPath := filepath.Join(binDir, "note.txt")
+	if err := os.WriteFile(suidPath, []byte("fake-sudo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(suidPath, 0o755|os.ModeSetuid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exePath, []byte("fake-plain"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(txtPath, []byte("note"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, outHash, err := st.IngestDir(src)
+	if err != nil {
+		t.Fatalf("IngestDir: %v", err)
+	}
+	byPath := make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		byPath[e.Path] = e
+	}
+	if got := byPath["usr/bin/sudo"].Mode; got != 0o4755 {
+		t.Fatalf("sudo Entry.Mode = %o, want 4755", got)
+	}
+	if got := byPath["usr/bin/plain"].Mode; got != 0o755 {
+		t.Fatalf("plain Entry.Mode = %o, want 755", got)
+	}
+	if got := byPath["usr/bin/note.txt"].Mode; got != 0o644 {
+		t.Fatalf("note.txt Entry.Mode = %o, want 644", got)
+	}
+
+	m := &Manifest{
+		Kind:       "binary",
+		Package:    "sudo",
+		Version:    "1.9.17p2",
+		Output:     "out",
+		Entries:    entries,
+		OutputHash: outHash,
+	}
+	dest := filepath.Join(t.TempDir(), "mat")
+	if err := st.MaterializeManifest(m, dest); err != nil {
+		t.Fatalf("MaterializeManifest: %v", err)
+	}
+	suidInfo, err := os.Stat(filepath.Join(dest, "usr/bin/sudo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if suidInfo.Mode()&os.ModeSetuid == 0 || suidInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("materialized sudo mode = %v (%o), want setuid 0755", suidInfo.Mode(), suidInfo.Mode().Perm())
+	}
+	// Backing object blob must stay 0444 with no setuid bit.
+	objInfo, err := os.Stat(st.ObjectPath(byPath["usr/bin/sudo"].SHA256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if objInfo.Mode().Perm() != 0o444 || objInfo.Mode()&os.ModeSetuid != 0 {
+		t.Fatalf("backing object mode = %v, want 0444 without setuid", objInfo.Mode())
+	}
+}
+
 func TestRealisationSignAndVerifyQuorum(t *testing.T) {
 	st := New(t.TempDir())
 	pub1, priv1, err := GenerateHybridKeyPair(nil)

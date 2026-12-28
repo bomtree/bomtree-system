@@ -1,0 +1,12 @@
+enable systemd-networkd.service
+enable systemd-resolved.service
+enable systemd-timesyncd.service
+enable dbus.socket
+enable dbus.service
+enable sshd.service
+enable bomtreed.service
+enable bomtree-gc.timer
+enable bomtree-soft-reboot-prepare.service
+enable bomtree-generation-cleanup.service
+enable bomtree-smoke.service
+enable getty@tty1.service

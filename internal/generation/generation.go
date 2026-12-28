@@ -94,6 +94,7 @@ type ApplyOptions struct {
 	MaterializeDirFallback bool
 	EnableFSVerity         bool
 	RequireFSVerity        bool
+	BootTimeoutSeconds     int
 }
 
 // ApplyResult summarizes a completed Apply operation.
@@ -307,6 +308,7 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 	}
 
 	// Compute kernel & initrd digests (explicit paths first, then closure entries).
+	copyKernelFrom := opts.KernelPath
 	if opts.KernelPath != "" {
 		h, err := sha256File(opts.KernelPath)
 		if err != nil {
@@ -316,7 +318,14 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 		gen.KernelPath = fmt.Sprintf("/bomtree/gen-%d/vmlinuz", nextID)
 	} else if kh := findClosureKernelHash(tree); kh != "" {
 		gen.KernelSHA256 = "sha256:" + kh
+		gen.KernelPath = fmt.Sprintf("/bomtree/gen-%d/vmlinuz", nextID)
+		objPath := m.Store.ObjectPath(kh)
+		if _, statErr := os.Stat(objPath); statErr == nil {
+			copyKernelFrom = objPath
+		}
 	}
+
+	copyInitrdFrom := opts.InitrdPath
 	if opts.InitrdPath != "" {
 		h, err := sha256File(opts.InitrdPath)
 		if err != nil {
@@ -324,6 +333,13 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 		}
 		gen.InitrdSHA256 = h
 		gen.InitrdPath = fmt.Sprintf("/bomtree/gen-%d/initrd.img", nextID)
+	} else if prev != nil && prev.InitrdSHA256 != "" && m.BootDir != "" && prev.InitrdPath != "" {
+		prevInitrd := filepath.Join(m.BootDir, filepath.FromSlash(strings.TrimPrefix(prev.InitrdPath, "/")))
+		if _, statErr := os.Stat(prevInitrd); statErr == nil {
+			copyInitrdFrom = prevInitrd
+			gen.InitrdSHA256 = prev.InitrdSHA256
+			gen.InitrdPath = fmt.Sprintf("/bomtree/gen-%d/initrd.img", nextID)
+		}
 	}
 
 	gen.RebootMode = DetermineRebootMode(prev, gen)
@@ -343,8 +359,9 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 		entryPath, err := WriteBootEntry(m.BootDir, gen, BootOptions{
 			RootParam:      opts.RootParam,
 			ExtraArgs:      opts.ExtraKernelArgs,
-			CopyKernelFrom: opts.KernelPath,
-			CopyInitrdFrom: opts.InitrdPath,
+			CopyKernelFrom: copyKernelFrom,
+			CopyInitrdFrom: copyInitrdFrom,
+			TimeoutSeconds: opts.BootTimeoutSeconds,
 			SetDefault:     true,
 		})
 		if err != nil {
