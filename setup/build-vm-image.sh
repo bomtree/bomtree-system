@@ -12,10 +12,11 @@ set -euo pipefail
 #   --out DIR                 output directory (default: ./dist/vm)
 #   --size-mb N               total disk image size in MiB (default: 1536 systemd, 256 busybox)
 #   --bomtree-bin PATH        prebuilt bomtree CLI binary (for host & target when native)
-#   --bomtreed-bin PATH       prebuilt bomtreed daemon binary (systemd mode)
+#   --bomtreed-bin PATH       prebuilt bomtreed daemon binary
 #   --busybox-bin PATH        static busybox binary (for initramfs & busybox mode)
 #   --kernel PATH             override kernel image (default: dogfood bomtree#linux in systemd mode)
-#   --systemd-boot-efi PATH   override systemd-boot EFI binary (default: dogfood bomtree#systemd-boot)
+#   --systemd-boot-efi PATH   override systemd-boot EFI binary (default: dogfood bomtree#systemd-boot in systemd mode)
+#   --boot-timeout N          systemd-boot loader menu timeout in seconds (default: 3)
 #   --repo URL                bomtree package repo URL or local path (default: https://github.com/bomtree/bomtree)
 #   --rev REV                 bomtree package repo rev/tag/commit (default: main)
 #   --cache URL               remote binary cache URL (optional)
@@ -32,14 +33,24 @@ set -euo pipefail
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
-HOST_ARCH="$(uname -m)"
-case "$HOST_ARCH" in
-    amd64) HOST_ARCH="x86_64" ;;
-    arm64) HOST_ARCH="aarch64" ;;
-esac
+normalize_arch() {
+    case "$1" in
+        x86_64|amd64) echo "x86_64" ;;
+        aarch64|arm64) echo "aarch64" ;;
+        *) echo "ERROR: unsupported architecture '$1' (expected x86_64 or aarch64)" >&2; exit 2 ;;
+    esac
+}
 
+arch_to_goarch() {
+    case "$1" in
+        x86_64) echo "amd64" ;;
+        aarch64) echo "arm64" ;;
+    esac
+}
+
+HOST_ARCH="$(normalize_arch "$(uname -m)")"
 INIT_MODE="systemd"
-ARCH="$HOST_ARCH"
+TARGET_ARCH="$HOST_ARCH"
 OUT_DIR="${REPO_ROOT}/dist/vm"
 SIZE_MB=""
 BOMTREE_BIN=""
@@ -47,6 +58,7 @@ BOMTREED_BIN=""
 BUSYBOX_BIN=""
 KERNEL_PATH=""
 SDBOOT_EFI_OVERRIDE=""
+BOOT_TIMEOUT=3
 PKG_REPO="https://github.com/bomtree/bomtree"
 PKG_REV="main"
 CACHE_URL=""
@@ -58,7 +70,7 @@ EXTRA_KARGS=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --init) INIT_MODE="$2"; shift 2 ;;
-        --arch) ARCH="$2"; shift 2 ;;
+        --arch) TARGET_ARCH="$(normalize_arch "$2")"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         --size-mb) SIZE_MB="$2"; shift 2 ;;
         --bomtree-bin) BOMTREE_BIN="$2"; shift 2 ;;
@@ -66,6 +78,7 @@ while [ $# -gt 0 ]; do
         --busybox-bin) BUSYBOX_BIN="$2"; shift 2 ;;
         --kernel) KERNEL_PATH="$2"; shift 2 ;;
         --systemd-boot-efi) SDBOOT_EFI_OVERRIDE="$2"; shift 2 ;;
+        --boot-timeout) BOOT_TIMEOUT="$2"; shift 2 ;;
         --repo) PKG_REPO="$2"; shift 2 ;;
         --rev) PKG_REV="$2"; shift 2 ;;
         --cache) CACHE_URL="$2"; shift 2 ;;
@@ -74,7 +87,7 @@ while [ $# -gt 0 ]; do
         --stage-gen2) STAGE_GEN2=1; shift ;;
         --extra-kargs) EXTRA_KARGS="$2"; shift 2 ;;
         -h|--help)
-            sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,31p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -86,23 +99,19 @@ case "$INIT_MODE" in
     *) echo "ERROR: --init must be 'systemd' or 'busybox' (got '$INIT_MODE')" >&2; exit 2 ;;
 esac
 
-case "$ARCH" in
-    x86_64)
-        GOARCH="amd64"
-        EFI_BOOT_NAME="BOOTX64.EFI"
-        SDBOOT_NAME="systemd-bootx64.efi"
-        SERIAL_TTY="ttyS0"
-        DEFAULT_CONSOLE="console=tty0 console=ttyS0,115200"
-        ;;
-    aarch64)
-        GOARCH="arm64"
-        EFI_BOOT_NAME="BOOTAA64.EFI"
-        SDBOOT_NAME="systemd-bootaa64.efi"
-        SERIAL_TTY="ttyAMA0"
-        DEFAULT_CONSOLE="console=tty0 console=ttyAMA0,115200"
-        ;;
-    *) echo "ERROR: --arch must be 'x86_64' or 'aarch64' (got '$ARCH')" >&2; exit 2 ;;
-esac
+TARGET_GOARCH="$(arch_to_goarch "$TARGET_ARCH")"
+if [ "$TARGET_ARCH" = "aarch64" ]; then
+    EFI_DST_NAME="BOOTAA64.EFI"
+    SDBOOT_NAME="systemd-bootaa64.efi"
+    SERIAL_TTY="ttyAMA0"
+    CONSOLE_KARGS="console=tty0 console=ttyAMA0,115200"
+else
+    EFI_DST_NAME="BOOTX64.EFI"
+    SDBOOT_NAME="systemd-bootx64.efi"
+    SERIAL_TTY="ttyS0"
+    CONSOLE_KARGS="console=tty0 console=ttyS0,115200"
+fi
+DEFAULT_SDBOOT_EFI="/usr/lib/systemd/boot/efi/${SDBOOT_NAME}"
 
 if [ -z "$SIZE_MB" ]; then
     if [ "$INIT_MODE" = "systemd" ]; then
@@ -133,6 +142,10 @@ for tool in mkfs.vfat sfdisk mmd mcopy cpio gzip; do
 done
 
 if [ -z "$BUSYBOX_BIN" ]; then
+    if [ "$TARGET_ARCH" != "$HOST_ARCH" ]; then
+        echo "ERROR: cross-building for ${TARGET_ARCH} on ${HOST_ARCH} requires --busybox-bin /path/to/${TARGET_ARCH}-busybox" >&2
+        exit 1
+    fi
     BUSYBOX_BIN="$(command -v busybox 2>/dev/null || true)"
 fi
 if [ -z "$BUSYBOX_BIN" ] || [ ! -x "$BUSYBOX_BIN" ]; then
@@ -140,16 +153,18 @@ if [ -z "$BUSYBOX_BIN" ] || [ ! -x "$BUSYBOX_BIN" ]; then
     exit 1
 fi
 
-# In busybox mode (or explicit --kernel), require a readable kernel upfront.
-if [ "$INIT_MODE" = "busybox" ] && [ -z "$KERNEL_PATH" ]; then
-    for k in /boot/vmlinuz-*; do
-        if [ -f "$k" ] && [ -r "$k" ]; then
-            KERNEL_PATH="$k"
-            break
-        fi
-    done
+# In busybox mode, require a readable kernel upfront (auto-detecting host /boot/vmlinuz-* on native builds).
+if [ "$INIT_MODE" = "busybox" ]; then
+    if [ -z "$KERNEL_PATH" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
+        for k in /boot/vmlinuz-*; do
+            if [ -f "$k" ] && [ -r "$k" ]; then
+                KERNEL_PATH="$k"
+                break
+            fi
+        done
+    fi
     if [ -z "$KERNEL_PATH" ] || [ ! -r "$KERNEL_PATH" ]; then
-        echo "ERROR: No readable kernel found. Pass --kernel /path/to/vmlinuz." >&2
+        echo "ERROR: No readable kernel found. Pass --kernel /path/to/vmlinuz (Ubuntu /boot/vmlinuz-* may be mode 0600)." >&2
         exit 1
     fi
 fi
@@ -159,26 +174,31 @@ OUT_DIR="$(CDPATH= cd -- "$OUT_DIR" && pwd)"
 WORK="$(mktemp -d -t bomtree-vm-build-XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
-# 1. Build static bomtree (host tool) and target bomtree/bomtreed binaries.
-HOST_BOMTREE="$BOMTREE_BIN"
-if [ -z "$HOST_BOMTREE" ]; then
-    HOST_BOMTREE="${WORK}/bomtree-host"
-    echo "[build-vm] Building static host bomtree binary..."
+# 1. Build host-native bomtree (for `image stage`) and static target bomtree/bomtreed.
+HOST_BOMTREE="${WORK}/bomtree-host"
+if [ -n "$BOMTREE_BIN" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
+    HOST_BOMTREE="$BOMTREE_BIN"
+    TARGET_BOMTREE="$BOMTREE_BIN"
+else
+    echo "[build-vm] Building host-native bomtree binary..."
     (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$HOST_BOMTREE" ./cmd/bomtree)
+    if [ -n "$BOMTREE_BIN" ]; then
+        TARGET_BOMTREE="$BOMTREE_BIN"
+    elif [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
+        TARGET_BOMTREE="$HOST_BOMTREE"
+    else
+        TARGET_BOMTREE="${WORK}/bomtree-${TARGET_ARCH}"
+        echo "[build-vm] Cross-building static bomtree (${TARGET_GOARCH})..."
+        (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_GOARCH" go build -trimpath -o "$TARGET_BOMTREE" ./cmd/bomtree)
+    fi
 fi
 
-TARGET_BOMTREE="$BOMTREE_BIN"
-if [ -z "$TARGET_BOMTREE" ] || [ "$ARCH" != "$HOST_ARCH" ]; then
-    TARGET_BOMTREE="${WORK}/bomtree-target"
-    echo "[build-vm] Building static target bomtree binary (GOARCH=${GOARCH})..."
-    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -trimpath -o "$TARGET_BOMTREE" ./cmd/bomtree)
-fi
-
-TARGET_BOMTREED="$BOMTREED_BIN"
-if [ "$INIT_MODE" = "systemd" ] && [ -z "$TARGET_BOMTREED" ]; then
-    TARGET_BOMTREED="${WORK}/bomtreed-target"
-    echo "[build-vm] Building static target bomtreed binary (GOARCH=${GOARCH})..."
-    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" go build -trimpath -o "$TARGET_BOMTREED" ./cmd/bomtreed)
+if [ -n "$BOMTREED_BIN" ]; then
+    TARGET_BOMTREED="$BOMTREED_BIN"
+else
+    TARGET_BOMTREED="${WORK}/bomtreed-${TARGET_ARCH}"
+    echo "[build-vm] Building static bomtreed (${TARGET_GOARCH})..."
+    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_GOARCH" go build -trimpath -o "$TARGET_BOMTREED" ./cmd/bomtreed)
 fi
 
 # 2. Initialize target rootfs layout (merged-/usr symlinks + empty mountpoints).
@@ -219,7 +239,7 @@ done
 cp "${SCRIPT_DIR}/initramfs-init.sh" "${INITRD_ROOT}/init"
 chmod 0755 "${INITRD_ROOT}/init"
 
-if [ -n "$KERNEL_PATH" ]; then
+if [ -n "$KERNEL_PATH" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
     KVER="$(basename "$KERNEL_PATH" | sed 's/^vmlinuz-//')"
     MOD_DIR="/lib/modules/${KVER}"
     if [ -d "$MOD_DIR" ]; then
@@ -252,21 +272,22 @@ INITRD_IMG="${OUT_DIR}/initrd.img"
 
 ESP_STAGE="${WORK}/esp-stage"
 mkdir -p "$ESP_STAGE"
-KARGS="$DEFAULT_CONSOLE"
+KARGS="$CONSOLE_KARGS"
 if [ -n "$EXTRA_KARGS" ]; then
     KARGS="${KARGS} ${EXTRA_KARGS}"
 fi
 SDBOOT_EFI="$SDBOOT_EFI_OVERRIDE"
 
 if [ "$INIT_MODE" = "busybox" ]; then
-    # Legacy minimal busybox VM payload.
+    # Legacy minimal busybox VM payload (with udhcpc, tty1 console, and bomtree-smoke).
     APPLETS=(
         sh ash mount umount switch_root poweroff reboot
         ls cat cp mv rm mkdir ln touch grep sed awk head tail find
         uname hostname findfs losetup insmod modprobe sleep sync
         df free ps ip vi id chmod readlink dirname basename cut tr
         wc sort uniq dmesg clear env echo test "[" true false seq
-        setsid which xargs
+        setsid cttyhack udhcpc ping nslookup which xargs tar gzip gunzip less stat sha256sum
+        date pwd whoami kill pgrep tee diff printf expr
     )
     USR_SRC="${WORK}/usr-src"
     mkdir -p \
@@ -278,6 +299,8 @@ if [ "$INIT_MODE" = "busybox" ]; then
 
     cp "$TARGET_BOMTREE" "${USR_SRC}/usr/bin/bomtree"
     chmod 0755 "${USR_SRC}/usr/bin/bomtree"
+    cp "$TARGET_BOMTREED" "${USR_SRC}/usr/bin/bomtreed"
+    chmod 0755 "${USR_SRC}/usr/bin/bomtreed"
     cp "$BUSYBOX_BIN" "${USR_SRC}/usr/bin/busybox"
     chmod 0755 "${USR_SRC}/usr/bin/busybox"
     for app in "${APPLETS[@]}"; do
@@ -285,6 +308,9 @@ if [ "$INIT_MODE" = "busybox" ]; then
     done
     cp "${SCRIPT_DIR}/vm-init.sh" "${USR_SRC}/usr/sbin/init"
     chmod 0755 "${USR_SRC}/usr/sbin/init"
+    ln -sf init "${USR_SRC}/usr/sbin/bomtree-smoke"
+    cp "${SCRIPT_DIR}/udhcpc.script" "${USR_SRC}/usr/sbin/udhcpc.script"
+    chmod 0755 "${USR_SRC}/usr/sbin/udhcpc.script"
 
     cat > "${USR_SRC}/usr/share/factory/etc/os-release" <<'EOF'
 NAME="Bomtree Linux"
@@ -311,7 +337,9 @@ Welcome to Bomtree Linux!
 EOF
     echo "root:x:0:0:root:/root:/bin/sh" > "${USR_SRC}/usr/share/factory/etc/passwd"
     printf "root:x:0:\nbomtree:x:990:root\n" > "${USR_SRC}/usr/share/factory/etc/group"
-    printf "passwd: files\ngroup:  files\nhosts:  files\n" > "${USR_SRC}/usr/share/factory/etc/nsswitch.conf"
+    printf "passwd: files\ngroup:  files\nhosts:  files dns\n" > "${USR_SRC}/usr/share/factory/etc/nsswitch.conf"
+    printf "127.0.0.1 localhost\n::1 localhost\n" > "${USR_SRC}/usr/share/factory/etc/hosts"
+    ln -sf /run/bomtree/resolv.conf "${USR_SRC}/usr/share/factory/etc/resolv.conf"
     cat > "${USR_SRC}/usr/share/factory/etc/bomtree/system.bt" <<EOF
 repos = {
     "bomtree": repo(url = "${PKG_REPO}", rev = "${PKG_REV}"),
@@ -324,7 +352,7 @@ system(
 EOF
 
     cp "$KERNEL_PATH" "${OUT_DIR}/vmlinuz"
-    echo "[build-vm] Staging Bomtree Generation 1 (busybox init)..."
+    echo "[build-vm] Staging Bomtree Generation 1 (busybox init, arch=${TARGET_ARCH})..."
     "$HOST_BOMTREE" image stage \
         --store "${ROOTFS}/bomtree" \
         --etc "${ROOTFS}/etc" \
@@ -336,10 +364,11 @@ EOF
         --kernel "${OUT_DIR}/vmlinuz" \
         --initrd "$INITRD_IMG" \
         --root-param "LABEL=BOMTREE_ROOT" \
+        --boot-timeout "$BOOT_TIMEOUT" \
         --extra-kargs "$KARGS"
 
-    if [ -z "$SDBOOT_EFI" ] && [ -f "/usr/lib/systemd/boot/efi/${SDBOOT_NAME}" ]; then
-        SDBOOT_EFI="/usr/lib/systemd/boot/efi/${SDBOOT_NAME}"
+    if [ -z "$SDBOOT_EFI" ] && [ -f "$DEFAULT_SDBOOT_EFI" ]; then
+        SDBOOT_EFI="$DEFAULT_SDBOOT_EFI"
     fi
 else
     # Full systemd Bomtree Linux OS closure.
@@ -529,7 +558,7 @@ system(
 EOF
 
     # Mutable /etc files that must NOT live in /usr/share/factory/etc/:
-    # - empty /etc/machine-id triggers first-boot preset application & commit
+    # - empty /etc/machine-id triggers first-boot commit
     # - /etc/shadow & /etc/gshadow require strict 0600 permissions on ext4
     : > "${ROOTFS}/etc/machine-id"
     chmod 0444 "${ROOTFS}/etc/machine-id"
@@ -546,13 +575,13 @@ EOF
         --boot "$ESP_STAGE"
         -f "${USR_OVERLAY}/usr/share/factory/etc/bomtree/system.bt"
         --overlay-usr "$USR_OVERLAY"
-        --target "$ARCH"
+        --target "$TARGET_ARCH"
         --pkg-name "bomtree-os-base"
         --pkg-version "0.1.0"
         --initrd "$INITRD_IMG"
         --root-param "LABEL=BOMTREE_ROOT"
         --extra-kargs "$KARGS"
-        --timeout 3
+        --boot-timeout "$BOOT_TIMEOUT"
     )
     if [ -n "$KERNEL_PATH" ]; then
         cp "$KERNEL_PATH" "${OUT_DIR}/vmlinuz"
@@ -574,7 +603,7 @@ EOF
         STAGE_ARGS+=(--build-store "$BUILD_STORE")
     fi
 
-    echo "[build-vm] Staging Bomtree Generation 1 (systemd closure, arch=${ARCH})..."
+    echo "[build-vm] Staging Bomtree Generation 1 (systemd closure, arch=${TARGET_ARCH})..."
     "$HOST_BOMTREE" "${STAGE_ARGS[@]}"
 
     if [ "$STAGE_GEN2" -eq 1 ]; then
@@ -589,13 +618,13 @@ EOF
             --boot "$ESP_STAGE"
             -f "${USR_OVERLAY}/usr/share/factory/etc/bomtree/system.bt"
             --overlay-usr "$USR_OVERLAY"
-            --target "$ARCH"
+            --target "$TARGET_ARCH"
             --pkg-name "bomtree-os-base"
             --pkg-version "0.2.0"
             --initrd "$INITRD_IMG"
             --root-param "LABEL=BOMTREE_ROOT"
             --extra-kargs "$KARGS"
-            --timeout 3
+            --boot-timeout "$BOOT_TIMEOUT"
         )
         [ -n "$KERNEL_PATH" ] && STAGE2_ARGS+=(--kernel "${OUT_DIR}/vmlinuz")
         [ -n "$CACHE_URL" ] && STAGE2_ARGS+=(--cache "$CACHE_URL")
@@ -623,20 +652,23 @@ truncate -s "${ESP_SIZE_MB}M" "$ESP_IMG"
 mkfs.vfat -F 32 -n BOMTREE_ESP "$ESP_IMG" >/dev/null
 mmd -i "$ESP_IMG" ::/loader ::/loader/entries ::/bomtree ::/EFI ::/EFI/BOOT
 mcopy -i "$ESP_IMG" "${ESP_STAGE}/loader/loader.conf" ::/loader/loader.conf
-for entry in "${ESP_STAGE}/loader/entries/"*.conf; do
+for entry in "${ESP_STAGE}"/loader/entries/*.conf; do
+    [ -f "$entry" ] || continue
     mcopy -i "$ESP_IMG" "$entry" "::/loader/entries/$(basename "$entry")"
 done
-for gdir in "${ESP_STAGE}/bomtree/gen-"*; do
+for gdir in "${ESP_STAGE}"/bomtree/gen-*; do
     [ -d "$gdir" ] || continue
     gname="$(basename "$gdir")"
     mmd -i "$ESP_IMG" "::/bomtree/${gname}"
-    [ -f "${gdir}/vmlinuz" ] && mcopy -i "$ESP_IMG" "${gdir}/vmlinuz" "::/bomtree/${gname}/vmlinuz"
-    [ -f "${gdir}/initrd.img" ] && mcopy -i "$ESP_IMG" "${gdir}/initrd.img" "::/bomtree/${gname}/initrd.img"
+    for f in "$gdir"/*; do
+        [ -f "$f" ] || continue
+        mcopy -i "$ESP_IMG" "$f" "::/bomtree/${gname}/$(basename "$f")"
+    done
 done
 
 if [ -n "$SDBOOT_EFI" ] && [ -f "$SDBOOT_EFI" ]; then
-    mcopy -i "$ESP_IMG" "$SDBOOT_EFI" "::/EFI/BOOT/${EFI_BOOT_NAME}"
-    echo "[build-vm] Installed ${EFI_BOOT_NAME} (systemd-boot) into ESP"
+    mcopy -i "$ESP_IMG" "$SDBOOT_EFI" "::/EFI/BOOT/${EFI_DST_NAME}"
+    echo "[build-vm] Installed systemd-boot EFI binary (${EFI_DST_NAME}) from ${SDBOOT_EFI}"
 else
     echo "[build-vm] WARNING: systemd-boot EFI binary not found; UEFI boot will not work" >&2
 fi
@@ -667,5 +699,5 @@ EOF
 dd if="$ESP_IMG" of="$DISK_IMG" bs=1M seek=1 conv=notrunc status=none
 dd if="$ROOT_IMG" of="$DISK_IMG" bs=1M seek=$((1 + ESP_SIZE_MB)) conv=notrunc status=none
 
-echo "[build-vm] Done (init=${INIT_MODE}, arch=${ARCH})!"
+echo "[build-vm] Done (init=${INIT_MODE}, arch=${TARGET_ARCH})!"
 ls -lh "$DISK_IMG" "${OUT_DIR}/vmlinuz" "${OUT_DIR}/initrd.img"

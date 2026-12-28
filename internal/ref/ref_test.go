@@ -161,6 +161,24 @@ func TestParseLabelAndFilePath(t *testing.T) {
 			wantVer:  "0.28.0",
 			wantFile: "sources/go-mod/golang.org/x/crypto.bt",
 		},
+		{
+			label:    "//sources/cargo/aho-corasick:1.1.5",
+			wantPkg:  "cargo/aho-corasick",
+			wantVer:  "1.1.5",
+			wantFile: "sources/cargo/a/ah/aho-corasick.bt",
+		},
+		{
+			label:    "//sources/cargo/cc:1.2.0",
+			wantPkg:  "cargo/cc",
+			wantVer:  "1.2.0",
+			wantFile: "sources/cargo/c/cc/cc.bt",
+		},
+		{
+			label:    "//sources/cargo/a:0.1.0",
+			wantPkg:  "cargo/a",
+			wantVer:  "0.1.0",
+			wantFile: "sources/cargo/a/a/a.bt",
+		},
 	}
 
 	for _, tc := range tests {

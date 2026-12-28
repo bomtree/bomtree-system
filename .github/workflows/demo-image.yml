@@ -1,0 +1,132 @@
+name: Demo Image
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for bomtree-os-<ver>-<sha8>.qcow2 (defaults to tag or short SHA)"
+        required: false
+        type: string
+      bomtree_repo:
+        description: "bomtree/bomtree package repository URL"
+        required: false
+        default: "https://github.com/bomtree/bomtree.git"
+        type: string
+      bomtree_rev:
+        description: "bomtree/bomtree branch, tag, or commit SHA"
+        required: false
+        default: "main"
+        type: string
+      publish_r2:
+        description: "Upload produced .qcow2, manifest.json, and SHA256SUMS to Cloudflare R2 (when secrets are configured)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-demo-aarch64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - name: Checkout bomtree-system
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install image & QEMU tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            e2fsprogs dosfstools fdisk mtools cpio gzip python3 \
+            qemu-system-arm qemu-utils qemu-efi-aarch64 busybox-static
+
+      - name: Resolve version
+        id: meta
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_VERSION" ]; then
+            ver="$INPUT_VERSION"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            ver="${REF_NAME#v}"
+          else
+            ver="0.0.0-${SHORT_SHA:0:8}"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+          echo "Resolved demo image version: ${ver}"
+
+      - name: Build aarch64 Demo 1 image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BOMTREE_REPO: ${{ inputs.bomtree_repo || 'https://github.com/bomtree/bomtree.git' }}
+          BOMTREE_REV: ${{ inputs.bomtree_rev || 'main' }}
+        run: |
+          set -euo pipefail
+          ./setup/build-demo-image.sh \
+            --arch aarch64 \
+            --out dist/demo \
+            --version "$VERSION" \
+            --bomtree-repo "$BOMTREE_REPO" \
+            --bomtree-rev "$BOMTREE_REV" \
+            --boot-timeout 5
+
+      - name: Smoke-test Demo 1 qcow2 in UEFI QEMU (aarch64)
+        run: |
+          set -euo pipefail
+          ./setup/run-qemu.sh \
+            --arch aarch64 \
+            --uefi \
+            --smoke-test \
+            --memory 1024 \
+            --cpus 2 \
+            --timeout 180 \
+            dist/demo/bomtree-os-*.qcow2
+
+      - name: Upload GitHub Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bomtree-demo-aarch64
+          path: dist/demo/*
+          retention-days: 14
+
+      - name: Publish to Cloudflare R2 (disks.demo.bomtree.org)
+        if: ${{ github.ref_type == 'tag' || inputs.publish_r2 }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.BOMTREE_DEMO_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.BOMTREE_DEMO_R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ vars.BOMTREE_DEMO_R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.BOMTREE_DEMO_R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ] || [ -z "$R2_ENDPOINT" ] || [ -z "$R2_BUCKET" ]; then
+            echo "::notice::R2 credentials/vars not configured; skipping upload to disks.demo.bomtree.org."
+            exit 0
+          fi
+          QCOW2="$(ls dist/demo/bomtree-os-*.qcow2 | head -n 1)"
+          FNAME="$(basename "$QCOW2")"
+          aws --endpoint-url "$R2_ENDPOINT" s3 cp \
+            "$QCOW2" "s3://${R2_BUCKET}/${FNAME}" \
+            --cache-control "public, max-age=31536000, immutable" \
+            --content-type "application/octet-stream"
+          aws --endpoint-url "$R2_ENDPOINT" s3 cp \
+            dist/demo/SHA256SUMS "s3://${R2_BUCKET}/SHA256SUMS" \
+            --cache-control "public, max-age=300" \
+            --content-type "text/plain; charset=utf-8"
+          aws --endpoint-url "$R2_ENDPOINT" s3 cp \
+            dist/demo/manifest.json "s3://${R2_BUCKET}/manifest.json" \
+            --cache-control "public, max-age=300" \
+            --content-type "application/json"
+          echo "Published ${FNAME} to s3://${R2_BUCKET}/"

@@ -90,11 +90,12 @@ type ApplyOptions struct {
 	InitrdPath             string
 	RootParam              string
 	ExtraKernelArgs        string
+	BootTimeoutSeconds     int
+	BootConsoleMode        string
 	SkipEtcSync            bool
 	MaterializeDirFallback bool
 	EnableFSVerity         bool
 	RequireFSVerity        bool
-	BootTimeoutSeconds     int
 }
 
 // ApplyResult summarizes a completed Apply operation.
@@ -362,6 +363,7 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 			CopyKernelFrom: copyKernelFrom,
 			CopyInitrdFrom: copyInitrdFrom,
 			TimeoutSeconds: opts.BootTimeoutSeconds,
+			ConsoleMode:    opts.BootConsoleMode,
 			SetDefault:     true,
 		})
 		if err != nil {
@@ -488,7 +490,7 @@ func (m *Manager) Rollback(opts RollbackOptions) (*RollbackResult, error) {
 	}
 
 	if m.BootDir != "" {
-		if err := SetDefaultBootEntry(m.BootDir, target.ID, 3, "max"); err != nil {
+		if err := SetDefaultBootEntry(m.BootDir, target.ID, 0, ""); err != nil {
 			return nil, fmt.Errorf("updating systemd-boot default: %w", err)
 		}
 	}

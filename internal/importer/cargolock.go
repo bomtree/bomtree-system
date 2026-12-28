@@ -12,6 +12,7 @@ import (
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/fetch"
+	"github.com/bomtree/bomtree-system/internal/ref"
 	"github.com/bomtree/bomtree-system/internal/store"
 )
 
@@ -85,9 +86,10 @@ func ImportCargoLock(ctx context.Context, path string, opts CargoLockOptions) (*
 			byCrate[p.name] = make(map[string]VersionSpec)
 		}
 		byCrate[p.name][p.version] = VersionSpec{
-			Handler: "https_tarball",
-			URL:     crateURL,
-			Hash:    hashStr,
+			Handler:     "https_tarball",
+			URL:         crateURL,
+			Hash:        hashStr,
+			StripPrefix: fmt.Sprintf("%s-%s", p.name, p.version),
 		}
 	}
 
@@ -98,7 +100,7 @@ func ImportCargoLock(ctx context.Context, path string, opts CargoLockOptions) (*
 	sort.Strings(crates)
 
 	for _, crate := range crates {
-		dst := filepath.Join(opts.RepoDir, "sources", "cargo", crate+".bt")
+		dst := filepath.Join(opts.RepoDir, filepath.FromSlash(ref.CargoCrateFilePath(crate)))
 		added, preserved, err := MergeAndWriteSourceFile(dst, SourceFile{
 			HelperModule: "//lib/rust.bt",
 			HelperFunc:   "crate_versions",

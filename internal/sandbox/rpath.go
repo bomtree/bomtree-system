@@ -92,6 +92,27 @@ func dedupLibDirs(libDirs []string) []string {
 	return unique
 }
 
+// SelfLibDirHashPlaceholder is a 12-character sentinel matching the length of
+// RelocateSharedLibs's 12-hex-char content hash. Tildes are used because they
+// cannot appear in C/C++ symbol names or ELF symbol versioning, avoiding
+// .dynstr tail-merging collisions with symbol suffixes such as "_" or "__".
+// On Linux, GenerateWrappers reserves a DT_RUNPATH slot using
+// SelfLibDirPlaceholder(pkgName) so FinalizePlatformArtifacts can patch the
+// exact relocated libDir hash in place (or advance DT_RUNPATH past it when the
+// package produces no shared libraries).
+const SelfLibDirHashPlaceholder = "~~~~~~~~~~~~"
+
+// SelfLibDirPlaceholder returns the fixed-length placeholder path reserved in
+// DT_RUNPATH during Linux linking before RelocateSharedLibs computes the hash.
+func SelfLibDirPlaceholder(pkgName string) string {
+	return "/usr/lib/bomtree/" + store.SafeName(pkgName) + "-" + SelfLibDirHashPlaceholder
+}
+
+// IsSelfLibDirPlaceholder reports whether dir is a self-libDir DT_RUNPATH placeholder.
+func IsSelfLibDirPlaceholder(dir string) bool {
+	return strings.HasPrefix(dir, "/usr/lib/bomtree/") && strings.HasSuffix(dir, "-"+SelfLibDirHashPlaceholder)
+}
+
 type libRelocSpec struct {
 	isSharedLib     func(name string) bool
 	isLinkerSymlink func(name string, isSymlink bool, target string) bool

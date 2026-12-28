@@ -560,7 +560,8 @@ func cmdImage(ctx context.Context, args []string) error {
 	rootParam := fs.String("root-param", "LABEL=BOMTREE_ROOT", "kernel root= parameter")
 	extraKargs := fs.String("extra-kargs", "", "extra kernel cmdline args")
 	profile := fs.String("profile", "vm", "generation profile name")
-	bootTimeout := fs.Int("timeout", 3, "systemd-boot loader timeout in seconds")
+	bootTimeout := fs.Int("boot-timeout", 0, "systemd-boot menu timeout in seconds (0 preserves existing or defaults to 3)")
+	bootConsoleMode := fs.String("boot-console-mode", "", "systemd-boot console-mode (empty preserves existing or defaults to max)")
 	materializeDir := fs.Bool("materialize-dir", true, "materialize fallback .dir tree for non-EROFS boots")
 	asJSON := fs.Bool("json", false, "print result as JSON")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -791,6 +792,7 @@ func cmdImage(ctx context.Context, args []string) error {
 		ExtraKernelArgs:        *extraKargs,
 		MaterializeDirFallback: *materializeDir,
 		BootTimeoutSeconds:     *bootTimeout,
+		BootConsoleMode:        *bootConsoleMode,
 	})
 	if err != nil {
 		return err

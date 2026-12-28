@@ -660,4 +660,79 @@ gcc main.c -o "$OUT/out/usr/bin/wrap-app" -lwrap
 	}
 }
 
+func TestDiskBackedBuildAndTmpAndStdoutTail(t *testing.T) {
+	ctx := context.Background()
+	work := t.TempDir()
+	outDir := t.TempDir()
+	srcMain := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcMain, "seed.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
+	res, err := Run(ctx, Config{
+		WorkDir:      work,
+		AllowHostUsr: true,
+		SrcMainDir:   srcMain,
+		OutDir:       outDir,
+		Package:      "disk-check",
+		Version:      "1.0",
+		BuildCmd: `
+set -eu
+test "$(cat /build/seed.txt)" = "ok"
+root_fs="$(stat -f -c %T /)"
+out_fs="$(stat -f -c %T /out)"
+build_fs="$(stat -f -c %T /build)"
+tmp_fs="$(stat -f -c %T /tmp)"
+tmp_mode="$(stat -c %a /tmp)"
+echo "root=$root_fs out=$out_fs build=$build_fs tmp=$tmp_fs mode=$tmp_mode"
+test "$root_fs" = "tmpfs"
+test "$build_fs" = "$out_fs"
+test "$tmp_fs" = "$out_fs"
+test "$tmp_mode" = "1777"
+echo hi > /tmp/check.txt
+`,
+	})
+	if err != nil {
+		t.Fatalf("disk-backed mount test failed: %v\nstdout:\n%s\nstderr:\n%s", err, res.Stdout, res.Stderr)
+	}
+	for _, sub := range []string{"build", "tmp"} {
+		if _, statErr := os.Stat(filepath.Join(work, sub)); !os.IsNotExist(statErr) {
+			t.Fatalf("expected %s to be cleaned up after Run, got err=%v", sub, statErr)
+		}
+	}
+
+	// Verify failure error includes stdout tail even when stderr is empty.
+	_, err = Run(ctx, Config{
+		WorkDir:      t.TempDir(),
+		AllowHostUsr: true,
+		OutDir:       t.TempDir(),
+		Package:      "stdout-fail",
+		Version:      "1.0",
+		BuildCmd:     "echo first-line; echo final-boom; exit 7",
+	})
+	if err == nil {
+		t.Fatalf("expected failure for exit 7")
+	}
+	if !strings.Contains(err.Error(), "final-boom") {
+		t.Fatalf("expected error to include stdout tail, got:\n%v", err)
+	}
+}
+
+func TestTailLines(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 50; i++ {
+		lines = append(lines, "line-"+strings.Repeat("x", 10)+string(rune('a'+(i%26))))
+	}
+	got := tailLines(strings.Join(lines, "\n"), 5, 4096)
+	if n := len(strings.Split(got, "\n")); n != 5 {
+		t.Fatalf("got %d lines, want 5:\n%s", n, got)
+	}
+	if !strings.HasSuffix(got, lines[len(lines)-1]) {
+		t.Fatalf("tail missing last line: %q", got)
+	}
+	long := strings.Repeat("abcdefghij\n", 100)
+	gotBytes := tailLines(long, 100, 50)
+	if len(gotBytes) > 50 {
+		t.Fatalf("got %d bytes, want <= 50", len(gotBytes))
+	}
+}

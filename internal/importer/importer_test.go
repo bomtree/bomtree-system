@@ -184,6 +184,15 @@ checksum = "2222222222222222222222222222222222222222222222222222222222222222"
 		t.Fatalf("unexpected repeat report: %+v", rep2)
 	}
 
+	serdePath := filepath.Join(repoDir, "sources", "cargo", "s", "se", "serde.bt")
+	serdeContent, err := os.ReadFile(serdePath)
+	if err != nil {
+		t.Fatalf("expected sharded crate file at %s: %v", serdePath, err)
+	}
+	if !strings.Contains(string(serdeContent), `strip_prefix = "serde-1.0.210"`) {
+		t.Fatalf("expected strip_prefix in %s, got:\n%s", serdePath, string(serdeContent))
+	}
+
 	g := commitAndEval(t, repoDir, []string{
 		"r@v1#cargo/serde:1.0.210",
 		"r@v1#cargo/serde:1.0.215",

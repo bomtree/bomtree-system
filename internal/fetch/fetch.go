@@ -301,7 +301,7 @@ func fetchHTTPSTarball(ctx context.Context, st *store.Store, pkg, ver, license, 
 	}
 	defer os.RemoveAll(unpackDir)
 
-	if err := unpackArchive(ctx, tmpFile, u.Path, unpackDir, spec.StripPrefix); err != nil {
+	if err := unpackArchive(ctx, tmpFile, u.Path, unpackDir, spec.StripPrefix, spec.SkipUnsafeSymlinks); err != nil {
 		return nil, fmt.Errorf("source %s:%s: unpacking %s: %w", pkg, ver, spec.URL, err)
 	}
 
@@ -410,7 +410,7 @@ func exportGitTree(ctx context.Context, workDir, rawURL, rev string) (string, er
 	return treeDir, nil
 }
 
-func unpackArchive(ctx context.Context, archivePath, urlPath, dst, stripPrefix string) error {
+func unpackArchive(ctx context.Context, archivePath, urlPath, dst, stripPrefix string, skipUnsafeSymlinks bool) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return err
@@ -432,10 +432,10 @@ func unpackArchive(ctx context.Context, archivePath, urlPath, dst, stripPrefix s
 			return err
 		}
 		defer gz.Close()
-		return extractTar(gz, dst, stripPrefix)
+		return extractTarOpts(gz, dst, stripPrefix, skipUnsafeSymlinks)
 	case strings.HasSuffix(lower, ".tar.bz2") || strings.HasSuffix(lower, ".tbz2") ||
 		(n >= 3 && magic[0] == 'B' && magic[1] == 'Z' && magic[2] == 'h'):
-		return extractTar(bzip2.NewReader(f), dst, stripPrefix)
+		return extractTarOpts(bzip2.NewReader(f), dst, stripPrefix, skipUnsafeSymlinks)
 	case strings.HasSuffix(lower, ".tar.xz") || strings.HasSuffix(lower, ".txz") ||
 		(n >= 6 && bytes.Equal(magic[:6], []byte{0xfd, '7', 'z', 'X', 'Z', 0x00})):
 		cmd := exec.CommandContext(ctx, "xz", "-dc", archivePath)
@@ -448,7 +448,15 @@ func unpackArchive(ctx context.Context, archivePath, urlPath, dst, stripPrefix s
 		if err := cmd.Start(); err != nil {
 			return err
 		}
-		extractErr := extractTar(stdout, dst, stripPrefix)
+		extractErr := extractTarOpts(stdout, dst, stripPrefix, skipUnsafeSymlinks)
+		if extractErr != nil {
+			// Stop xz so it cannot block forever writing to a pipe nobody reads.
+			_ = cmd.Process.Kill()
+		} else {
+			// tar stops at its end-of-archive marker; drain any trailing bytes so
+			// xz can exit instead of blocking on a full pipe (Wait would deadlock).
+			_, _ = io.Copy(io.Discard, stdout)
+		}
 		waitErr := cmd.Wait()
 		if extractErr != nil {
 			return extractErr
@@ -463,7 +471,7 @@ func unpackArchive(ctx context.Context, archivePath, urlPath, dst, stripPrefix s
 		if err != nil {
 			return err
 		}
-		if err := extractTar(lzr, dst, stripPrefix); err != nil {
+		if err := extractTarOpts(lzr, dst, stripPrefix, skipUnsafeSymlinks); err != nil {
 			return err
 		}
 		// Drain remaining bytes so lzip verifies CRC-32, data size, and member size trailers.
@@ -472,11 +480,19 @@ func unpackArchive(ctx context.Context, archivePath, urlPath, dst, stripPrefix s
 		}
 		return nil
 	default:
-		return extractTar(f, dst, stripPrefix)
+		return extractTarOpts(f, dst, stripPrefix, skipUnsafeSymlinks)
 	}
 }
 
 func extractTar(r io.Reader, dst, stripPrefix string) error {
+	return extractTarOpts(r, dst, stripPrefix, false)
+}
+
+// extractTarOpts extracts a tar stream into dst. When skipUnsafeSymlinks is true,
+// symlinks with an absolute target or a target escaping the extraction root are
+// skipped with a warning instead of failing the whole extraction. All other unsafe
+// entries (path traversal, absolute or escaping hardlinks) remain hard errors.
+func extractTarOpts(r io.Reader, dst, stripPrefix string, skipUnsafeSymlinks bool) error {
 	tr := tar.NewReader(r)
 	cleanDst := filepath.Clean(dst)
 	prefix := strings.Trim(path.Clean(strings.TrimSpace(stripPrefix)), "/")
@@ -554,10 +570,18 @@ func extractTar(r io.Reader, dst, stripPrefix string) error {
 			}
 		case tar.TypeSymlink:
 			if path.IsAbs(hdr.Linkname) {
+				if skipUnsafeSymlinks {
+					fmt.Fprintf(os.Stderr, "warning: skipping unsafe absolute symlink %q -> %q\n", hdr.Name, hdr.Linkname)
+					continue
+				}
 				return fmt.Errorf("unsafe absolute symlink %q -> %q", hdr.Name, hdr.Linkname)
 			}
 			joined := path.Clean(path.Join(path.Dir(relName), hdr.Linkname))
 			if joined == ".." || strings.HasPrefix(joined, "../") {
+				if skipUnsafeSymlinks {
+					fmt.Fprintf(os.Stderr, "warning: skipping unsafe escaping symlink %q -> %q\n", hdr.Name, hdr.Linkname)
+					continue
+				}
 				return fmt.Errorf("unsafe escaping symlink %q -> %q", hdr.Name, hdr.Linkname)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {

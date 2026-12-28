@@ -1347,3 +1347,212 @@ func TestMatcherIgnoresDebianAndEPELDistroEntries(t *testing.T) {
 		t.Errorf("upstream entry must not be classified as distro package")
 	}
 }
+
+func TestMatcherEcosystemGuards(t *testing.T) {
+	pkgs := []eval.PackageSummary{
+		{Name: "cargo/diff", Version: "0.1.13", Kind: "source", PURL: "pkg:cargo/diff@0.1.13"},
+		{Name: "cargo/pcre2", Version: "0.2.11", Kind: "source", PURL: "pkg:cargo/pcre2@0.2.11"},
+		{Name: "cargo/tracing", Version: "0.1.41", Kind: "source", PURL: "pkg:cargo/tracing@0.1.41"},
+		{Name: "cargo/bytes", Version: "1.10.1", Kind: "source", PURL: "pkg:cargo/bytes@1.10.1"},
+		{Name: "cargo/smallvec", Version: "1.15.1", Kind: "source", PURL: "pkg:cargo/smallvec@1.15.1"},
+		{Name: "cargo/rustls", Version: "0.23.1", Kind: "source", PURL: "pkg:cargo/rustls@0.23.1"},
+		{Name: "go-mod/golang.org/x/text", Version: "0.28.0", Kind: "source", PURL: "pkg:golang/golang.org/x/text@v0.28.0"},
+	}
+	m := NewMatcher(pkgs)
+
+	cases := []struct {
+		name    string
+		rec     *Record
+		wantID  string
+		wantPkg string
+		wantHit bool
+	}{
+		{
+			name: "drupal diff does not match cargo/diff",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2024-13278", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:        "Drupal",
+							Product:       "Diff",
+							CollectionURL: "https://www.drupal.org/project/diff",
+							Repo:          "https://git.drupalcode.org/project/diff",
+							Versions:      []VersionEntry{{Version: "0.0.0", LessThan: "2.0.1", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2024-13278",
+			wantPkg: "cargo/diff",
+			wantHit: false,
+		},
+		{
+			name: "C PCRE2 does not match cargo/pcre2",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-103111", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:   "PCRE",
+							Product:  "PCRE2",
+							Versions: []VersionEntry{{Version: "0", LessThan: "10.49", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2026-103111",
+			wantPkg: "cargo/pcre2",
+			wantHit: false,
+		},
+		{
+			name: "crates.io collectionURL still matches cargo/pcre2",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-99999", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:        "PCRE",
+							Product:       "pcre2",
+							CollectionURL: "https://crates.io/crates/pcre2",
+							Versions:      []VersionEntry{{Version: "0", LessThan: "0.3.0", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2026-99999",
+			wantPkg: "cargo/pcre2",
+			wantHit: true,
+		},
+		{
+			name: "minimal-metadata tokio-rs/tracing still matches cargo/tracing",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2025-58160", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:   "tokio-rs",
+							Product:  "tracing",
+							Versions: []VersionEntry{{Version: "0", LessThan: "0.3.20", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2025-58160",
+			wantPkg: "cargo/tracing",
+			wantHit: true,
+		},
+		{
+			name: "minimal-metadata tokio-rs/bytes still matches cargo/bytes",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-25541", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:   "tokio-rs",
+							Product:  "bytes",
+							Versions: []VersionEntry{{Version: "1.2.1", LessThan: "1.11.1", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2026-25541",
+			wantPkg: "cargo/bytes",
+			wantHit: true,
+		},
+		{
+			name: "smallvec advisory still matches cargo/smallvec",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-158950", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:   "smallvec",
+							Product:  "smallvec",
+							Repo:     "https://github.com/smallvec/smallvec",
+							Versions: []VersionEntry{{Version: "1.15.0", LessThan: "1.16.7", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2026-158950",
+			wantPkg: "cargo/smallvec",
+			wantHit: true,
+		},
+		{
+			name: "minimal-metadata rustls advisory still matches cargo/rustls",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2024-32650", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:   "rustls",
+							Product:  "rustls",
+							Versions: []VersionEntry{{Version: "0.23.0", LessThan: "0.23.5", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2024-32650",
+			wantPkg: "cargo/rustls",
+			wantHit: true,
+		},
+		{
+			name: "go module with pkg.go.dev collectionURL still matches",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-56851", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:        "golang.org/x/text",
+							Product:       "golang.org/x/text/secure/precis",
+							PackageName:   "golang.org/x/text/secure/precis",
+							CollectionURL: "https://pkg.go.dev",
+							Versions:      []VersionEntry{{Version: "0", LessThan: "0.30.0", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2026-56851",
+			wantPkg: "go-mod/golang.org/x/text",
+			wantHit: true,
+		},
+		{
+			name: "pkg.go.dev collectionURL does not match cargo crate",
+			rec: &Record{
+				CVEMetadata: Metadata{CVEID: "CVE-2026-88888", State: "PUBLISHED"},
+				Containers: Containers{
+					CNA: CNAContainer{
+						Affected: []Affected{{
+							Vendor:        "example",
+							Product:       "bytes",
+							PackageName:   "bytes",
+							CollectionURL: "https://pkg.go.dev",
+							Versions:      []VersionEntry{{Version: "0", LessThan: "2.0.0", Status: "affected"}},
+						}},
+					},
+				},
+			},
+			wantID:  "CVE-2026-88888",
+			wantPkg: "cargo/bytes",
+			wantHit: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matches := m.MatchRecord(tc.rec)
+			found := false
+			for _, match := range matches {
+				if match.CVEID == tc.wantID && match.Package == tc.wantPkg {
+					found = true
+					break
+				}
+			}
+			if found != tc.wantHit {
+				t.Errorf("MatchRecord(%s) for %s: found=%v, want %v (matches=%+v)", tc.wantID, tc.wantPkg, found, tc.wantHit, matches)
+			}
+		})
+	}
+}
+

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,7 +67,9 @@ type Options struct {
 	RemoteCache      *cache.Client
 	TrustPolicy      *cache.TrustPolicy
 	PullSplits       []string            // optional root/runtime splits to verify/pull from cache (defaults to ["out"]; build deps always include "out" and "dev")
+	RuntimeOnly      bool                // if true and !AllowHostUsr, return immediately when all runtime-reachable nodes are cached
 	OnProgress       func(ProgressEvent) // optional callback invoked during BuildGraph
+	WarningWriter    io.Writer           // optional destination for non-fatal build warnings (defaults to os.Stderr)
 }
 
 // BuildStatus describes how a node was satisfied during BuildGraph.
@@ -111,6 +114,14 @@ func New(st *store.Store, opts Options) *Builder {
 	return &Builder{Store: st, Opts: opts}
 }
 
+func (b *Builder) warnf(format string, args ...any) {
+	w := b.Opts.WarningWriter
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, format, args...)
+}
+
 // BuildGraph fetches and builds all nodes in g in deterministic topological order,
 // applying hybrid input_hash cache lookups and content-addressed early cutoff.
 func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, error) {
@@ -132,6 +143,16 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 		rootSet[r] = true
 	}
 	reqSplits := computeRequiredSplits(g, b.Opts.PullSplits)
+
+	if b.Opts.RuntimeOnly && !b.Opts.AllowHostUsr {
+		runtimeSplits := b.Opts.PullSplits
+		if len(runtimeSplits) == 0 {
+			runtimeSplits = []string{"out"}
+		}
+		if fastRes, ok := b.tryResolveCachedRuntimeClosure(g, runtimeSplits); ok {
+			return fastRes, nil
+		}
+	}
 
 	binaryTotal := 0
 	for _, id := range order {
@@ -192,6 +213,98 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 		emit(PhaseDone, nr.Status, time.Since(nodeStart))
 	}
 	return res, nil
+}
+
+// tryResolveCachedRuntimeClosure checks whether every non-source node reachable from
+// g.Roots via RuntimeDeps already has a verified local realisation in b.Store. If so,
+// it returns a BuildResult containing only those runtime nodes with StatusCacheHit,
+// bypassing BuildDeps and SourceDeps completely.
+func (b *Builder) tryResolveCachedRuntimeClosure(g *eval.Graph, runtimeSplits []string) (*BuildResult, bool) {
+	visited := make(map[string]bool)
+	visiting := make(map[string]bool)
+	var order []string
+	var visit func(id string) bool
+	visit = func(id string) bool {
+		if visited[id] {
+			return true
+		}
+		if visiting[id] {
+			return false
+		}
+		n, ok := g.Nodes[id]
+		if !ok || n == nil || n.Kind == "source" {
+			return true
+		}
+		visiting[id] = true
+		deps := append([]string(nil), n.RuntimeDeps...)
+		sort.Strings(deps)
+		for _, depID := range deps {
+			if !visit(depID) {
+				return false
+			}
+		}
+		delete(visiting, id)
+		visited[id] = true
+		order = append(order, id)
+		return true
+	}
+
+	roots := append([]string(nil), g.Roots...)
+	sort.Strings(roots)
+	for _, r := range roots {
+		if !visit(r) {
+			return nil, false
+		}
+	}
+	if len(order) == 0 {
+		return nil, false
+	}
+
+	res := &BuildResult{
+		Nodes: make(map[string]*NodeResult, len(order)),
+		Order: order,
+	}
+	for i, id := range order {
+		node := g.Nodes[id]
+		if node.Kind == "source" {
+			continue
+		}
+		cached, err := b.Store.ReadRealisation(node.InputHash)
+		if err != nil {
+			return nil, false
+		}
+		libDir, ok := b.verifyRealisationOutputs(cached, runtimeSplits)
+		if !ok {
+			return nil, false
+		}
+		nr := &NodeResult{
+			NodeID:             node.ID,
+			Package:            node.Package,
+			Version:            node.Version,
+			Kind:               node.Kind,
+			InputHash:          node.InputHash,
+			EffectiveInputHash: cached.EffectiveInputHash,
+			Status:             StatusCacheHit,
+			LibDir:             libDir,
+			Outputs:            cached.Outputs,
+		}
+		res.Nodes[id] = nr
+		if b.Opts.OnProgress != nil {
+			b.Opts.OnProgress(ProgressEvent{
+				Index:       i + 1,
+				Total:       len(order),
+				BinaryIndex: i + 1,
+				BinaryTotal: len(order),
+				Phase:       PhaseDone,
+				NodeID:      node.ID,
+				Package:     node.Package,
+				Version:     node.Version,
+				Kind:        node.Kind,
+				Status:      StatusCacheHit,
+			})
+		}
+	}
+	return res, true
 }
 
 func (b *Builder) buildSourceNode(ctx context.Context, node *eval.Node) (*NodeResult, error) {
@@ -465,6 +578,8 @@ func (b *Builder) buildBinaryNode(
 					wrapperLibDirs[i] = d
 				}
 			}
+		} else if node.Package != "gcc" {
+			wrapperLibDirs = append([]string{sandbox.SelfLibDirPlaceholder(node.Package)}, libDirs...)
 		}
 		if err := sandbox.GenerateWrappers(filepath.Join(wrappersUsr, "lib", "bomtree-wrappers", "bin"), wrapperLibDirs, ""); err != nil {
 			return nil, fmt.Errorf("generating RPATH wrappers: %w", err)
@@ -506,6 +621,7 @@ func (b *Builder) buildBinaryNode(
 
 	// Stage /src/deps/<name>@<ver> for source_deps.
 	srcDepsMap := make(map[string]string, len(node.SourceDeps))
+	srcDepHashes := make(map[string]string, len(node.SourceDeps))
 	for _, depID := range node.SourceDeps {
 		depNode := g.Nodes[depID]
 		depRes := results[depID]
@@ -520,13 +636,16 @@ func (b *Builder) buildBinaryNode(
 			return nil, fmt.Errorf("materializing source_dep %s: %w", key, err)
 		}
 		srcDepsMap[key] = dst
+		if depNode.Source.Hash != "" {
+			srcDepHashes[key] = depNode.Source.Hash
+		}
 	}
 
 	// Build offline Go/Rust language bridges when go-mod/* or cargo/* source_deps exist.
 	bridgesDir := ""
 	mergedEnv := make(map[string]string, len(node.Env)+6)
 	bridgeCandidate := filepath.Join(stageDir, "bridges")
-	bridgeEnv, hasBridges, err := PrepareLanguageBridges(bridgeCandidate, srcDepsMap)
+	bridgeEnv, hasBridges, err := PrepareLanguageBridges(bridgeCandidate, srcDepsMap, srcDepHashes)
 	if err != nil {
 		return nil, fmt.Errorf("preparing language bridges: %w", err)
 	}
@@ -602,6 +721,16 @@ func (b *Builder) buildBinaryNode(
 	}
 	if err := sandbox.FinalizePlatformArtifacts(filepath.Join(outRoot, "out"), node.Package, node.Version, finalizeLibDirs); err != nil {
 		return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
+	}
+	if (node.TargetOS == "" || node.TargetOS == "linux") && node.Package != "glibc" && node.Package != "gcc" {
+		issues, auditErr := sandbox.AuditELFRPATH(filepath.Join(outRoot, "out"), usrStage, extraUsr)
+		if auditErr != nil {
+			b.warnf("warning: %s:%s: DT_RUNPATH audit failed: %v\n", node.Package, node.Version, auditErr)
+		}
+		for _, issue := range issues {
+			b.warnf("warning: %s:%s: %s needs %s (from %s), missing from DT_RUNPATH — may fail under multi-version coexistence\n",
+				node.Package, node.Version, issue.BinaryPath, issue.Needed, strings.Join(issue.ProviderDirs, ", "))
+		}
 	}
 
 	if emit != nil && strings.TrimSpace(node.TestCmd) != "" && !b.Opts.SkipTests &&
@@ -774,6 +903,9 @@ func (b *Builder) runPostBuildTest(
 			return fmt.Errorf("post-build test: staging built output for %s:%s: %w", node.Package, node.Version, err)
 		}
 	}
+	if err := synthesizeBomtreeLibSymlinks(testUsr); err != nil {
+		return fmt.Errorf("post-build test: synthesizing /usr/lib symlinks: %w", err)
+	}
 
 	res, err := sandbox.Run(ctx, sandbox.Config{
 		WorkDir:        filepath.Join(stageDir, "test_work"),
@@ -794,6 +926,88 @@ func (b *Builder) runPostBuildTest(
 			return fmt.Errorf("post-build test failed: %w\n%s", err, strings.TrimSpace(res.Stdout))
 		}
 		return fmt.Errorf("post-build test failed: %w", err)
+	}
+	return nil
+}
+
+// synthesizeBomtreeLibSymlinks mirrors composefs.MergeManifests by creating
+// lib/<soname> -> bomtree/<pkg>-<hash>/<soname> symlinks in usrDir for every
+// unconflicted shared library so post-build test_cmd matches bomtree shell/run.
+func synthesizeBomtreeLibSymlinks(usrDir string) error {
+	libDir := filepath.Join(usrDir, "lib")
+	bomtreeDir := filepath.Join(libDir, "bomtree")
+	info, err := os.Lstat(bomtreeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing non-directory or symlinked %s", bomtreeDir)
+	}
+
+	pkgDirs, err := os.ReadDir(bomtreeDir)
+	if err != nil {
+		return err
+	}
+
+	candidates := make(map[string][]string)
+	for _, pd := range pkgDirs {
+		pkgPath := filepath.Join(bomtreeDir, pd.Name())
+		pinfo, err := os.Lstat(pkgPath)
+		if err != nil || pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(pkgPath)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasSuffix(name, ".so") && !strings.Contains(name, ".so.") {
+				continue
+			}
+			efull := filepath.Join(pkgPath, name)
+			einfo, err := os.Lstat(efull)
+			if err != nil {
+				continue
+			}
+			if !einfo.Mode().IsRegular() && einfo.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+			target := "bomtree/" + pd.Name() + "/" + name
+			candidates[name] = append(candidates[name], target)
+		}
+	}
+
+	sonames := make([]string, 0, len(candidates))
+	for s := range candidates {
+		sonames = append(sonames, s)
+	}
+	sort.Strings(sonames)
+
+	for _, soname := range sonames {
+		seen := make(map[string]bool)
+		var unique []string
+		for _, tgt := range candidates[soname] {
+			if !seen[tgt] {
+				seen[tgt] = true
+				unique = append(unique, tgt)
+			}
+		}
+		if len(unique) != 1 {
+			continue
+		}
+		dst := filepath.Join(libDir, soname)
+		if _, err := os.Lstat(dst); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Symlink(unique[0], dst); err != nil {
+			return err
+		}
 	}
 	return nil
 }

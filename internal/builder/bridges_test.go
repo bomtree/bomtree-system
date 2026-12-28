@@ -23,10 +23,19 @@ func TestCargoBridgeLayout(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(srcDir, "src"), 0o755)
 	_ = os.WriteFile(filepath.Join(srcDir, "Cargo.toml"), []byte("[package]\nname = \"demo\"\nversion = \"1.0.0\"\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(srcDir, "src", "lib.rs"), []byte("pub fn answer() -> u32 { 42 }\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(srcDir, "build.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755)
+	_ = os.WriteFile(filepath.Join(srcDir, ".cargo-checksum.json"), []byte("{\"files\":{}}\n"), 0o644)
 
+	noHashDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(noHashDir, "Cargo.toml"), []byte("[package]\nname = \"nohash\"\nversion = \"0.1.0\"\n"), 0o644)
+
+	wantPkgHash := strings.Repeat("a", 64)
 	bridgesDir := t.TempDir()
 	env, has, err := PrepareLanguageBridges(bridgesDir, map[string]string{
-		"cargo/demo@1.0.0": srcDir,
+		"cargo/demo@1.0.0":   srcDir,
+		"cargo/nohash@0.1.0": noHashDir,
+	}, map[string]string{
+		"cargo/demo@1.0.0": "sha256:" + strings.ToUpper(wantPkgHash),
 	})
 	if err != nil {
 		t.Fatalf("PrepareLanguageBridges: %v", err)
@@ -43,13 +52,44 @@ func TestCargoBridgeLayout(t *testing.T) {
 		t.Fatalf("missing .cargo-checksum.json: %v", err)
 	}
 	var chk struct {
-		Files map[string]string `json:"files"`
+		Files   map[string]string `json:"files"`
+		Package *string           `json:"package"`
 	}
 	if err := json.Unmarshal(chkBytes, &chk); err != nil {
 		t.Fatal(err)
 	}
 	if chk.Files["Cargo.toml"] == "" || chk.Files["src/lib.rs"] == "" {
 		t.Fatalf("expected file checksums, got %+v", chk.Files)
+	}
+	if _, exists := chk.Files[".cargo-checksum.json"]; exists {
+		t.Fatalf("expected .cargo-checksum.json not to be listed in files map: %+v", chk.Files)
+	}
+	if chk.Package == nil || *chk.Package != wantPkgHash {
+		t.Fatalf("expected package checksum %q, got %v", wantPkgHash, chk.Package)
+	}
+	info, err := os.Stat(filepath.Join(bridgesDir, "cargo-vendor", "demo-1.0.0", "build.sh"))
+	if err != nil {
+		t.Fatalf("stat build.sh: %v", err)
+	}
+	if info.Mode().Perm()&0o100 == 0 {
+		t.Fatalf("expected executable bit preserved on build.sh, got mode %o", info.Mode().Perm())
+	}
+
+	noHashChkBytes, err := os.ReadFile(filepath.Join(bridgesDir, "cargo-vendor", "nohash-0.1.0", ".cargo-checksum.json"))
+	if err != nil {
+		t.Fatalf("missing nohash .cargo-checksum.json: %v", err)
+	}
+	if !strings.Contains(string(noHashChkBytes), `"package":null`) {
+		t.Fatalf("expected explicit \"package\":null when hash absent, got %s", string(noHashChkBytes))
+	}
+	var noHashChk struct {
+		Package *string `json:"package"`
+	}
+	if err := json.Unmarshal(noHashChkBytes, &noHashChk); err != nil {
+		t.Fatal(err)
+	}
+	if noHashChk.Package != nil {
+		t.Fatalf("expected nil package checksum when hash absent, got %q", *noHashChk.Package)
 	}
 }
 
@@ -193,7 +233,7 @@ func TestGoBridgePrebuiltModuleZip(t *testing.T) {
 	bridgesDir := t.TempDir()
 	env, has, err := PrepareLanguageBridges(bridgesDir, map[string]string{
 		"go-mod/example.com/MyMod@1.2.3": srcDir,
-	})
+	}, nil)
 	if err != nil {
 		t.Fatalf("PrepareLanguageBridges: %v", err)
 	}
@@ -225,6 +265,94 @@ func TestGoBridgePrebuiltModuleZip(t *testing.T) {
 	listBytes, err := os.ReadFile(filepath.Join(vDir, "list"))
 	if err != nil || strings.TrimSpace(string(listBytes)) != "v1.2.3" {
 		t.Fatalf("unexpected list file: %q err=%v", string(listBytes), err)
+	}
+}
+
+func TestOfflineCargoBridgeBuildWithLockfile(t *testing.T) {
+	cargoBin, err := exec.LookPath("cargo")
+	if err != nil {
+		t.Skip("cargo not installed on host")
+	}
+
+	depDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(depDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "Cargo.toml"), []byte("[package]\nname = \"demo\"\nversion = \"1.0.0\"\nedition = \"2021\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "src", "lib.rs"), []byte("pub fn answer() -> u32 { 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wantPkgHash := strings.Repeat("a", 64)
+	bridgesDir := t.TempDir()
+	if _, has, err := PrepareLanguageBridges(bridgesDir, map[string]string{
+		"cargo/demo@1.0.0": depDir,
+	}, map[string]string{
+		"cargo/demo@1.0.0": "sha256:" + wantPkgHash,
+	}); err != nil {
+		t.Fatalf("PrepareLanguageBridges: %v", err)
+	} else if !has {
+		t.Fatalf("expected hasBridges=true")
+	}
+
+	vendorRoot := filepath.Join(bridgesDir, "cargo-vendor")
+	cargoHome := filepath.Join(bridgesDir, "cargo-home")
+	cfgPath := filepath.Join(cargoHome, "config.toml")
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	rewritten := strings.ReplaceAll(string(cfgBytes), "/src/bridges/cargo-vendor", vendorRoot)
+	if err := os.WriteFile(cfgPath, []byte(rewritten), 0o644); err != nil {
+		t.Fatalf("rewrite config.toml: %v", err)
+	}
+	if err := os.Chmod(cargoHome, 0o555); err != nil {
+		t.Fatalf("chmod cargo-home read-only: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(cargoHome, 0o755)
+	})
+
+	appDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(appDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "Cargo.toml"), []byte("[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndemo = \"1.0.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "src", "main.rs"), []byte("fn main() { println!(\"{}\", demo::answer()); }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cargoLock := `version = 3
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "demo",
+]
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "` + wantPkgHash + `"
+`
+	if err := os.WriteFile(filepath.Join(appDir, "Cargo.lock"), []byte(cargoLock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(cargoBin, "build", "--locked", "--offline")
+	cmd.Dir = appDir
+	cmd.Env = append(os.Environ(),
+		"CARGO_HOME="+cargoHome,
+		"CARGO_NET_OFFLINE=true",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cargo build --locked --offline failed: %v\n%s", err, string(out))
 	}
 }
 

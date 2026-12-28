@@ -20,8 +20,12 @@ import (
 //   - Go modules ("go-mod/<module>@<ver>") -> file:///src/bridges/goproxy (bomtree-go-proxy)
 //   - Rust crates ("cargo/<crate>@<ver>")  -> /src/bridges/cargo-vendor + cargo-home/config.toml (bomtree-cargo-vendor)
 //
+// srcHashes optionally maps "<name>@<ver>" to the source archive hash string
+// (e.g. "sha256:<hex>") so Cargo vendored crates include the matching "package"
+// checksum required by Cargo.lock verification.
+//
 // Returns extra environment variables to merge underneath the package's explicit env.
-func PrepareLanguageBridges(bridgesDir string, srcDeps map[string]string) (extraEnv map[string]string, hasBridges bool, err error) {
+func PrepareLanguageBridges(bridgesDir string, srcDeps map[string]string, srcHashes map[string]string) (extraEnv map[string]string, hasBridges bool, err error) {
 	extraEnv = make(map[string]string)
 	var goKeys, cargoKeys []string
 	for k := range srcDeps {
@@ -69,7 +73,8 @@ func PrepareLanguageBridges(bridgesDir string, srcDeps map[string]string) (extra
 			if !ok {
 				continue
 			}
-			if err := addCrateToVendor(vendorRoot, crate, ver, srcDeps[k]); err != nil {
+			pkgChecksum := extractSHA256Hex(srcHashes[k])
+			if err := addCrateToVendor(vendorRoot, crate, ver, srcDeps[k], pkgChecksum); err != nil {
 				return nil, false, fmt.Errorf("cargo bridge for %s: %w", k, err)
 			}
 		}
@@ -317,7 +322,21 @@ func readGoModFromZip(zipPath, modPath, ver string) ([]byte, error) {
 	return []byte(fmt.Sprintf("module %s\n", modPath)), nil
 }
 
-func addCrateToVendor(vendorRoot, crateName, ver, srcDir string) error {
+func extractSHA256Hex(h string) string {
+	s := strings.ToLower(strings.TrimSpace(h))
+	if strings.HasPrefix(s, "sha256:") {
+		s = strings.TrimSpace(strings.TrimPrefix(s, "sha256:"))
+	}
+	if len(s) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func addCrateToVendor(vendorRoot, crateName, ver, srcDir, pkgChecksum string) error {
 	dstDir := filepath.Join(vendorRoot, fmt.Sprintf("%s-%s", crateName, ver))
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
 		return err
@@ -331,7 +350,7 @@ func addCrateToVendor(vendorRoot, crateName, ver, srcDir string) error {
 		if err != nil {
 			return err
 		}
-		if rel == "." {
+		if rel == "." || rel == ".cargo-checksum.json" {
 			return nil
 		}
 		target := filepath.Join(dstDir, rel)
@@ -345,7 +364,11 @@ func addCrateToVendor(vendorRoot, crateName, ver, srcDir string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(target, data, 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		if info, infoErr := d.Info(); infoErr == nil {
+			mode = info.Mode().Perm() | 0o400
+		}
+		if err := os.WriteFile(target, data, mode); err != nil {
 			return err
 		}
 		sum := sha256.Sum256(data)
@@ -355,9 +378,17 @@ func addCrateToVendor(vendorRoot, crateName, ver, srcDir string) error {
 	if err != nil {
 		return err
 	}
+	var pkgPtr *string
+	if pkgChecksum != "" {
+		pkgPtr = &pkgChecksum
+	}
 	checksumBytes, err := json.Marshal(struct {
-		Files map[string]string `json:"files"`
-	}{Files: fileHashes})
+		Files   map[string]string `json:"files"`
+		Package *string           `json:"package"`
+	}{
+		Files:   fileHashes,
+		Package: pkgPtr,
+	})
 	if err != nil {
 		return err
 	}
