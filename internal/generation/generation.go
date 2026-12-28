@@ -90,6 +90,8 @@ type ApplyOptions struct {
 	InitrdPath             string
 	RootParam              string
 	ExtraKernelArgs        string
+	BootTimeoutSeconds     int
+	BootConsoleMode        string
 	SkipEtcSync            bool
 	MaterializeDirFallback bool
 	EnableFSVerity         bool
@@ -345,6 +347,8 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 			ExtraArgs:      opts.ExtraKernelArgs,
 			CopyKernelFrom: opts.KernelPath,
 			CopyInitrdFrom: opts.InitrdPath,
+			TimeoutSeconds: opts.BootTimeoutSeconds,
+			ConsoleMode:    opts.BootConsoleMode,
 			SetDefault:     true,
 		})
 		if err != nil {
@@ -436,10 +440,14 @@ func (m *Manager) Rollback(opts RollbackOptions) (*RollbackResult, error) {
 		return nil, err
 	}
 
-	// Verify target .cfs image exists.
+	// Verify target .cfs image exists (falling back to Store.Root/env/<hash>.cfs if
+	// generation.json recorded a build-host staging path).
+	storeCFS := filepath.Join(m.Store.Root, "env", store.TrimHashPrefix(target.ClosureHash)+".cfs")
 	cfsPath := target.CFSPath
 	if cfsPath == "" {
-		cfsPath = filepath.Join(m.Store.Root, "env", store.TrimHashPrefix(target.ClosureHash)+".cfs")
+		cfsPath = storeCFS
+	} else if _, err := os.Stat(cfsPath); err != nil {
+		cfsPath = storeCFS
 	}
 	if _, err := os.Stat(cfsPath); err != nil {
 		return nil, fmt.Errorf("target generation %d .cfs missing at %s: %w", targetID, cfsPath, err)
@@ -469,7 +477,7 @@ func (m *Manager) Rollback(opts RollbackOptions) (*RollbackResult, error) {
 	}
 
 	if m.BootDir != "" {
-		if err := SetDefaultBootEntry(m.BootDir, target.ID, 3, "max"); err != nil {
+		if err := SetDefaultBootEntry(m.BootDir, target.ID, 0, ""); err != nil {
 			return nil, fmt.Errorf("updating systemd-boot default: %w", err)
 		}
 	}

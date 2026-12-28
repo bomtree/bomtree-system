@@ -75,6 +75,14 @@ func TestWriteReadAndWhy(t *testing.T) {
 	if len(edgesBuild) != 1 || edgesBuild[0].FromPackage != "caddy" || edgesBuild[0].Kind != "build" {
 		t.Fatalf("unexpected Why edges for go: %+v", edgesBuild)
 	}
+	edgesPrefixed := Why(got, "bomtree#go")
+	if len(edgesPrefixed) != 1 || edgesPrefixed[0].FromPackage != "caddy" || edgesPrefixed[0].Kind != "build" {
+		t.Fatalf("unexpected Why edges for bomtree#go: %+v", edgesPrefixed)
+	}
+	edgesPrefixedVer := Why(got, "bomtree#go-mod/golang.org/x/crypto:0.28.0")
+	if len(edgesPrefixedVer) != 1 || edgesPrefixedVer[0].FromPackage != "caddy" || edgesPrefixedVer[0].Kind != "source" {
+		t.Fatalf("unexpected Why edges for bomtree#crypto:0.28.0: %+v", edgesPrefixedVer)
+	}
 	if miss := Why(got, "go-mod/golang.org/x/crypto:9.9.9"); len(miss) != 0 {
 		t.Fatalf("expected no edges for missing version, got %+v", miss)
 	}

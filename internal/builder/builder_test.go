@@ -822,3 +822,106 @@ PATH=/usr/bin:/bin /usr/bin/gcc -Wl,--build-id=none -o "$OUT/out/usr/bin/coexapp
 		}
 	}
 }
+
+func TestRuntimeOnlySkipsUncachedBuildDeps(t *testing.T) {
+	st := store.New(t.TempDir())
+	if err := st.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+
+	writeCached := func(pkg, ver, relPath, content, inputHash string) {
+		t.Helper()
+		dir := t.TempDir()
+		p := filepath.Join(dir, filepath.FromSlash(relPath))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		entries, outHash, err := st.IngestDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "binary",
+			Package:       pkg,
+			Version:       ver,
+			Output:        "out",
+			TargetOS:      "linux",
+			TargetArch:    "x86_64",
+			Entries:       entries,
+			OutputHash:    outHash,
+		}
+		if _, err := st.WritePkgManifest(m); err != nil {
+			t.Fatal(err)
+		}
+		outputs := map[string]string{"out": outHash}
+		if pkg == "libfoo" {
+			outputs["dev"] = "sha256:" + strings.Repeat("d", 64)
+		}
+		r := &store.Realisation{
+			FormatVersion: store.FormatVersion,
+			InputHash:     inputHash,
+			Package:       pkg,
+			Version:       ver,
+			TargetOS:      "linux",
+			TargetArch:    "x86_64",
+			Outputs:       outputs,
+		}
+		if err := st.WriteRealisation(inputHash, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	libHash := "sha256:" + strings.Repeat("1", 64)
+	appHash := "sha256:" + strings.Repeat("2", 64)
+	writeCached("libfoo", "1.0", "usr/lib/libfoo.so", "lib", libHash)
+	writeCached("app", "1.0", "usr/bin/app", "bin", appHash)
+
+	g := &eval.Graph{
+		Roots: []string{"app"},
+		Nodes: map[string]*eval.Node{
+			"compiler": {
+				ID:        "compiler",
+				Kind:      "binary",
+				Package:   "compiler",
+				Version:   "9.9",
+				InputHash: "sha256:" + strings.Repeat("9", 64),
+				Source:    eval.SourceSpec{Handler: "https_tarball", URL: "http://127.0.0.1:1/missing.tar.gz", Hash: "sha256:" + strings.Repeat("0", 64)},
+			},
+			"libfoo": {
+				ID:        "libfoo",
+				Kind:      "binary",
+				Package:   "libfoo",
+				Version:   "1.0",
+				InputHash: libHash,
+			},
+			"app": {
+				ID:          "app",
+				Kind:        "binary",
+				Package:     "app",
+				Version:     "1.0",
+				BuildDeps:   []string{"compiler", "libfoo"},
+				RuntimeDeps: []string{"libfoo"},
+				InputHash:   appHash,
+			},
+		},
+	}
+
+	b := New(st, Options{RuntimeOnly: true})
+	res, err := b.BuildGraph(context.Background(), g)
+	if err != nil {
+		t.Fatalf("expected RuntimeOnly cached closure to succeed without compiler, got: %v", err)
+	}
+	if _, touched := res.Nodes["compiler"]; touched {
+		t.Fatalf("expected compiler BuildDep to be skipped")
+	}
+	for _, id := range []string{"libfoo", "app"} {
+		nr, ok := res.Nodes[id]
+		if !ok || nr.Status != StatusCacheHit {
+			t.Fatalf("expected %s to be StatusCacheHit, got %+v", id, nr)
+		}
+	}
+}

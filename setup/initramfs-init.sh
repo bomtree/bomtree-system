@@ -165,6 +165,7 @@ if [ "$USR_MOUNTED" -eq 0 ]; then
 fi
 
 echo "[bomtree-initrd] /usr mounted read-only via $(cat /run/bomtree/boot-mode)"
+mount --move /dev /sysroot/dev 2>/dev/null || true
 mount --move /run /sysroot/run 2>/dev/null || true
 umount /proc 2>/dev/null || true
 umount /sys 2>/dev/null || true

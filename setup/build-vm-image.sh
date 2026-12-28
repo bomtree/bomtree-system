@@ -4,7 +4,10 @@ set -euo pipefail
 # Build a bootable Bomtree Linux VM disk image completely unprivileged (no sudo/loop mounts).
 #
 # Usage:
-#   ./setup/build-vm-image.sh [--out DIR] [--kernel PATH] [--size-mb N] [--bomtree-bin PATH]
+#   ./setup/build-vm-image.sh [--arch x86_64|aarch64] [--out DIR] [--kernel PATH]
+#                             [--size-mb N] [--bomtree-bin PATH] [--bomtreed-bin PATH]
+#                             [--busybox-bin PATH] [--systemd-boot-efi PATH]
+#                             [--boot-timeout N] [--extra-kargs STR]
 #
 # Outputs in --out (default ./dist/vm):
 #   bomtree-vm.img   GPT disk image (64 MiB FAT32 ESP + ext4 BOMTREE_ROOT)
@@ -14,28 +17,66 @@ set -euo pipefail
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
 
+normalize_arch() {
+    case "$1" in
+        x86_64|amd64) echo "x86_64" ;;
+        aarch64|arm64) echo "aarch64" ;;
+        *) echo "ERROR: unsupported architecture '$1' (expected x86_64 or aarch64)" >&2; exit 2 ;;
+    esac
+}
+
+arch_to_goarch() {
+    case "$1" in
+        x86_64) echo "amd64" ;;
+        aarch64) echo "arm64" ;;
+    esac
+}
+
+HOST_ARCH="$(normalize_arch "$(uname -m)")"
+TARGET_ARCH="$HOST_ARCH"
 OUT_DIR="${REPO_ROOT}/dist/vm"
 KERNEL_PATH=""
 SIZE_MB=256
 BOMTREE_BIN=""
+BOMTREED_BIN=""
 BUSYBOX_BIN=""
+SDBOOT_EFI=""
+BOOT_TIMEOUT=3
 EXTRA_KARGS=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --arch) TARGET_ARCH="$(normalize_arch "$2")"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         --kernel) KERNEL_PATH="$2"; shift 2 ;;
         --size-mb) SIZE_MB="$2"; shift 2 ;;
         --bomtree-bin) BOMTREE_BIN="$2"; shift 2 ;;
+        --bomtreed-bin) BOMTREED_BIN="$2"; shift 2 ;;
         --busybox-bin) BUSYBOX_BIN="$2"; shift 2 ;;
+        --systemd-boot-efi) SDBOOT_EFI="$2"; shift 2 ;;
+        --boot-timeout) BOOT_TIMEOUT="$2"; shift 2 ;;
         --extra-kargs) EXTRA_KARGS="$2"; shift 2 ;;
         -h|--help)
-            sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
     esac
 done
+
+TARGET_GOARCH="$(arch_to_goarch "$TARGET_ARCH")"
+if [ "$TARGET_ARCH" = "aarch64" ]; then
+    EFI_DST_NAME="BOOTAA64.EFI"
+    DEFAULT_SDBOOT_EFI="/usr/lib/systemd/boot/efi/systemd-bootaa64.efi"
+    CONSOLE_KARGS="console=tty0 console=ttyAMA0,115200"
+else
+    EFI_DST_NAME="BOOTX64.EFI"
+    DEFAULT_SDBOOT_EFI="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
+    CONSOLE_KARGS="console=tty0 console=ttyS0,115200"
+fi
+if [ -z "$SDBOOT_EFI" ]; then
+    SDBOOT_EFI="$DEFAULT_SDBOOT_EFI"
+fi
 
 # Prefer /usr/sbin/mkfs.ext4 to avoid Android SDK's mke2fs on PATH.
 MKFS_EXT4=""
@@ -58,6 +99,10 @@ for tool in mkfs.vfat sfdisk mmd mcopy cpio gzip; do
 done
 
 if [ -z "$BUSYBOX_BIN" ]; then
+    if [ "$TARGET_ARCH" != "$HOST_ARCH" ]; then
+        echo "ERROR: cross-building for ${TARGET_ARCH} on ${HOST_ARCH} requires --busybox-bin /path/to/${TARGET_ARCH}-busybox" >&2
+        exit 1
+    fi
     BUSYBOX_BIN="$(command -v busybox 2>/dev/null || true)"
 fi
 if [ -z "$BUSYBOX_BIN" ] || [ ! -x "$BUSYBOX_BIN" ]; then
@@ -65,8 +110,8 @@ if [ -z "$BUSYBOX_BIN" ] || [ ! -x "$BUSYBOX_BIN" ]; then
     exit 1
 fi
 
-# Auto-detect readable kernel in /boot if not specified.
-if [ -z "$KERNEL_PATH" ]; then
+# Auto-detect readable kernel in /boot if not specified (native builds only).
+if [ -z "$KERNEL_PATH" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
     for k in /boot/vmlinuz-*; do
         if [ -f "$k" ] && [ -r "$k" ]; then
             KERNEL_PATH="$k"
@@ -79,18 +124,38 @@ if [ -z "$KERNEL_PATH" ] || [ ! -r "$KERNEL_PATH" ]; then
     exit 1
 fi
 KVER="$(basename "$KERNEL_PATH" | sed 's/^vmlinuz-//')"
-echo "[build-vm] Using kernel: ${KERNEL_PATH} (version=${KVER})"
+echo "[build-vm] Arch: ${TARGET_ARCH} (host=${HOST_ARCH}) | Kernel: ${KERNEL_PATH} (version=${KVER})"
 
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(CDPATH= cd -- "$OUT_DIR" && pwd)"
 WORK="$(mktemp -d -t bomtree-vm-build-XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
 
-# 1. Build static bomtree CLI binary if not provided.
-if [ -z "$BOMTREE_BIN" ]; then
-    BOMTREE_BIN="${WORK}/bomtree"
-    echo "[build-vm] Building static bomtree binary..."
-    (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$BOMTREE_BIN" ./cmd/bomtree)
+# 1. Build host-native bomtree (for `image stage`) and static target bomtree/bomtreed.
+HOST_BOMTREE_BIN="${WORK}/bomtree-host"
+if [ -n "$BOMTREE_BIN" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
+    HOST_BOMTREE_BIN="$BOMTREE_BIN"
+    TARGET_BOMTREE_BIN="$BOMTREE_BIN"
+else
+    echo "[build-vm] Building host-native bomtree binary..."
+    (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$HOST_BOMTREE_BIN" ./cmd/bomtree)
+    if [ -n "$BOMTREE_BIN" ]; then
+        TARGET_BOMTREE_BIN="$BOMTREE_BIN"
+    elif [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
+        TARGET_BOMTREE_BIN="$HOST_BOMTREE_BIN"
+    else
+        TARGET_BOMTREE_BIN="${WORK}/bomtree-${TARGET_ARCH}"
+        echo "[build-vm] Cross-building static bomtree (${TARGET_GOARCH})..."
+        (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_GOARCH" go build -trimpath -o "$TARGET_BOMTREE_BIN" ./cmd/bomtree)
+    fi
+fi
+
+if [ -n "$BOMTREED_BIN" ]; then
+    TARGET_BOMTREED_BIN="$BOMTREED_BIN"
+else
+    TARGET_BOMTREED_BIN="${WORK}/bomtreed-${TARGET_ARCH}"
+    echo "[build-vm] Building static bomtreed (${TARGET_GOARCH})..."
+    (cd "$REPO_ROOT" && CGO_ENABLED=0 GOOS=linux GOARCH="$TARGET_GOARCH" go build -trimpath -o "$TARGET_BOMTREED_BIN" ./cmd/bomtreed)
 fi
 
 APPLETS=(
@@ -99,7 +164,8 @@ APPLETS=(
     uname hostname findfs losetup insmod modprobe sleep sync
     df free ps ip vi id chmod readlink dirname basename cut tr
     wc sort uniq dmesg clear env echo test "[" true false seq
-    setsid which xargs
+    setsid which xargs tar gzip gunzip less stat sha256sum
+    date pwd whoami kill pgrep tee diff printf expr
 )
 
 # 2. Stage /usr payload (including /usr/share/factory/etc defaults).
@@ -111,8 +177,11 @@ mkdir -p \
     "${USR_SRC}/usr/lib64" \
     "${USR_SRC}/usr/share/factory/etc/bomtree"
 
-cp "$BOMTREE_BIN" "${USR_SRC}/usr/bin/bomtree"
+cp "$TARGET_BOMTREE_BIN" "${USR_SRC}/usr/bin/bomtree"
 chmod 0755 "${USR_SRC}/usr/bin/bomtree"
+
+cp "$TARGET_BOMTREED_BIN" "${USR_SRC}/usr/bin/bomtreed"
+chmod 0755 "${USR_SRC}/usr/bin/bomtreed"
 
 cp "$BUSYBOX_BIN" "${USR_SRC}/usr/bin/busybox"
 chmod 0755 "${USR_SRC}/usr/bin/busybox"
@@ -122,19 +191,20 @@ done
 
 cp "${SCRIPT_DIR}/vm-init.sh" "${USR_SRC}/usr/sbin/init"
 chmod 0755 "${USR_SRC}/usr/sbin/init"
+ln -sf init "${USR_SRC}/usr/sbin/bomtree-smoke"
 
 cat > "${USR_SRC}/usr/share/factory/etc/os-release" <<'EOF'
 NAME="Bomtree Linux"
 PRETTY_NAME="Bomtree Linux 0.1.0 (VM)"
 ID=bomtree
 VERSION_ID="0.1.0"
-HOME_URL="https://github.com/bomtree"
+HOME_URL="https://bomtree.org"
 EOF
 
 echo "bomtree-vm" > "${USR_SRC}/usr/share/factory/etc/hostname"
 cat > "${USR_SRC}/usr/share/factory/etc/fstab" <<'EOF'
 LABEL=BOMTREE_ROOT  /      ext4  defaults,rw  0  1
-LABEL=BOMTREE_ESP   /boot  vfat  defaults,ro  0  2
+LABEL=BOMTREE_ESP   /boot  vfat  defaults,rw  0  2
 EOF
 cat > "${USR_SRC}/usr/share/factory/etc/profile" <<'EOF'
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin
@@ -193,7 +263,7 @@ ln -s usr/sbin "${ROOTFS}/sbin"
 ln -s usr/lib "${ROOTFS}/lib"
 ln -s usr/lib64 "${ROOTFS}/lib64"
 
-# 4. Build initramfs with static busybox + initramfs-init.sh + decompressed virtio/ext4/erofs/overlay modules.
+# 4. Build initramfs with static busybox + initramfs-init.sh + optional modules.
 echo "[build-vm] Building initramfs..."
 INITRD_ROOT="${WORK}/initrd-root"
 mkdir -p "${INITRD_ROOT}/bin" "${INITRD_ROOT}/sbin" "${INITRD_ROOT}/proc" "${INITRD_ROOT}/sys" \
@@ -207,7 +277,7 @@ cp "${SCRIPT_DIR}/initramfs-init.sh" "${INITRD_ROOT}/init"
 chmod 0755 "${INITRD_ROOT}/init"
 
 MOD_DIR="/lib/modules/${KVER}"
-if [ -d "$MOD_DIR" ]; then
+if [ "$TARGET_ARCH" = "$HOST_ARCH" ] && [ -d "$MOD_DIR" ]; then
     WANT_MODS=(
         virtio virtio_ring virtio_pci_modern_dev virtio_pci_legacy_dev virtio_pci virtio_blk
         crc16 mbcache jbd2 ext4
@@ -233,15 +303,15 @@ INITRD_IMG="${OUT_DIR}/initrd.img"
 (cd "$INITRD_ROOT" && find . | sort | cpio -o -H newc --quiet | gzip -1) > "$INITRD_IMG"
 cp "$KERNEL_PATH" "${OUT_DIR}/vmlinuz"
 
-# 5. Stage Generation 1 genuinely using `bomtree image stage` (compiles .cfs + .dir, syncs /etc, creates snapshot & systemd-boot entry).
+# 5. Stage Generation 1 genuinely using `bomtree image stage`.
 echo "[build-vm] Staging Bomtree Generation 1..."
 ESP_STAGE="${WORK}/esp-stage"
 mkdir -p "$ESP_STAGE"
-KARGS="console=ttyS0,115200"
+KARGS="$CONSOLE_KARGS"
 if [ -n "$EXTRA_KARGS" ]; then
     KARGS="${KARGS} ${EXTRA_KARGS}"
 fi
-"$BOMTREE_BIN" image stage \
+"$HOST_BOMTREE_BIN" image stage \
     --store "${ROOTFS}/bomtree" \
     --etc "${ROOTFS}/etc" \
     --var-lib "${ROOTFS}/var/lib/bomtree" \
@@ -252,23 +322,35 @@ fi
     --kernel "${OUT_DIR}/vmlinuz" \
     --initrd "$INITRD_IMG" \
     --root-param "LABEL=BOMTREE_ROOT" \
+    --boot-timeout "$BOOT_TIMEOUT" \
     --extra-kargs "$KARGS"
 
-# 6. Build FAT32 ESP image (64 MiB) with systemd-boot (if installed).
+# 6. Build FAT32 ESP image (64 MiB) copying all staged loader entries and gen-* trees.
 ESP_SIZE_MB=64
 ESP_IMG="${WORK}/esp.img"
 truncate -s "${ESP_SIZE_MB}M" "$ESP_IMG"
 mkfs.vfat -F 32 -n BOMTREE_ESP "$ESP_IMG" >/dev/null
-mmd -i "$ESP_IMG" ::/loader ::/loader/entries ::/bomtree ::/bomtree/gen-1 ::/EFI ::/EFI/BOOT
+mmd -i "$ESP_IMG" ::/loader ::/loader/entries ::/bomtree ::/EFI ::/EFI/BOOT
 mcopy -i "$ESP_IMG" "${ESP_STAGE}/loader/loader.conf" ::/loader/loader.conf
-mcopy -i "$ESP_IMG" "${ESP_STAGE}/loader/entries/bomtree-gen-1.conf" ::/loader/entries/bomtree-gen-1.conf
-mcopy -i "$ESP_IMG" "${ESP_STAGE}/bomtree/gen-1/vmlinuz" ::/bomtree/gen-1/vmlinuz
-mcopy -i "$ESP_IMG" "${ESP_STAGE}/bomtree/gen-1/initrd.img" ::/bomtree/gen-1/initrd.img
+for entry in "${ESP_STAGE}"/loader/entries/*.conf; do
+    [ -f "$entry" ] || continue
+    mcopy -i "$ESP_IMG" "$entry" "::/loader/entries/$(basename "$entry")"
+done
+for gdir in "${ESP_STAGE}"/bomtree/gen-*; do
+    [ -d "$gdir" ] || continue
+    gname="$(basename "$gdir")"
+    mmd -i "$ESP_IMG" "::/bomtree/${gname}"
+    for f in "$gdir"/*; do
+        [ -f "$f" ] || continue
+        mcopy -i "$ESP_IMG" "$f" "::/bomtree/${gname}/$(basename "$f")"
+    done
+done
 
-SDBOOT_EFI="/usr/lib/systemd/boot/efi/systemd-bootx64.efi"
 if [ -f "$SDBOOT_EFI" ]; then
-    mcopy -i "$ESP_IMG" "$SDBOOT_EFI" ::/EFI/BOOT/BOOTX64.EFI
-    echo "[build-vm] Installed systemd-boot EFI binary into ESP"
+    mcopy -i "$ESP_IMG" "$SDBOOT_EFI" "::/EFI/BOOT/${EFI_DST_NAME}"
+    echo "[build-vm] Installed systemd-boot EFI binary (${EFI_DST_NAME}) from ${SDBOOT_EFI}"
+else
+    echo "[build-vm] WARNING: systemd-boot EFI binary not found at ${SDBOOT_EFI}" >&2
 fi
 
 # 7. Build ext4 root image (BOMTREE_ROOT).

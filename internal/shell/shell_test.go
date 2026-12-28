@@ -269,4 +269,47 @@ test ! -e /usr/lib/libmath.so.1 && echo "MATH_ISOLATED_OK"
 			t.Fatalf("stdout missing %q:\n%s", want, stdout.String())
 		}
 	}
+
+	// Verify bare command lookup (no leading slash) searches the shell's PATH.
+	var bareOut, bareErr bytes.Buffer
+	code, err = Launch(ctx, LaunchConfig{
+		StoreDir:     st.Root,
+		RunDir:       t.TempDir(),
+		ClosureHash:  tree.ClosureHash,
+		UsrDir:       usrDir,
+		AllowHostUsr: true,
+		WorkDir:      "/",
+		Command:      []string{"calc-a"},
+		Stdout:       &bareOut,
+		Stderr:       &bareErr,
+	})
+	if err != nil || code != 0 || strings.TrimSpace(bareOut.String()) != "10" {
+		t.Fatalf("bare command Launch from / failed: code=%d err=%v stdout=%q stderr=%q", code, err, bareOut.String(), bareErr.String())
+	}
+}
+
+func TestShouldBindWorkDir(t *testing.T) {
+	cases := []struct {
+		workDir string
+		homeDir string
+		want    bool
+	}{
+		{"/", "/root", false},
+		{"/.", "/root", false},
+		{"", "/root", false},
+		{"/etc", "/root", false},
+		{"/usr", "/root", false},
+		{"/usr/bin", "/root", false},
+		{"/tmp/foo", "/root", false},
+		{"/proc/1", "/root", false},
+		{"/root/demo", "/root", false},
+		{"/srv/work", "/root", true},
+		{"/srv/work", "/", true},
+		{"/home/alice/proj", "/home/bob", true},
+	}
+	for _, tc := range cases {
+		if got := shouldBindWorkDir(tc.workDir, tc.homeDir); got != tc.want {
+			t.Errorf("shouldBindWorkDir(%q, %q) = %v, want %v", tc.workDir, tc.homeDir, got, tc.want)
+		}
+	}
 }

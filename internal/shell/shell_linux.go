@@ -231,17 +231,18 @@ func runShellInit(cfg LaunchConfig) (int, error) {
 		return 125, fmt.Errorf("bind /tmp: %w", err)
 	}
 
-	// Mount $HOME and $PWD (RW).
-	if cfg.HomeDir != "" {
+	// Mount $HOME and $PWD (RW), skipping / and system dirs so we never clobber newRoot.
+	if cfg.HomeDir != "" && filepath.Clean(cfg.HomeDir) != "/" {
 		if info, err := os.Stat(cfg.HomeDir); err == nil && info.IsDir() {
-			if err := bindMount(cfg.HomeDir, filepath.Join(newRoot, strings.TrimPrefix(cfg.HomeDir, "/")), false, true); err != nil {
+			if err := bindMount(cfg.HomeDir, filepath.Join(newRoot, strings.TrimPrefix(filepath.Clean(cfg.HomeDir), "/")), false, true); err != nil {
 				return 125, fmt.Errorf("bind HOME: %w", err)
 			}
 		}
 	}
-	if cfg.WorkDir != "" && !isUnder(cfg.WorkDir, cfg.HomeDir) && !isUnder(cfg.WorkDir, "/tmp") {
-		if info, err := os.Stat(cfg.WorkDir); err == nil && info.IsDir() {
-			if err := bindMount(cfg.WorkDir, filepath.Join(newRoot, strings.TrimPrefix(cfg.WorkDir, "/")), false, true); err != nil {
+	if shouldBindWorkDir(cfg.WorkDir, cfg.HomeDir) {
+		cleanWD := filepath.Clean(cfg.WorkDir)
+		if info, err := os.Stat(cleanWD); err == nil && info.IsDir() {
+			if err := bindMount(cleanWD, filepath.Join(newRoot, strings.TrimPrefix(cleanWD, "/")), false, true); err != nil {
 				return 125, fmt.Errorf("bind PWD: %w", err)
 			}
 		}
@@ -316,6 +317,13 @@ func runShellInit(cfg LaunchConfig) (int, error) {
 	}
 
 	env := buildShellEnv(cfg)
+	// Ensure exec.LookPath searches the shell's configured PATH instead of the stripped re-exec env.
+	for _, kv := range env {
+		if after, ok := strings.CutPrefix(kv, "PATH="); ok {
+			_ = os.Setenv("PATH", after)
+			break
+		}
+	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = env
 	cmd.Stdin = os.Stdin
@@ -415,6 +423,28 @@ func isUnder(p, base string) bool {
 		return false
 	}
 	return rel == "." || (!strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && rel != "..")
+}
+
+func shouldBindWorkDir(workDir, homeDir string) bool {
+	if workDir == "" {
+		return false
+	}
+	cleanWD := filepath.Clean(workDir)
+	if cleanWD == "/" || cleanWD == "." {
+		return false
+	}
+	if homeDir != "" {
+		cleanHome := filepath.Clean(homeDir)
+		if cleanHome != "/" && isUnder(cleanWD, cleanHome) {
+			return false
+		}
+	}
+	for _, sys := range []string{"/tmp", "/proc", "/sys", "/dev", "/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64"} {
+		if isUnder(cleanWD, sys) {
+			return false
+		}
+	}
+	return true
 }
 
 func copyFileSimple(src, dst string, mode os.FileMode) error {

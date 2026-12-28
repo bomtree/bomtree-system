@@ -776,6 +776,7 @@ func buildClosureHelper(
 		HostProvidedPkgs: parseHostPkgs(hostToolchain, "gcc,glibc"),
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
+		RuntimeOnly:      true,
 		OnProgress:       newCLIProgressReporter(os.Stderr),
 	})
 	bres, err := b.BuildGraph(ctx, g)

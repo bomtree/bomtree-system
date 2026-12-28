@@ -307,4 +307,35 @@ func TestResolveAndFetchRefreshesFloatingTag(t *testing.T) {
 	}
 }
 
+func TestResolveAndFetchOfflineFullSHA(t *testing.T) {
+	ctx := context.Background()
+	storeDir := t.TempDir()
+	fakeURL := "file:///srv/nonexistent-bomtree-repo"
+	sha := strings.Repeat("a", 40)
+	treeDir := filepath.Join(storeDir, "repos", repoID(fakeURL), sha)
+	if err := os.MkdirAll(filepath.Join(treeDir, "pkgs", "j", "jq"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(treeDir, "pkgs", "j", "jq", "BUILD.bt"), []byte("package(name='jq')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure git is not required at all.
+	t.Setenv("PATH", t.TempDir())
+
+	mgr := NewManager(storeDir, map[string]string{"bomtree": fakeURL})
+	got, err := mgr.ResolveAndFetch(ctx, "bomtree", sha, "")
+	if err != nil {
+		t.Fatalf("offline full-SHA ResolveAndFetch failed: %v", err)
+	}
+	if got.CommitSHA != sha || got.TreeDir != treeDir {
+		t.Fatalf("unexpected resolved repo: %+v", got)
+	}
+
+	// Mismatched commit prefix must still be rejected.
+	if _, err := mgr.ResolveAndFetch(ctx, "bomtree", sha, "bbbb"); err == nil {
+		t.Fatalf("expected error for mismatched commitPrefix")
+	}
+}
+
 

@@ -129,6 +129,28 @@ func (m *Manager) ResolveAndFetch(ctx context.Context, repoSpec, rev, commitPref
 		m.fetched = make(map[string]bool)
 	}
 
+	// Fast-path: if rev is a full 40-char commit SHA and the materialized tree is already
+	// present in the store, return it directly without invoking git or touching mirrors.
+	if len(rev) == 40 && ref.IsHexSHA(rev) {
+		if commitPrefix != "" && !strings.HasPrefix(rev, commitPrefix) {
+			return ResolvedRepo{}, fmt.Errorf(
+				"repository %s: tag/rev %q resolved to commit %s, which does not match pinned prefix %q",
+				url, rev, rev, commitPrefix,
+			)
+		}
+		treeDir := filepath.Join(treeBaseDir, rev)
+		if info, err := os.Stat(treeDir); err == nil && info.IsDir() {
+			return ResolvedRepo{
+				Alias:        alias,
+				URL:          url,
+				Rev:          rev,
+				CommitPrefix: commitPrefix,
+				CommitSHA:    rev,
+				TreeDir:      treeDir,
+			}, nil
+		}
+	}
+
 	justCloned, err := m.ensureMirror(ctx, url, mirrorDir)
 	if err != nil {
 		return ResolvedRepo{}, err
