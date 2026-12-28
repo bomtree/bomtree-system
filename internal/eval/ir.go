@@ -18,6 +18,9 @@ type SourceSpec struct {
 	Rev         string `json:"rev,omitempty"`
 	Hash        string `json:"hash"`
 	StripPrefix string `json:"strip_prefix,omitempty"`
+	// SkipUnsafeSymlinks makes https_tarball skip (with a warning) symlinks whose
+	// target is absolute or escapes the tree, instead of failing the fetch.
+	SkipUnsafeSymlinks bool `json:"skip_unsafe_symlinks,omitempty"`
 }
 
 // PatchSpec describes a unified diff patch file applied to a package's source tree

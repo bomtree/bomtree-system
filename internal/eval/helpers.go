@@ -54,6 +54,7 @@ func sourceSpecBuiltin(thread *starlark.Thread, fn *starlark.Builtin, args starl
 		hash        string
 		rev         string
 		stripPrefix string
+		skipUnsafe  bool
 	)
 	if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
 		"handler", &handler,
@@ -61,6 +62,7 @@ func sourceSpecBuiltin(thread *starlark.Thread, fn *starlark.Builtin, args starl
 		"hash", &hash,
 		"rev?", &rev,
 		"strip_prefix?", &stripPrefix,
+		"skip_unsafe_symlinks?", &skipUnsafe,
 	); err != nil {
 		return nil, err
 	}
@@ -73,15 +75,19 @@ func sourceSpecBuiltin(thread *starlark.Thread, fn *starlark.Builtin, args starl
 	if !hashRe.MatchString(hash) {
 		return nil, fmt.Errorf("source_spec(): invalid hash %q (expected sha256:<hex> or blake3:<hex>)", hash)
 	}
+	if skipUnsafe && handler != "https_tarball" {
+		return nil, fmt.Errorf("source_spec(): skip_unsafe_symlinks is only valid for the https_tarball handler")
+	}
 	if handler == "git" && rev == "" {
 		return nil, fmt.Errorf("source_spec(): git handler requires rev")
 	}
 	return starlarkstruct.FromStringDict(starlark.String("source_spec"), starlark.StringDict{
-		"handler":      starlark.String(handler),
-		"url":          starlark.String(url),
-		"hash":         starlark.String(hash),
-		"rev":          starlark.String(rev),
-		"strip_prefix": starlark.String(stripPrefix),
+		"handler":              starlark.String(handler),
+		"url":                  starlark.String(url),
+		"hash":                 starlark.String(hash),
+		"rev":                  starlark.String(rev),
+		"strip_prefix":         starlark.String(stripPrefix),
+		"skip_unsafe_symlinks": starlark.Bool(skipUnsafe),
 	}), nil
 }
 
@@ -318,12 +324,19 @@ func unpackSourceSpec(v starlark.Value) (SourceSpec, error) {
 	if err != nil {
 		return SourceSpec{}, err
 	}
+	skipUnsafe := false
+	if v, err := st.Attr("skip_unsafe_symlinks"); err == nil && v != nil {
+		if b, ok := v.(starlark.Bool); ok {
+			skipUnsafe = bool(b)
+		}
+	}
 	return SourceSpec{
-		Handler:     handler,
-		URL:         url,
-		Rev:         rev,
-		Hash:        hash,
-		StripPrefix: strip,
+		Handler:            handler,
+		URL:                url,
+		Rev:                rev,
+		Hash:               hash,
+		StripPrefix:        strip,
+		SkipUnsafeSymlinks: skipUnsafe,
 	}, nil
 }
 
