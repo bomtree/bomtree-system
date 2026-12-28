@@ -1151,9 +1151,18 @@ func mergeCopyDir(src, dst string) error {
 			perm := os.FileMode(0o644)
 			if linfo.Mode().Perm()&0o111 != 0 {
 				perm = 0o755
+				if linfo.Mode()&os.ModeSetuid != 0 {
+					perm |= os.ModeSetuid
+				}
 			}
 			_ = os.Remove(target)
-			return os.WriteFile(target, data, perm)
+			if err := os.WriteFile(target, data, perm.Perm()); err != nil {
+				return err
+			}
+			if perm&os.ModeSetuid != 0 {
+				return os.Chmod(target, perm)
+			}
+			return nil
 		}
 		return nil
 	})
