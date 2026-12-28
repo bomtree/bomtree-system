@@ -142,6 +142,9 @@ func TestCompileEROFSDeterminismInspectAndMultiBlockDir(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing bin/hello in EROFS info")
 	}
+	if hello.Size != 12 {
+		t.Fatalf("bin/hello size = %d, want 12", hello.Size)
+	}
 	wantRedir := "/" + fakeSHA("hello")[:2] + "/" + fakeSHA("hello")
 	if hello.Xattrs["trusted.overlay.redirect"] != wantRedir {
 		t.Fatalf("redirect = %q, want %q", hello.Xattrs["trusted.overlay.redirect"], wantRedir)
