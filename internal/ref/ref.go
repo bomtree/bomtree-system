@@ -342,12 +342,32 @@ func (l Label) FilePath() (string, error) {
 	return PackageToFilePath(l.Package)
 }
 
+// CargoCrateFilePath maps a crates.io crate name to its sharded repository-relative
+// Starlark source path: sources/cargo/<c>/<cc>/<crate>.bt (lowercase shard directories).
+// For 1-character crate names, <cc> equals <c> (e.g., sources/cargo/a/a/a.bt).
+func CargoCrateFilePath(crate string) string {
+	lower := strings.ToLower(crate)
+	c := lower[:1]
+	cc := lower
+	if len(lower) >= 2 {
+		cc = lower[:2]
+	}
+	return "sources/cargo/" + c + "/" + cc + "/" + crate + ".bt"
+}
+
 // PackageToFilePath maps a package identifier to its repository-relative Starlark file path.
 // Single-segment names map to pkgs/<lowercase-first-char>/<pkg>/BUILD.bt;
-// names containing '/' map to sources/<pkg>.bt.
+// cargo/<crate> names map to sources/cargo/<c>/<cc>/<crate>.bt;
+// other names containing '/' map to sources/<pkg>.bt.
 func PackageToFilePath(pkg string) (string, error) {
 	if err := ValidatePackageName(pkg); err != nil {
 		return "", err
+	}
+	if strings.HasPrefix(pkg, "cargo/") {
+		crate := strings.TrimPrefix(pkg, "cargo/")
+		if crate != "" && !strings.Contains(crate, "/") {
+			return CargoCrateFilePath(crate), nil
+		}
 	}
 	if strings.Contains(pkg, "/") {
 		return "sources/" + pkg + ".bt", nil
