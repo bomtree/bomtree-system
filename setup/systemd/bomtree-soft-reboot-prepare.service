@@ -2,11 +2,13 @@
 Description=Prepare Bomtree /run/nextroot for systemd-soft-reboot
 Documentation=https://github.com/bomtree/bomtree-system
 DefaultDependencies=no
-After=local-fs.target
+After=umount.target
 Before=systemd-soft-reboot.service
 
 [Service]
 Type=oneshot
+StandardOutput=journal+console
+StandardError=journal+console
 ExecStart=/usr/bin/bomtree internal prepare-soft-reboot --store /bomtree --run-dir /run/bomtree --nextroot /run/nextroot
 RemainAfterExit=no
 

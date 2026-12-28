@@ -314,9 +314,9 @@ func (s *Server) ensureKernelMountLocked(closureHex, cfsPath string) (string, er
 	// Prefer Linux 6.6+ data-only lowerdir (::) so object shards stay hidden.
 	objectsDir := filepath.Join(s.StoreDir, "objects")
 	mountFlags := uintptr(unix.MS_RDONLY | unix.MS_NOSUID)
-	optsDataOnly := fmt.Sprintf("ro,metacopy=on,redirect_dir=on,lowerdir=%s::%s", erofsDir, objectsDir)
+	optsDataOnly := fmt.Sprintf("metacopy=on,redirect_dir=on,lowerdir=%s::%s", erofsDir, objectsDir)
 	if err := unix.Mount("overlay", usrDir, "overlay", mountFlags, optsDataOnly); err != nil {
-		optsFallback := fmt.Sprintf("ro,metacopy=on,redirect_dir=on,lowerdir=%s:%s", erofsDir, objectsDir)
+		optsFallback := fmt.Sprintf("metacopy=on,redirect_dir=on,lowerdir=%s:%s", erofsDir, objectsDir)
 		if err2 := unix.Mount("overlay", usrDir, "overlay", mountFlags, optsFallback); err2 != nil {
 			_ = unix.Unmount(erofsDir, unix.MNT_DETACH)
 			return "", fmt.Errorf("mount composefs overlay (%s): %w", optsFallback, err2)

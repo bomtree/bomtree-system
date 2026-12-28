@@ -228,9 +228,9 @@ func PrepareSoftReboot(opts SoftRebootOptions) (*SoftRebootResult, error) {
 		return nil, err
 	}
 	// Host OS /usr must NOT set MS_NOSUID so sudo (04755) works on the host system.
-	optsDataOnly := fmt.Sprintf("ro,lowerdir=%s::%s,redirect_dir=on,metacopy=on", cfsMount, objectsDir)
+	optsDataOnly := fmt.Sprintf("lowerdir=%s::%s,redirect_dir=on,metacopy=on", cfsMount, objectsDir)
 	if err := unix.Mount("overlay", nextUsr, "overlay", unix.MS_RDONLY, optsDataOnly); err != nil {
-		optsFallback := fmt.Sprintf("ro,lowerdir=%s:%s,redirect_dir=on,metacopy=on", cfsMount, objectsDir)
+		optsFallback := fmt.Sprintf("lowerdir=%s:%s,redirect_dir=on,metacopy=on", cfsMount, objectsDir)
 		if err2 := unix.Mount("overlay", nextUsr, "overlay", unix.MS_RDONLY, optsFallback); err2 != nil {
 			cleanupOnErr()
 			return nil, fmt.Errorf("mounting composefs overlay at %s: %w", nextUsr, err2)
