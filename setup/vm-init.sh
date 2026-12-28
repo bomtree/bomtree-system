@@ -149,6 +149,35 @@ echo "3 4 1 7" > /proc/sys/kernel/printk 2>/dev/null || true
 trap 'sync; reboot -f' TERM INT
 trap 'sync; poweroff -f' USR1 USR2
 
+# Bring up loopback and start lightweight DHCP (udhcpc) on eth* interfaces.
+ip link set dev lo up 2>/dev/null || true
+if [ ! -e /run/bomtree/resolv.conf ]; then
+    : > /run/bomtree/resolv.conf 2>/dev/null || true
+fi
+if command -v udhcpc >/dev/null 2>&1 && [ -x /usr/sbin/udhcpc.script ]; then
+    for iface_path in /sys/class/net/eth*; do
+        [ -d "$iface_path" ] || continue
+        iface="$(basename "$iface_path")"
+        ip link set dev "$iface" up 2>/dev/null || true
+        pidfile="/run/bomtree/udhcpc.${iface}.pid"
+        udhcpc -i "$iface" -f -t 3 -T 2 -A 3 -O staticroutes -O mtu -O search \
+            -p "$pidfile" -s /usr/sbin/udhcpc.script \
+            >/var/log/udhcpc."${iface}".log 2>&1 &
+        # Trigger immediate DHCP renewal on carrier 0 -> 1 transitions (e.g. Tailscale reconnect / link flap).
+        (
+            prev=""
+            while true; do
+                cur="$(cat "/sys/class/net/${iface}/carrier" 2>/dev/null || echo 0)"
+                if [ "$prev" = "0" ] && [ "$cur" = "1" ] && [ -r "$pidfile" ]; then
+                    kill -USR1 "$(cat "$pidfile")" 2>/dev/null || true
+                fi
+                prev="$cur"
+                sleep 2
+            done
+        ) </dev/null >/dev/null 2>&1 &
+    done
+fi
+
 PRIMARY_CONSOLE=""
 if [ -r /sys/class/tty/console/active ]; then
     for c in $(cat /sys/class/tty/console/active); do
