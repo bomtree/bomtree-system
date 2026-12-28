@@ -649,7 +649,11 @@ fi
 ROOT_IMG="${WORK}/root.img"
 truncate -s "${ROOT_SIZE_MB}M" "$ROOT_IMG"
 echo "[build-vm] Creating ext4 rootfs (${ROOT_SIZE_MB} MiB) with ${MKFS_EXT4}..."
-"$MKFS_EXT4" -q -L BOMTREE_ROOT -d "$ROOTFS" "$ROOT_IMG"
+if command -v unshare >/dev/null 2>&1 && unshare -r true 2>/dev/null; then
+    unshare -r "$MKFS_EXT4" -q -L BOMTREE_ROOT -E root_owner=0:0 -d "$ROOTFS" "$ROOT_IMG"
+else
+    "$MKFS_EXT4" -q -L BOMTREE_ROOT -E root_owner=0:0 -d "$ROOTFS" "$ROOT_IMG"
+fi
 
 # 6. Assemble GPT disk image (1 MiB alignment + ESP + root ext4 + 1 MiB backup GPT).
 DISK_IMG="${OUT_DIR}/bomtree-vm.img"

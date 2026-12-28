@@ -42,7 +42,7 @@ check_usr_ro_composefs() {
     local info
     info="$(findmnt -n -o FSTYPE,OPTIONS /usr 2>/dev/null || true)"
     echo "[smoke] /usr mount: ${info}"
-    echo "$info" | grep -q 'overlay' && echo "$info" | grep -qE '(^|,)ro(,|$)' && ! touch /usr/.bomtree-ro-check 2>/dev/null
+    echo "$info" | grep -q 'overlay' && echo "$info" | grep -qE '(^|[[:space:],])ro(,|$)' && ! touch /usr/.bomtree-ro-check 2>/dev/null
 }
 
 check_rw_dir() {
