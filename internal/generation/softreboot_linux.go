@@ -150,9 +150,11 @@ func PrepareSoftReboot(opts SoftRebootOptions) (*SoftRebootResult, error) {
 	if len(closureHex) < 12 {
 		return nil, fmt.Errorf("generation %d has invalid closure hash %q", gen.ID, gen.ClosureHash)
 	}
-	cfsPath := gen.CFSPath
-	if cfsPath == "" {
-		cfsPath = filepath.Join(storeDir, "env", closureHex+".cfs")
+	cfsPath := filepath.Join(storeDir, "env", closureHex+".cfs")
+	if _, err := os.Stat(cfsPath); err != nil && gen.CFSPath != "" {
+		if _, err2 := os.Stat(gen.CFSPath); err2 == nil {
+			cfsPath = gen.CFSPath
+		}
 	}
 	if _, err := os.Stat(cfsPath); err != nil {
 		return nil, fmt.Errorf("generation %d .cfs missing at %s: %w", gen.ID, cfsPath, err)

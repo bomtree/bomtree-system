@@ -453,10 +453,12 @@ func (m *Manager) Rollback(opts RollbackOptions) (*RollbackResult, error) {
 		return nil, err
 	}
 
-	// Verify target .cfs image exists.
-	cfsPath := target.CFSPath
-	if cfsPath == "" {
-		cfsPath = filepath.Join(m.Store.Root, "env", store.TrimHashPrefix(target.ClosureHash)+".cfs")
+	// Verify target .cfs image exists (prefer runtime store path over build-time CFSPath).
+	cfsPath := filepath.Join(m.Store.Root, "env", store.TrimHashPrefix(target.ClosureHash)+".cfs")
+	if _, err := os.Stat(cfsPath); err != nil && target.CFSPath != "" {
+		if _, err2 := os.Stat(target.CFSPath); err2 == nil {
+			cfsPath = target.CFSPath
+		}
 	}
 	if _, err := os.Stat(cfsPath); err != nil {
 		return nil, fmt.Errorf("target generation %d .cfs missing at %s: %w", targetID, cfsPath, err)
