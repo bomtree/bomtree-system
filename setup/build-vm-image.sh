@@ -435,7 +435,7 @@ EOF
     cat > "${USR_OVERLAY}/usr/share/factory/etc/systemd/system/serial-getty@${SERIAL_TTY}.service.d/autologin.conf" <<'EOF'
 [Service]
 ExecStart=
-ExecStart=-/sbin/agetty -o '-p -f -- \\u' --keep-baud --autologin root 115200,57600,38400,9600 %I $TERM
+ExecStart=-/usr/bin/agetty -o '-p -f -- \\u' --keep-baud --autologin root 115200,57600,38400,9600 %I $TERM
 EOF
 
     cat > "${USR_OVERLAY}/usr/share/factory/etc/pam.d/system-auth" <<'EOF'
