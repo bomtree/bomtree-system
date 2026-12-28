@@ -142,6 +142,9 @@ func TestCompileEROFSDeterminismInspectAndMultiBlockDir(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing bin/hello in EROFS info")
 	}
+	if hello.Size != 12 {
+		t.Fatalf("bin/hello size = %d, want 12", hello.Size)
+	}
 	wantRedir := "/" + fakeSHA("hello")[:2] + "/" + fakeSHA("hello")
 	if hello.Xattrs["trusted.overlay.redirect"] != wantRedir {
 		t.Fatalf("redirect = %q, want %q", hello.Xattrs["trusted.overlay.redirect"], wantRedir)
@@ -166,5 +169,41 @@ func TestCompileEROFSDeterminismInspectAndMultiBlockDir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("fsck.erofs failed: %v\n%s", err, string(out))
 		}
+	}
+}
+
+func TestCompileEROFSSetuidMode(t *testing.T) {
+	st := store.New(t.TempDir())
+	m := &store.Manifest{
+		Package:    "sudo",
+		Version:    "1.9.17p2",
+		Output:     "out",
+		OutputHash: "sha256:" + fakeSHA("sudo-manifest"),
+		Entries: []store.Entry{
+			{Path: "usr/bin/sudo", Type: "reg", Mode: 0o4755, Size: 10, SHA256: fakeSHA("sudo")},
+			{Path: "usr/bin/visudo", Type: "reg", Mode: 0o755, Size: 10, SHA256: fakeSHA("visudo")},
+		},
+	}
+	cfsPath, _, _, err := CompileOrGet(st, []*store.Manifest{m})
+	if err != nil {
+		t.Fatalf("CompileOrGet: %v", err)
+	}
+	info, err := InspectEROFS(cfsPath)
+	if err != nil {
+		t.Fatalf("InspectEROFS: %v", err)
+	}
+	sudoNode, ok := info.Nodes["bin/sudo"]
+	if !ok {
+		t.Fatal("missing bin/sudo in EROFS")
+	}
+	if sudoNode.Mode != 0o104755 {
+		t.Fatalf("bin/sudo iMode = %o, want 104755", sudoNode.Mode)
+	}
+	visudoNode, ok := info.Nodes["bin/visudo"]
+	if !ok {
+		t.Fatal("missing bin/visudo in EROFS")
+	}
+	if visudoNode.Mode != 0o100755 {
+		t.Fatalf("bin/visudo iMode = %o, want 100755", visudoNode.Mode)
 	}
 }

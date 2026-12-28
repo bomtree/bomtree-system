@@ -1,0 +1,45 @@
+name: Presubmit VM systemd
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vm-systemd-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install VM build & QEMU dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            e2fsprogs dosfstools fdisk mtools cpio gzip busybox-static \
+            qemu-system-x86 ovmf ca-certificates curl
+
+      - name: Build systemd VM image (2 generations)
+        run: |
+          set -euo pipefail
+          ./setup/build-vm-image.sh \
+            --init systemd \
+            --out ./dist/vm-systemd \
+            --cache https://cache.bomtree.org \
+            --keys ./install/keys.bt \
+            --stage-gen2 \
+            --extra-kargs "bomtree.smoke=1 bomtree.smoke.softreboot=1"
+
+      - name: Run QEMU UEFI smoke test (including soft-reboot)
+        run: |
+          set -euo pipefail
+          ./setup/run-qemu.sh --uefi --smoke-test --timeout 240 ./dist/vm-systemd

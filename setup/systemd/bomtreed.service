@@ -1,0 +1,14 @@
+[Unit]
+Description=Bomtree composefs Mount & GC Coordination Daemon
+Documentation=https://github.com/bomtree/bomtree-system
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/bomtreed --store /bomtree --run-dir /run/bomtree --socket /run/bomtree/bomtreed.sock --group bomtree
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

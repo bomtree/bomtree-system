@@ -5,6 +5,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"net"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -101,5 +102,57 @@ func TestDaemonPingMountReleaseAndGC(t *testing.T) {
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("ListenAndServe shutdown error: %v", err)
+	}
+}
+
+func TestNotifySystemdLifecycle(t *testing.T) {
+	notifyPath := filepath.Join(t.TempDir(), "notify.sock")
+	addr := &net.UnixAddr{Name: notifyPath, Net: "unixgram"}
+	pc, err := net.ListenUnixgram("unixgram", addr)
+	if err != nil {
+		t.Fatalf("ListenUnixgram: %v", err)
+	}
+	defer pc.Close()
+
+	t.Setenv("NOTIFY_SOCKET", notifyPath)
+
+	msgs := make(chan string, 4)
+	go func() {
+		buf := make([]byte, 256)
+		for {
+			n, err := pc.Read(buf)
+			if err != nil {
+				return
+			}
+			msgs <- string(buf[:n])
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDir := t.TempDir()
+	srv := NewServer(t.TempDir(), runDir, filepath.Join(runDir, "bomtreed.sock"), "")
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe(ctx) }()
+
+	select {
+	case got := <-msgs:
+		if got != "READY=1" {
+			t.Fatalf("first notify = %q, want READY=1", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for READY=1")
+	}
+
+	cancel()
+	select {
+	case got := <-msgs:
+		if got != "STOPPING=1" {
+			t.Fatalf("second notify = %q, want STOPPING=1", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for STOPPING=1")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("ListenAndServe: %v", err)
 	}
 }

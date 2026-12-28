@@ -199,7 +199,7 @@ func runShellInit(cfg LaunchConfig) (int, error) {
 	}
 	if cfg.AllowHostUsr {
 		opts := fmt.Sprintf("lowerdir=%s:/usr", cfg.UsrDir)
-		if err := unix.Mount("overlay", targetUsr, "overlay", unix.MS_RDONLY, opts); err != nil {
+		if err := unix.Mount("overlay", targetUsr, "overlay", unix.MS_RDONLY|unix.MS_NOSUID, opts); err != nil {
 			return 125, fmt.Errorf("overlayfs mount /usr (%s): %w", opts, err)
 		}
 	} else {
@@ -369,7 +369,7 @@ func bindMount(src, dst string, readOnly, recursive bool) error {
 		return err
 	}
 	if readOnly {
-		remount := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY)
+		remount := uintptr(unix.MS_BIND | unix.MS_REMOUNT | unix.MS_RDONLY | unix.MS_NOSUID)
 		if recursive {
 			remount |= unix.MS_REC
 		}

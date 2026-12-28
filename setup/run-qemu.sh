@@ -10,10 +10,11 @@ set -euo pipefail
 #   --arch ARCH         Target arch: x86_64 or aarch64 (default: host arch)
 #   --uefi              Boot via UEFI (OVMF/AAVMF) + systemd-boot instead of direct kernel/initrd
 #   --smoke-test        Run smoke assertions (via -snapshot + serial in UEFI mode, or bomtree.smoke=1 in direct mode)
-#   --memory MB         Guest RAM in MiB (default: 512)
+#   --memory MB         Guest RAM in MiB (default: 1024)
 #   --cpus N            Guest vCPU count (default: 2)
 #   --timeout SEC       Timeout for --smoke-test in seconds (default: 120)
 #   --ssh-port PORT     Forward host localhost:PORT -> guest:22
+#   --no-net            Disable default user-mode virtio-net NIC
 #   --extra-kargs STR   Extra kernel command-line arguments (direct boot mode)
 
 normalize_arch() {
@@ -28,10 +29,11 @@ HOST_ARCH="$(normalize_arch "$(uname -m)")"
 TARGET_ARCH="$HOST_ARCH"
 UEFI=0
 SMOKE_TEST=0
-MEMORY_MB=512
+MEMORY_MB=1024
 CPUS=2
 TIMEOUT_SEC=120
 SSH_PORT=""
+NO_NET=0
 EXTRA_KARGS=""
 TARGET="./dist/vm"
 
@@ -44,9 +46,10 @@ while [ $# -gt 0 ]; do
         --cpus) CPUS="$2"; shift 2 ;;
         --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
         --ssh-port) SSH_PORT="$2"; shift 2 ;;
+        --no-net) NO_NET=1; shift ;;
         --extra-kargs) EXTRA_KARGS="$2"; shift 2 ;;
         -h|--help)
-            sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         -*)
@@ -129,8 +132,12 @@ else
     QEMU_ARGS+=(-accel tcg -cpu max)
 fi
 
-if [ -n "$SSH_PORT" ]; then
-    QEMU_ARGS+=(-netdev "user,id=net0,hostfwd=tcp::${SSH_PORT}-:22" -device virtio-net-pci,netdev=net0)
+if [ "$NO_NET" -eq 0 ]; then
+    NETDEV="user,id=net0"
+    if [ -n "$SSH_PORT" ]; then
+        NETDEV="${NETDEV},hostfwd=tcp::${SSH_PORT}-:22"
+    fi
+    QEMU_ARGS+=(-netdev "$NETDEV" -device virtio-net-pci,netdev=net0)
 fi
 
 if [ "$SMOKE_TEST" -eq 1 ]; then
@@ -240,11 +247,12 @@ if [ "$SMOKE_TEST" -eq 1 ]; then
     if [ "$UEFI" -eq 1 ]; then
         # Drive interactive serial console non-destructively (QEMU runs with -snapshot)
         # so the exact production .qcow2 is verified without baking bomtree.smoke=1 into it.
+        # Skip injection on systemd guests, which run bomtree-smoke.service automatically.
         FIFO="$(mktemp -u -t bomtree-qemu-in-XXXXXX.fifo)"
         mkfifo "$FIFO"
         TMP_FILES+=("$FIFO")
         (
-            # Keep FIFO open for writing and inject smoke command only once the guest shell banner appears.
+            # Keep FIFO open for writing and inject smoke command only once a busybox/demo banner appears.
             exec 3>"$FIFO"
             sent=0
             elapsed=0
@@ -253,7 +261,9 @@ if [ "$SMOKE_TEST" -eq 1 ]; then
                 if [ "$sent" -eq 0 ] && grep -qE 'BOMTREE_SMOKE_(PASS|FAIL)' "$LOG" 2>/dev/null; then
                     break
                 fi
-                if [ "$sent" -eq 0 ] && grep -qE 'Welcome to Bomtree|bomtree-tour' "$LOG" 2>/dev/null; then
+                if [ "$sent" -eq 0 ] && grep -qE 'systemd\[1\]:|vm-smoke-systemd' "$LOG" 2>/dev/null; then
+                    sent=1
+                elif [ "$sent" -eq 0 ] && grep -qE 'Welcome to Bomtree Linux!|bomtree-tour' "$LOG" 2>/dev/null; then
                     sleep 2
                     printf '/usr/sbin/bomtree-smoke; sync; poweroff -f\n' >&3
                     sent=1

@@ -119,11 +119,16 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		}
 	}
 
+	_ = NotifySystemd("READY=1")
+
 	go func() {
 		<-ctx.Done()
+		_ = NotifySystemd("STOPPING=1")
 		_ = ln.Close()
 		_ = os.Remove(s.SocketPath)
 	}()
+
+	defer s.cleanupAllMounts()
 
 	for {
 		conn, err := ln.Accept()
@@ -299,17 +304,23 @@ func (s *Server) ensureKernelMountLocked(closureHex, cfsPath string) (string, er
 		return "", err
 	}
 
-	// Loop-mount EROFS metadata image read-only.
-	out, err := exec.Command("mount", "-t", "erofs", "-o", "loop,ro", cfsPath, erofsDir).CombinedOutput()
+	// Loop-mount EROFS metadata image read-only with nosuid.
+	out, err := exec.Command("mount", "-t", "erofs", "-o", "loop,ro,nosuid", cfsPath, erofsDir).CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("mount erofs: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	// Stack overlayfs metadata over /bomtree/objects/ backing store.
+	// Stack overlayfs metadata over /bomtree/objects/ backing store with MS_NOSUID
+	// so setuid binaries only apply on the host OS /usr, never inside dev shells.
+	// Prefer Linux 6.6+ data-only lowerdir (::) so object shards stay hidden.
 	objectsDir := filepath.Join(s.StoreDir, "objects")
-	opts := fmt.Sprintf("ro,metacopy=on,redirect_dir=on,lowerdir=%s:%s", erofsDir, objectsDir)
-	if err := unix.Mount("overlay", usrDir, "overlay", unix.MS_RDONLY, opts); err != nil {
-		_ = unix.Unmount(erofsDir, unix.MNT_DETACH)
-		return "", fmt.Errorf("mount composefs overlay (%s): %w", opts, err)
+	mountFlags := uintptr(unix.MS_RDONLY | unix.MS_NOSUID)
+	optsDataOnly := fmt.Sprintf("metacopy=on,redirect_dir=on,lowerdir=%s::%s", erofsDir, objectsDir)
+	if err := unix.Mount("overlay", usrDir, "overlay", mountFlags, optsDataOnly); err != nil {
+		optsFallback := fmt.Sprintf("metacopy=on,redirect_dir=on,lowerdir=%s:%s", erofsDir, objectsDir)
+		if err2 := unix.Mount("overlay", usrDir, "overlay", mountFlags, optsFallback); err2 != nil {
+			_ = unix.Unmount(erofsDir, unix.MNT_DETACH)
+			return "", fmt.Errorf("mount composefs overlay (%s): %w", optsFallback, err2)
+		}
 	}
 
 	s.closures[closureHex] = &closureRef{
@@ -318,6 +329,22 @@ func (s *Server) ensureKernelMountLocked(closureHex, cfsPath string) (string, er
 		usrDir:   usrDir,
 	}
 	return usrDir, nil
+}
+
+func (s *Server) cleanupAllMounts() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for id, m := range s.mounts {
+		_ = gc.UnregisterActiveMount(m.gcRootFile)
+		delete(s.mounts, id)
+	}
+	for hexKey, cr := range s.closures {
+		_ = unix.Unmount(cr.usrDir, unix.MNT_DETACH)
+		_ = unix.Unmount(cr.erofsDir, unix.MNT_DETACH)
+		_ = os.RemoveAll(filepath.Dir(cr.usrDir))
+		delete(s.closures, hexKey)
+	}
 }
 
 func (s *Server) releaseKernelMountLocked(closureHex string) {

@@ -309,6 +309,7 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 	}
 
 	// Compute kernel & initrd digests (explicit paths first, then closure entries).
+	copyKernelFrom := opts.KernelPath
 	if opts.KernelPath != "" {
 		h, err := sha256File(opts.KernelPath)
 		if err != nil {
@@ -318,7 +319,14 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 		gen.KernelPath = fmt.Sprintf("/bomtree/gen-%d/vmlinuz", nextID)
 	} else if kh := findClosureKernelHash(tree); kh != "" {
 		gen.KernelSHA256 = "sha256:" + kh
+		gen.KernelPath = fmt.Sprintf("/bomtree/gen-%d/vmlinuz", nextID)
+		objPath := m.Store.ObjectPath(kh)
+		if _, statErr := os.Stat(objPath); statErr == nil {
+			copyKernelFrom = objPath
+		}
 	}
+
+	copyInitrdFrom := opts.InitrdPath
 	if opts.InitrdPath != "" {
 		h, err := sha256File(opts.InitrdPath)
 		if err != nil {
@@ -326,6 +334,13 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 		}
 		gen.InitrdSHA256 = h
 		gen.InitrdPath = fmt.Sprintf("/bomtree/gen-%d/initrd.img", nextID)
+	} else if prev != nil && prev.InitrdSHA256 != "" && m.BootDir != "" && prev.InitrdPath != "" {
+		prevInitrd := filepath.Join(m.BootDir, filepath.FromSlash(strings.TrimPrefix(prev.InitrdPath, "/")))
+		if _, statErr := os.Stat(prevInitrd); statErr == nil {
+			copyInitrdFrom = prevInitrd
+			gen.InitrdSHA256 = prev.InitrdSHA256
+			gen.InitrdPath = fmt.Sprintf("/bomtree/gen-%d/initrd.img", nextID)
+		}
 	}
 
 	gen.RebootMode = DetermineRebootMode(prev, gen)
@@ -345,8 +360,8 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 		entryPath, err := WriteBootEntry(m.BootDir, gen, BootOptions{
 			RootParam:      opts.RootParam,
 			ExtraArgs:      opts.ExtraKernelArgs,
-			CopyKernelFrom: opts.KernelPath,
-			CopyInitrdFrom: opts.InitrdPath,
+			CopyKernelFrom: copyKernelFrom,
+			CopyInitrdFrom: copyInitrdFrom,
 			TimeoutSeconds: opts.BootTimeoutSeconds,
 			ConsoleMode:    opts.BootConsoleMode,
 			SetDefault:     true,
@@ -440,14 +455,12 @@ func (m *Manager) Rollback(opts RollbackOptions) (*RollbackResult, error) {
 		return nil, err
 	}
 
-	// Verify target .cfs image exists (falling back to Store.Root/env/<hash>.cfs if
-	// generation.json recorded a build-host staging path).
-	storeCFS := filepath.Join(m.Store.Root, "env", store.TrimHashPrefix(target.ClosureHash)+".cfs")
-	cfsPath := target.CFSPath
-	if cfsPath == "" {
-		cfsPath = storeCFS
-	} else if _, err := os.Stat(cfsPath); err != nil {
-		cfsPath = storeCFS
+	// Verify target .cfs image exists (prefer runtime store path over build-time CFSPath).
+	cfsPath := filepath.Join(m.Store.Root, "env", store.TrimHashPrefix(target.ClosureHash)+".cfs")
+	if _, err := os.Stat(cfsPath); err != nil && target.CFSPath != "" {
+		if _, err2 := os.Stat(target.CFSPath); err2 == nil {
+			cfsPath = target.CFSPath
+		}
 	}
 	if _, err := os.Stat(cfsPath); err != nil {
 		return nil, fmt.Errorf("target generation %d .cfs missing at %s: %w", targetID, cfsPath, err)

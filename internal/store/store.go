@@ -387,6 +387,9 @@ func (s *Store) IngestDir(rootDir string) ([]Entry, string, error) {
 			normMode := uint32(0o644)
 			if mode.Perm()&0o111 != 0 {
 				normMode = 0o755
+				if mode&os.ModeSetuid != 0 {
+					normMode |= 0o4000
+				}
 			}
 			entries = append(entries, Entry{
 				Path:   slashRel,
@@ -589,6 +592,9 @@ func (s *Store) MaterializeManifest(m *Manifest, destDir string) error {
 			mode := os.FileMode(0o644)
 			if e.Mode&0o111 != 0 {
 				mode = 0o755
+				if e.Mode&0o4000 != 0 {
+					mode |= os.ModeSetuid
+				}
 			}
 			if err := copyFile(objPath, target, mode); err != nil {
 				return err
@@ -682,7 +688,7 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode.Perm())
 	if err != nil {
 		return err
 	}
@@ -690,5 +696,10 @@ func copyFile(src, dst string, mode os.FileMode) error {
 		_ = out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		return err
+	}
+	// Apply full mode (including os.ModeSetuid) after writes finish so the kernel
+	// does not clear S_ISUID and umask does not strip requested bits.
+	return os.Chmod(dst, mode)
 }

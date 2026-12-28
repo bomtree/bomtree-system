@@ -246,8 +246,10 @@ func CompileEROFS(tree *MergedTree, outPath string) error {
 				{index: erofsXattrIdxTrust, name: "overlay.metacopy", value: nil},
 				{index: erofsXattrIdxTrust, name: "overlay.redirect", value: []byte(redirect)},
 			})
-			n.layout = erofsLayoutInline
-			n.dataSize = 0
+			// Use FLAT_PLAIN + EROFS_NULL_ADDR with the real file size so overlayfs
+			// metacopy reports accurate st_size (systemd treats 0-byte unit files as masked).
+			n.layout = erofsLayoutPlain
+			n.dataSize = uint32(n.entry.Size)
 			n.dataBlks = erofsNullAddr
 
 		case "dir":
@@ -386,6 +388,9 @@ func CompileEROFS(tree *MergedTree, outPath string) error {
 			perm := uint16(0o644)
 			if n.entry.Mode&0o111 != 0 {
 				perm = 0o755
+				if n.entry.Mode&0o4000 != 0 {
+					perm |= 0o4000
+				}
 			}
 			iMode = posixSIFREG | perm
 		case "dir":

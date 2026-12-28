@@ -1,0 +1,14 @@
+[Unit]
+Description=Bomtree VM Automated Smoke Test
+ConditionKernelCommandLine=bomtree.smoke=1
+After=bomtreed.service dbus.service systemd-networkd.service systemd-resolved.service sshd.service systemd-user-sessions.service
+Wants=bomtreed.service
+
+[Service]
+Type=simple
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/lib/bomtree/vm-smoke-systemd.sh
+
+[Install]
+WantedBy=multi-user.target

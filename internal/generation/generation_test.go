@@ -170,6 +170,63 @@ func TestGenerationApplySoftRebootFullRebootAndRollback(t *testing.T) {
 	}
 }
 
+func TestApplyExtractsClosureKernelAndCarriesInitrd(t *testing.T) {
+	root := t.TempDir()
+	st := store.New(filepath.Join(root, "bomtree"))
+	etcDir := filepath.Join(root, "etc")
+	varLib := filepath.Join(root, "var-lib")
+	bootDir := filepath.Join(root, "boot")
+
+	initrd := filepath.Join(root, "initrd.img")
+	if err := os.WriteFile(initrd, []byte("initrd-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(st, etcDir, varLib, bootDir)
+	m1 := buildTestManifest(t, st, "linux", "7.4", map[string]string{
+		"usr/lib/modules/7.4.0/vmlinuz": "kernel-7.4-bytes",
+	})
+	res1, err := mgr.Apply(ApplyOptions{
+		Profile:            "vm",
+		Manifests:          []*store.Manifest{m1},
+		InitrdPath:         initrd,
+		BootTimeoutSeconds: 5,
+	})
+	if err != nil {
+		t.Fatalf("gen1 apply: %v", err)
+	}
+	gotKernel, err := os.ReadFile(filepath.Join(bootDir, "bomtree/gen-1/vmlinuz"))
+	if err != nil || string(gotKernel) != "kernel-7.4-bytes" {
+		t.Fatalf("extracted kernel = %q err=%v, want kernel-7.4-bytes", string(gotKernel), err)
+	}
+	loaderConf, _ := os.ReadFile(filepath.Join(bootDir, "loader/loader.conf"))
+	if !strings.Contains(string(loaderConf), "timeout 5") {
+		t.Fatalf("expected timeout 5 in loader.conf, got %q", string(loaderConf))
+	}
+
+	// Gen 2: userspace-only change, no KernelPath or InitrdPath passed -> carries initrd and stays soft-reboot.
+	mApp := buildTestManifest(t, st, "app", "1.0", map[string]string{
+		"usr/bin/app": "app-v1",
+	})
+	res2, err := mgr.Apply(ApplyOptions{
+		Profile:   "vm",
+		Manifests: []*store.Manifest{m1, mApp},
+	})
+	if err != nil {
+		t.Fatalf("gen2 apply: %v", err)
+	}
+	if res2.Generation.RebootMode != RebootSoftReboot {
+		t.Fatalf("expected gen2 soft-reboot, got %s (k1=%s k2=%s i1=%s i2=%s)",
+			res2.Generation.RebootMode,
+			res1.Generation.KernelSHA256, res2.Generation.KernelSHA256,
+			res1.Generation.InitrdSHA256, res2.Generation.InitrdSHA256)
+	}
+	gotInitrd2, err := os.ReadFile(filepath.Join(bootDir, "bomtree/gen-2/initrd.img"))
+	if err != nil || string(gotInitrd2) != "initrd-bytes" {
+		t.Fatalf("carried initrd = %q err=%v, want initrd-bytes", string(gotInitrd2), err)
+	}
+}
+
 func TestBootTimeoutPreservedOnRollback(t *testing.T) {
 	root := t.TempDir()
 	st := store.New(filepath.Join(root, "bomtree"))
