@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -67,6 +68,7 @@ type Options struct {
 	TrustPolicy      *cache.TrustPolicy
 	PullSplits       []string            // optional root/runtime splits to verify/pull from cache (defaults to ["out"]; build deps always include "out" and "dev")
 	OnProgress       func(ProgressEvent) // optional callback invoked during BuildGraph
+	WarningWriter    io.Writer           // optional destination for non-fatal build warnings (defaults to os.Stderr)
 }
 
 // BuildStatus describes how a node was satisfied during BuildGraph.
@@ -109,6 +111,14 @@ type Builder struct {
 // New creates a Builder backed by st.
 func New(st *store.Store, opts Options) *Builder {
 	return &Builder{Store: st, Opts: opts}
+}
+
+func (b *Builder) warnf(format string, args ...any) {
+	w := b.Opts.WarningWriter
+	if w == nil {
+		w = os.Stderr
+	}
+	fmt.Fprintf(w, format, args...)
 }
 
 // BuildGraph fetches and builds all nodes in g in deterministic topological order,
@@ -465,6 +475,8 @@ func (b *Builder) buildBinaryNode(
 					wrapperLibDirs[i] = d
 				}
 			}
+		} else if node.Package != "gcc" {
+			wrapperLibDirs = append([]string{sandbox.SelfLibDirPlaceholder(node.Package)}, libDirs...)
 		}
 		if err := sandbox.GenerateWrappers(filepath.Join(wrappersUsr, "lib", "bomtree-wrappers", "bin"), wrapperLibDirs, ""); err != nil {
 			return nil, fmt.Errorf("generating RPATH wrappers: %w", err)
@@ -602,6 +614,16 @@ func (b *Builder) buildBinaryNode(
 	}
 	if err := sandbox.FinalizePlatformArtifacts(filepath.Join(outRoot, "out"), node.Package, node.Version, finalizeLibDirs); err != nil {
 		return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
+	}
+	if (node.TargetOS == "" || node.TargetOS == "linux") && node.Package != "glibc" && node.Package != "gcc" {
+		issues, auditErr := sandbox.AuditELFRPATH(filepath.Join(outRoot, "out"), usrStage, extraUsr)
+		if auditErr != nil {
+			b.warnf("warning: %s:%s: DT_RUNPATH audit failed: %v\n", node.Package, node.Version, auditErr)
+		}
+		for _, issue := range issues {
+			b.warnf("warning: %s:%s: %s needs %s (from %s), missing from DT_RUNPATH — may fail under multi-version coexistence\n",
+				node.Package, node.Version, issue.BinaryPath, issue.Needed, strings.Join(issue.ProviderDirs, ", "))
+		}
 	}
 
 	if emit != nil && strings.TrimSpace(node.TestCmd) != "" && !b.Opts.SkipTests &&
@@ -774,6 +796,9 @@ func (b *Builder) runPostBuildTest(
 			return fmt.Errorf("post-build test: staging built output for %s:%s: %w", node.Package, node.Version, err)
 		}
 	}
+	if err := synthesizeBomtreeLibSymlinks(testUsr); err != nil {
+		return fmt.Errorf("post-build test: synthesizing /usr/lib symlinks: %w", err)
+	}
 
 	res, err := sandbox.Run(ctx, sandbox.Config{
 		WorkDir:        filepath.Join(stageDir, "test_work"),
@@ -794,6 +819,88 @@ func (b *Builder) runPostBuildTest(
 			return fmt.Errorf("post-build test failed: %w\n%s", err, strings.TrimSpace(res.Stdout))
 		}
 		return fmt.Errorf("post-build test failed: %w", err)
+	}
+	return nil
+}
+
+// synthesizeBomtreeLibSymlinks mirrors composefs.MergeManifests by creating
+// lib/<soname> -> bomtree/<pkg>-<hash>/<soname> symlinks in usrDir for every
+// unconflicted shared library so post-build test_cmd matches bomtree shell/run.
+func synthesizeBomtreeLibSymlinks(usrDir string) error {
+	libDir := filepath.Join(usrDir, "lib")
+	bomtreeDir := filepath.Join(libDir, "bomtree")
+	info, err := os.Lstat(bomtreeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("refusing non-directory or symlinked %s", bomtreeDir)
+	}
+
+	pkgDirs, err := os.ReadDir(bomtreeDir)
+	if err != nil {
+		return err
+	}
+
+	candidates := make(map[string][]string)
+	for _, pd := range pkgDirs {
+		pkgPath := filepath.Join(bomtreeDir, pd.Name())
+		pinfo, err := os.Lstat(pkgPath)
+		if err != nil || pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(pkgPath)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if !strings.HasSuffix(name, ".so") && !strings.Contains(name, ".so.") {
+				continue
+			}
+			efull := filepath.Join(pkgPath, name)
+			einfo, err := os.Lstat(efull)
+			if err != nil {
+				continue
+			}
+			if !einfo.Mode().IsRegular() && einfo.Mode()&os.ModeSymlink == 0 {
+				continue
+			}
+			target := "bomtree/" + pd.Name() + "/" + name
+			candidates[name] = append(candidates[name], target)
+		}
+	}
+
+	sonames := make([]string, 0, len(candidates))
+	for s := range candidates {
+		sonames = append(sonames, s)
+	}
+	sort.Strings(sonames)
+
+	for _, soname := range sonames {
+		seen := make(map[string]bool)
+		var unique []string
+		for _, tgt := range candidates[soname] {
+			if !seen[tgt] {
+				seen[tgt] = true
+				unique = append(unique, tgt)
+			}
+		}
+		if len(unique) != 1 {
+			continue
+		}
+		dst := filepath.Join(libDir, soname)
+		if _, err := os.Lstat(dst); err == nil {
+			continue
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Symlink(unique[0], dst); err != nil {
+			return err
+		}
 	}
 	return nil
 }

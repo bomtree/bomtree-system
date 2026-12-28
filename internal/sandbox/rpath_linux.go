@@ -21,6 +21,11 @@ func GenerateWrappers(wrapperBinDir string, libDirs []string, targetCC string) e
 	var ccFlags, ldFlags []string
 	for _, d := range unique {
 		q := shellQuote(d)
+		if IsSelfLibDirPlaceholder(d) {
+			ccFlags = append(ccFlags, "-Wl,--enable-new-dtags", "-Wl,-rpath,"+q)
+			ldFlags = append(ldFlags, "--enable-new-dtags", "-rpath", q)
+			continue
+		}
 		ccFlags = append(ccFlags, "-L"+q, "-Wl,--enable-new-dtags", "-Wl,-rpath,"+q)
 		ldFlags = append(ldFlags, "-L"+q, "--enable-new-dtags", "-rpath", q)
 	}
@@ -85,7 +90,8 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 	return libDir, err
 }
 
-// FinalizePlatformArtifacts is a no-op on Linux (ad-hoc codesigning & Mach-O rewriting are Darwin-only).
-func FinalizePlatformArtifacts(_, _, _ string, _ []string) error {
-	return nil
+// FinalizePlatformArtifacts patches reserved self-libDir DT_RUNPATH placeholders on Linux
+// ELF binaries and shared libraries (or removes them when no shared libraries were relocated).
+func FinalizePlatformArtifacts(outDir, pkgName, _ string, depLibDirs []string) error {
+	return finalizeLinuxELFArtifacts(outDir, pkgName, depLibDirs)
 }
