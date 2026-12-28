@@ -518,6 +518,7 @@ func (b *Builder) buildBinaryNode(
 
 	// Stage /src/deps/<name>@<ver> for source_deps.
 	srcDepsMap := make(map[string]string, len(node.SourceDeps))
+	srcDepHashes := make(map[string]string, len(node.SourceDeps))
 	for _, depID := range node.SourceDeps {
 		depNode := g.Nodes[depID]
 		depRes := results[depID]
@@ -532,13 +533,16 @@ func (b *Builder) buildBinaryNode(
 			return nil, fmt.Errorf("materializing source_dep %s: %w", key, err)
 		}
 		srcDepsMap[key] = dst
+		if depNode.Source.Hash != "" {
+			srcDepHashes[key] = depNode.Source.Hash
+		}
 	}
 
 	// Build offline Go/Rust language bridges when go-mod/* or cargo/* source_deps exist.
 	bridgesDir := ""
 	mergedEnv := make(map[string]string, len(node.Env)+6)
 	bridgeCandidate := filepath.Join(stageDir, "bridges")
-	bridgeEnv, hasBridges, err := PrepareLanguageBridges(bridgeCandidate, srcDepsMap)
+	bridgeEnv, hasBridges, err := PrepareLanguageBridges(bridgeCandidate, srcDepsMap, srcDepHashes)
 	if err != nil {
 		return nil, fmt.Errorf("preparing language bridges: %w", err)
 	}
