@@ -10,6 +10,10 @@ export BOMTREE_STORE=/bomtree
 
 STATE_FILE="/var/lib/bomtree/.smoke-soft-reboot-state"
 FAIL=""
+DO_POWEROFF=1
+if [ "$(basename "$0")" = "bomtree-smoke" ] || [ "${1:-}" = "--no-poweroff" ]; then
+    DO_POWEROFF=0
+fi
 
 check() {
     local label="$1"
@@ -120,6 +124,30 @@ check "bomtree generations lists active gen" check_generations
 check "bomtree etc diff succeeds" check_etc_diff
 check ".cfs image exists in /bomtree/env" check_cfs_exists
 
+# Demo showcase assertions when bomtree-tour is installed.
+if [ -x /usr/bin/bomtree-tour ]; then
+    check "at least 2 generations exist" sh -c 'test "$(bomtree generations --store /bomtree | grep -cE "^(\*| ) *[0-9]+ ")" -ge 2'
+    check "demo bomtree.bt and lock exist" sh -c 'test -r /root/demo/bomtree.bt && test -r /root/demo/bomtree.lock'
+    check "offline bomtree eval --tree nginx" sh -c 'bomtree eval --store /bomtree -f /root/demo/bomtree.bt --tree bomtree#nginx >/dev/null'
+    check "offline bomtree why openssl" sh -c 'bomtree why -l /root/demo/bomtree.lock bomtree#openssl | grep -q nginx'
+    check "offline bomtree run jq" sh -c 'bomtree run --store /bomtree -f /root/demo/bomtree.bt bomtree#jq -- jq --version | grep -q "^jq-"'
+    check "offline bomtree sbom spdx nginx" sh -c 'bomtree sbom --store /bomtree -f /root/demo/bomtree.bt --format spdx bomtree#nginx | grep -qi "spdx"'
+    check "offline bomtree oci nginx" sh -c 'rm -f /tmp/smoke-nginx.tar && bomtree oci --store /bomtree -f /root/demo/bomtree.bt -o /tmp/smoke-nginx.tar --sbom spdx bomtree#nginx && tar -tf /tmp/smoke-nginx.tar | grep -q "oci-layout"'
+    check "Gen 1 /etc snapshot exists" test -r /var/lib/bomtree/etc-snapshots/1/files/hostname
+    check "rollback to gen 1 and back to gen 2" sh -c '
+        bomtree rollback --store /bomtree --etc /etc --var-lib /var/lib/bomtree --boot /boot 1 &&
+        (if [ -f /boot/loader/loader.conf ]; then
+            grep -q "^default bomtree-gen-1\.conf$" /boot/loader/loader.conf &&
+            grep -q "^timeout 5$" /boot/loader/loader.conf
+        fi) &&
+        bomtree rollback --store /bomtree --etc /etc --var-lib /var/lib/bomtree --boot /boot 2 &&
+        (if [ -f /boot/loader/loader.conf ]; then
+            grep -q "^default bomtree-gen-2\.conf$" /boot/loader/loader.conf &&
+            grep -q "^timeout 5$" /boot/loader/loader.conf
+        fi)
+    '
+fi
+
 # Optional two-phase systemd-soft-reboot smoke verification.
 if grep -q 'bomtree.smoke.softreboot=1' /proc/cmdline 2>/dev/null; then
     CUR_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id)"
@@ -145,9 +173,14 @@ fi
 
 if [ -z "$FAIL" ]; then
     echo "BOMTREE_SMOKE_PASS"
+    RC=0
 else
     echo "BOMTREE_SMOKE_FAIL:${FAIL}"
+    RC=1
 fi
-sync
-systemctl poweroff
-exit 0
+if [ "$DO_POWEROFF" -eq 1 ]; then
+    sync
+    systemctl poweroff
+    exit 0
+fi
+exit "$RC"

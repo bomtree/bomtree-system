@@ -591,13 +591,14 @@ func cmdBuild(ctx context.Context, args []string) error {
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	extraUsr := fs.String("extra-usr", "", "optional prebuilt /usr dir overlaid underneath dep outputs (pure native builds)")
 	noTest := fs.Bool("no-test", false, "skip running package test_cmd after build")
+	runtimeOnly := fs.Bool("runtime-only", false, "skip uncached build-only dependencies when all runtime outputs are cached")
 	asJSON := fs.Bool("json", false, "print build result as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	refs := fs.Args()
 	if len(refs) == 0 {
-		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.bt] [--cache URL --keys keys.bt] [--host-toolchain] [--host-pkgs LIST] [--extra-usr DIR] [--no-test] [--json] <ref>...")
+		return fmt.Errorf("usage: bomtree build [--store DIR] [--target ARCH] [-f bomtree.bt] [--cache URL --keys keys.bt] [--host-toolchain] [--host-pkgs LIST] [--extra-usr DIR] [--no-test] [--runtime-only] [--json] <ref>...")
 	}
 
 	remote, policy, err := resolveRemoteCache(fs, *cacheURL, *keysFile)
@@ -617,6 +618,7 @@ func cmdBuild(ctx context.Context, args []string) error {
 		SkipTests:        *noTest,
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
+		RuntimeOnly:      *runtimeOnly,
 		OnProgress:       newCLIProgressReporter(os.Stderr),
 	})
 	res, err := b.BuildGraph(ctx, g)

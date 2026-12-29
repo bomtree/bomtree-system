@@ -261,11 +261,11 @@ if [ "$SMOKE_TEST" -eq 1 ]; then
                 if [ "$sent" -eq 0 ] && grep -qE 'BOMTREE_SMOKE_(PASS|FAIL)' "$LOG" 2>/dev/null; then
                     break
                 fi
-                if [ "$sent" -eq 0 ] && grep -qE 'systemd\[1\]:|vm-smoke-systemd' "$LOG" 2>/dev/null; then
+                if [ "$sent" -eq 0 ] && grep -qE 'Command line:.*bomtree\.smoke=1|vm-smoke-systemd' "$LOG" 2>/dev/null; then
                     sent=1
-                elif [ "$sent" -eq 0 ] && grep -qE 'Welcome to Bomtree Linux!|bomtree-tour' "$LOG" 2>/dev/null; then
+                elif [ "$sent" -eq 0 ] && grep -qE 'Welcome to Bomtree|bomtree-tour' "$LOG" 2>/dev/null; then
                     sleep 2
-                    printf '/usr/sbin/bomtree-smoke; sync; poweroff -f\n' >&3
+                    printf '/usr/sbin/bomtree-smoke; sync; systemctl poweroff 2>/dev/null || poweroff -f\n' >&3
                     sent=1
                 fi
                 if grep -qE 'BOMTREE_SMOKE_(PASS|FAIL)' "$LOG" 2>/dev/null; then

@@ -6,8 +6,17 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      variant:
+        description: "Demo image init variant(s) to build"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - busybox
+          - systemd
       version:
-        description: "Version label for bomtree-os-<ver>-<sha8>.qcow2 (defaults to tag or short SHA)"
+        description: "Version label for bomtree-os[-systemd]-<ver>-<sha8>.qcow2 (defaults to tag or short SHA)"
         required: false
         type: string
       bomtree_repo:
@@ -21,7 +30,7 @@ on:
         default: "main"
         type: string
       publish_r2:
-        description: "Upload produced .qcow2, manifest.json, and SHA256SUMS to Cloudflare R2 (when secrets are configured)"
+        description: "Upload produced .qcow2, manifest, and checksums to Cloudflare R2 (when secrets are configured)"
         required: false
         default: true
         type: boolean
@@ -30,9 +39,34 @@ permissions:
   contents: read
 
 jobs:
+  select-variants:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - name: Select Demo image variant(s)
+        id: set
+        env:
+          VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'all' }}
+        run: |
+          set -euo pipefail
+          all='[{"init":"busybox","out_dir":"dist/demo","artifact_name":"bomtree-demo-aarch64","manifest_r2":"manifest.json","sums_r2":"SHA256SUMS","smoke_timeout":180,"qcow2_glob":"bomtree-os-*.qcow2"},{"init":"systemd","out_dir":"dist/demo-systemd","artifact_name":"bomtree-demo-systemd-aarch64","manifest_r2":"manifest-systemd.json","sums_r2":"SHA256SUMS-systemd","smoke_timeout":300,"qcow2_glob":"bomtree-os-systemd-*.qcow2"}]'
+          if [ -z "$VARIANT" ] || [ "$VARIANT" = "all" ]; then
+            selected="$(jq -c '.' <<< "$all")"
+          else
+            selected="$(jq -c --arg v "$VARIANT" 'map(select(.init == $v))' <<< "$all")"
+          fi
+          echo "matrix=${selected}" >> "$GITHUB_OUTPUT"
+          echo "Selected matrix: ${selected}"
+
   build-demo-aarch64:
+    needs: select-variants
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select-variants.outputs.matrix) }}
     steps:
       - name: Checkout bomtree-system
         uses: actions/checkout@v7
@@ -42,12 +76,13 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install image & QEMU tools
+      - name: Install image & QEMU tools and enable userns
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             e2fsprogs dosfstools fdisk mtools cpio gzip python3 \
             qemu-system-arm qemu-utils qemu-efi-aarch64 busybox-static
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Resolve version
         id: meta
@@ -68,7 +103,7 @@ jobs:
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
           echo "Resolved demo image version: ${ver}"
 
-      - name: Build aarch64 Demo 1 image
+      - name: Build aarch64 Demo 1 image (${{ matrix.init }})
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           BOMTREE_REPO: ${{ inputs.bomtree_repo || 'https://github.com/bomtree/bomtree.git' }}
@@ -76,14 +111,15 @@ jobs:
         run: |
           set -euo pipefail
           ./setup/build-demo-image.sh \
+            --init "${{ matrix.init }}" \
             --arch aarch64 \
-            --out dist/demo \
+            --out "${{ matrix.out_dir }}" \
             --version "$VERSION" \
             --bomtree-repo "$BOMTREE_REPO" \
             --bomtree-rev "$BOMTREE_REV" \
             --boot-timeout 5
 
-      - name: Smoke-test Demo 1 qcow2 in UEFI QEMU (aarch64)
+      - name: Smoke-test Demo 1 qcow2 in UEFI QEMU (aarch64, ${{ matrix.init }})
         run: |
           set -euo pipefail
           ./setup/run-qemu.sh \
@@ -92,14 +128,14 @@ jobs:
             --smoke-test \
             --memory 1024 \
             --cpus 2 \
-            --timeout 180 \
-            dist/demo/bomtree-os-*.qcow2
+            --timeout "${{ matrix.smoke_timeout }}" \
+            ${{ matrix.out_dir }}/${{ matrix.qcow2_glob }}
 
       - name: Upload GitHub Actions artifact
         uses: actions/upload-artifact@v7
         with:
-          name: bomtree-demo-aarch64
-          path: dist/demo/*
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.out_dir }}/*
           retention-days: 14
 
       - name: Publish to Cloudflare R2 (disks.demo.bomtree.org)
@@ -115,18 +151,18 @@ jobs:
             echo "::notice::R2 credentials/vars not configured; skipping upload to disks.demo.bomtree.org."
             exit 0
           fi
-          QCOW2="$(ls dist/demo/bomtree-os-*.qcow2 | head -n 1)"
+          QCOW2="$(ls ${{ matrix.out_dir }}/${{ matrix.qcow2_glob }} | head -n 1)"
           FNAME="$(basename "$QCOW2")"
           aws --endpoint-url "$R2_ENDPOINT" s3 cp \
             "$QCOW2" "s3://${R2_BUCKET}/${FNAME}" \
             --cache-control "public, max-age=31536000, immutable" \
             --content-type "application/octet-stream"
           aws --endpoint-url "$R2_ENDPOINT" s3 cp \
-            dist/demo/SHA256SUMS "s3://${R2_BUCKET}/SHA256SUMS" \
+            "${{ matrix.out_dir }}/SHA256SUMS" "s3://${R2_BUCKET}/${{ matrix.sums_r2 }}" \
             --cache-control "public, max-age=300" \
             --content-type "text/plain; charset=utf-8"
           aws --endpoint-url "$R2_ENDPOINT" s3 cp \
-            dist/demo/manifest.json "s3://${R2_BUCKET}/manifest.json" \
+            "${{ matrix.out_dir }}/manifest.json" "s3://${R2_BUCKET}/${{ matrix.manifest_r2 }}" \
             --cache-control "public, max-age=300" \
             --content-type "application/json"
           echo "Published ${FNAME} to s3://${R2_BUCKET}/"
