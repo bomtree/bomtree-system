@@ -59,7 +59,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() { _ = RemoveAllWritable(tmpDir) }()
 
 	// Stage extra sources under tmpDir/src_extra/<name> so recipes can read $SRC_EXTRA/<name>.
 	if len(cfg.ExtraSrcs) > 0 {

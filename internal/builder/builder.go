@@ -474,7 +474,7 @@ func (b *Builder) buildBinaryNode(
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(stageDir)
+	defer func() { _ = sandbox.RemoveAllWritable(stageDir) }()
 
 	// Stage /usr from optional ExtraUsrDir (bootstrap Stage N-1) plus build_deps and runtime_deps.
 	usrStage := filepath.Join(stageDir, "deps_usr")
