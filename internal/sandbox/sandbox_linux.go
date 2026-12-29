@@ -109,10 +109,10 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 
 	hostBuildDir := filepath.Join(cfg.WorkDir, "build")
 	hostTmpDir := filepath.Join(cfg.WorkDir, "tmp")
-	_ = os.RemoveAll(hostBuildDir)
-	_ = os.RemoveAll(hostTmpDir)
-	defer os.RemoveAll(hostBuildDir)
-	defer os.RemoveAll(hostTmpDir)
+	_ = RemoveAllWritable(hostBuildDir)
+	_ = RemoveAllWritable(hostTmpDir)
+	defer func() { _ = RemoveAllWritable(hostBuildDir) }()
+	defer func() { _ = RemoveAllWritable(hostTmpDir) }()
 
 	cmd := exec.CommandContext(ctx, "/proc/self/exe")
 	cmd.Env = []string{
