@@ -97,6 +97,8 @@ func main() {
 		err = cmdSBOM(ctx, args)
 	case "import":
 		err = cmdImport(ctx, args)
+	case "bump-dep":
+		err = cmdBumpDep(ctx, args)
 	case "apply":
 		err = cmdApply(ctx, args)
 	case "install":
@@ -170,6 +172,7 @@ Commands:
   cache push|pull|sign-and-push    Push/pull or verify+sign+push cached artifacts
   sbom [flags] [<ref>...|--system] Export exact SPDX 3.0 or CycloneDX 1.6 SBOM JSON
   import [flags] <lockfile>        Import go.sum or Cargo.lock into sources/ via AST merge
+  bump-dep [flags] <pkg> <d>@<v>   Bump a Go module or Cargo crate, patch lockfile & update BUILD.bt
   store ls [--store DIR]           List cached src, pkg, and realisations in /bomtree
   lock [flags]                     Evaluate bomtree.bt and write bomtree.lock
   pin [flags]                      Pin bare tags in repos = {...} to <tag>@<7-char-sha>

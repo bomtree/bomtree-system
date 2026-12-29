@@ -201,3 +201,150 @@ checksum = "2222222222222222222222222222222222222222222222222222222222222222"
 		t.Fatalf("unexpected cargo PURLs: %+v", g.Nodes)
 	}
 }
+
+func TestMergePreservesMetadataAndPatches(t *testing.T) {
+	ctx := context.Background()
+	repoDir := seedHelperRepo(t)
+
+	// Go module with curated homepage, description, and per-version patches.
+	goStar := filepath.Join(repoDir, "sources", "go-mod", "example.com", "secmod.bt")
+	if err := os.MkdirAll(filepath.Dir(goStar), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initialGo := `load("//lib/fetch.bt", "https")
+load("//lib/go.bt", "go_module_versions")
+
+go_module_versions(
+    name = "go-mod/example.com/secmod",
+    license = "BSD-3-Clause",
+    homepage = "https://example.com/secmod",
+    description = "Security demo module",
+    versions = {
+        "1.0.0": https(
+            url = "https://example.invalid/secmod/@v/v1.0.0.zip",
+            hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        ),
+    },
+    patches = {
+        "1.0.0": [
+            patch("secmod-cve-2026-1234.patch", fixes = ["CVE-2026-1234"]),
+            "secmod-compat.patch",
+        ],
+    },
+)
+`
+	if err := os.WriteFile(goStar, []byte(initialGo), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(goStar), "secmod-cve-2026-1234.patch"), []byte("--- a/x.go\n+++ b/x.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(goStar), "secmod-compat.patch"), []byte("--- a/y.go\n+++ b/y.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/example.com/secmod/@v/v1.1.0.zip" {
+			_, _ = w.Write([]byte("zip-v1.1"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	sumFile := filepath.Join(t.TempDir(), "go.sum")
+	if err := os.WriteFile(sumFile, []byte("example.com/secmod v1.1.0 h1:abc=\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportGoSum(ctx, sumFile, GoSumOptions{RepoDir: repoDir, GoProxyURL: srv.URL}); err != nil {
+		t.Fatalf("ImportGoSum: %v", err)
+	}
+	mergedGo, err := os.ReadFile(goStar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`homepage = "https://example.com/secmod"`,
+		`description = "Security demo module"`,
+		`patch("secmod-cve-2026-1234.patch", fixes = ["CVE-2026-1234"])`,
+		`"secmod-compat.patch"`,
+	} {
+		if !strings.Contains(string(mergedGo), want) {
+			t.Fatalf("expected %s to be preserved in:\n%s", want, string(mergedGo))
+		}
+	}
+
+	// Rust crate with per-version patches.
+	crateStar := filepath.Join(repoDir, "sources", "cargo", "s", "se", "secrate.bt")
+	if err := os.MkdirAll(filepath.Dir(crateStar), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initialCrate := `load("//lib/fetch.bt", "https_tarball")
+load("//lib/rust.bt", "crate_versions")
+
+crate_versions(
+    name = "cargo/secrate",
+    license = "MIT",
+    homepage = "https://crates.io/crates/secrate",
+    versions = {
+        "0.1.0": https_tarball(
+            url = "https://static.crates.io/crates/secrate/secrate-0.1.0.crate",
+            hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            strip_prefix = "secrate-0.1.0",
+        ),
+    },
+    patches = {
+        "0.1.0": [
+            patch("secrate-cve-2026-9999.patch", fixes = ["CVE-2026-9999"]),
+        ],
+    },
+)
+`
+	if err := os.WriteFile(crateStar, []byte(initialCrate), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(crateStar), "secrate-cve-2026-9999.patch"), []byte("--- a/lib.rs\n+++ b/lib.rs\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cargoLock := filepath.Join(t.TempDir(), "Cargo.lock")
+	if err := os.WriteFile(cargoLock, []byte(`
+version = 3
+
+[[package]]
+name = "secrate"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2222222222222222222222222222222222222222222222222222222222222222"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportCargoLock(ctx, cargoLock, CargoLockOptions{RepoDir: repoDir}); err != nil {
+		t.Fatalf("ImportCargoLock: %v", err)
+	}
+
+	g := commitAndEval(t, repoDir, []string{
+		"r@v1#go-mod/example.com/secmod:1.0.0",
+		"r@v1#go-mod/example.com/secmod:1.1.0",
+		"r@v1#cargo/secrate:0.1.0",
+		"r@v1#cargo/secrate:0.2.0",
+	})
+	byKey := make(map[string]*eval.Node)
+	for _, rid := range g.Roots {
+		n := g.Nodes[rid]
+		byKey[n.Package+":"+n.Version] = n
+	}
+	if go10 := byKey["go-mod/example.com/secmod:1.0.0"]; len(go10.Patches) != 2 || len(go10.Patches[0].Fixes) != 1 || go10.Patches[0].Fixes[0] != "CVE-2026-1234" {
+		t.Fatalf("unexpected patches on secmod:1.0.0: %+v", go10.Patches)
+	}
+	if go11 := byKey["go-mod/example.com/secmod:1.1.0"]; len(go11.Patches) != 0 {
+		t.Fatalf("expected no patches on secmod:1.1.0, got %+v", go11.Patches)
+	}
+	if c01 := byKey["cargo/secrate:0.1.0"]; len(c01.Patches) != 1 || c01.Patches[0].Fixes[0] != "CVE-2026-9999" {
+		t.Fatalf("unexpected patches on secrate:0.1.0: %+v", c01.Patches)
+	}
+	if c02 := byKey["cargo/secrate:0.2.0"]; len(c02.Patches) != 0 {
+		t.Fatalf("expected no patches on secrate:0.2.0, got %+v", c02.Patches)
+	}
+}
+

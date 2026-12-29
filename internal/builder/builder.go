@@ -321,10 +321,25 @@ func (b *Builder) buildSourceNode(ctx context.Context, node *eval.Node) (*NodeRe
 		if err := b.Store.MaterializeManifest(m, patchDir); err != nil {
 			return nil, fmt.Errorf("materializing source for patching: %w", err)
 		}
-		if err := ApplyPatches(patchDir, node.Patches); err != nil {
+		targetDir := patchDir
+		if strings.HasPrefix(node.Package, "go-mod/") {
+			if zipPath, ok := findSingleZipFile(patchDir); ok {
+				extractDir, err := os.MkdirTemp(filepath.Join(b.Store.Root, "tmp"), "src-gomod-unzip-")
+				if err != nil {
+					return nil, err
+				}
+				defer os.RemoveAll(extractDir)
+				modPath := strings.TrimPrefix(node.Package, "go-mod/")
+				if err := extractGoModuleZip(zipPath, extractDir, modPath, node.Version); err != nil {
+					return nil, fmt.Errorf("extracting go module zip for patching: %w", err)
+				}
+				targetDir = extractDir
+			}
+		}
+		if err := ApplyPatches(targetDir, node.Patches); err != nil {
 			return nil, fmt.Errorf("applying patches: %w", err)
 		}
-		entries, treeHash, err := b.Store.IngestDir(patchDir)
+		entries, treeHash, err := b.Store.IngestDir(targetDir)
 		if err != nil {
 			return nil, fmt.Errorf("ingesting patched source tree: %w", err)
 		}
@@ -653,6 +668,9 @@ func (b *Builder) buildBinaryNode(
 		bridgesDir = bridgeCandidate
 		for k, v := range bridgeEnv {
 			mergedEnv[k] = v
+		}
+		if err := SyncBuildLockfiles(srcMainDir, bridgeCandidate, srcDepsMap, srcDepHashes); err != nil {
+			return nil, fmt.Errorf("syncing lockfiles: %w", err)
 		}
 	}
 	for k, v := range node.Env {
