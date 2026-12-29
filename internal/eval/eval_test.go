@@ -1705,3 +1705,172 @@ func TestOutputDepsAndSelectors(t *testing.T) {
 	}
 }
 
+func TestMetaPackageAndValidation(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{
+		"pkgs/g/greetd/BUILD.bt": `
+package(
+    name = "greetd",
+    version = "0.10.3",
+    src = source_spec(handler = "https_tarball", url = "https://example.com/greetd.tar.gz", hash = "sha256:0000000000000001"),
+    license = "GPL-3.0-only",
+)
+`,
+		"pkgs/d/desktop-labwc/BUILD.bt": `
+package(
+    name = "desktop-labwc",
+    version = "1.0.0",
+    kind = "meta",
+    license = "MIT",
+    description = "Lightweight Labwc desktop bundle",
+    runtime_deps = ["//pkgs/g/greetd"],
+    build_cmd = "mkdir -p $OUT/out/usr/share/wayland-sessions",
+    test_cmd = "test -d /usr/share/wayland-sessions",
+)
+`,
+		"pkgs/d/desktop-pure/BUILD.bt": `
+package(
+    name = "desktop-pure",
+    version = "1.0.0",
+    kind = "meta",
+    license = "MIT",
+    runtime_deps = ["//pkgs/g/greetd"],
+)
+`,
+		"pkgs/b/bad-meta-src/BUILD.bt": `
+package(
+    name = "bad-meta-src",
+    version = "1.0.0",
+    kind = "meta",
+    src = source_spec(handler = "https_tarball", url = "https://example.com/x.tar.gz", hash = "sha256:0000000000000002"),
+    license = "MIT",
+)
+`,
+		"pkgs/b/bad-meta-patch/BUILD.bt": `
+package(
+    name = "bad-meta-patch",
+    version = "1.0.0",
+    kind = "meta",
+    patches = ["foo.patch"],
+    license = "MIT",
+)
+`,
+		"pkgs/b/bad-bin-nosrc/BUILD.bt": `
+package(
+    name = "bad-bin-nosrc",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+)
+`,
+	}
+
+	repoURL, sha := commitRepo(t, files, "v1")
+	mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": repoURL})
+	ev := NewEvaluator(mgr, Platform{OS: "linux", Arch: "x86_64"}, Platform{OS: "linux", Arch: "x86_64"}, nil, nil)
+
+	g, err := ev.EvalRefs(ctx, []string{"bomtree@" + sha + "#desktop-labwc", "bomtree@" + sha + "#desktop-pure"})
+	if err != nil {
+		t.Fatalf("eval meta packages: %v", err)
+	}
+	nLabwc := g.Nodes[g.Roots[0]]
+	if nLabwc.Kind != "meta" || nLabwc.Source.Handler != "" {
+		t.Fatalf("unexpected desktop-labwc node: kind=%q src=%+v", nLabwc.Kind, nLabwc.Source)
+	}
+	if !nLabwc.HasOutput("out") || len(nLabwc.RuntimeOutputNames()) != 1 || nLabwc.RuntimeOutputNames()[0] != "out" {
+		t.Fatalf("expected implicit out output on meta node, got outputs=%v", nLabwc.Outputs)
+	}
+	if len(nLabwc.RuntimeDeps) != 1 {
+		t.Fatalf("expected 1 runtime_dep, got %v", nLabwc.RuntimeDeps)
+	}
+	nPure := g.Nodes[g.Roots[1]]
+	if nPure.Kind != "meta" || nPure.BuildCmd != "" {
+		t.Fatalf("unexpected desktop-pure node: %+v", nPure)
+	}
+
+	for _, tc := range []struct {
+		ref  string
+		want string
+	}{
+		{"bomtree@" + sha + "#bad-meta-src", "must not specify src"},
+		{"bomtree@" + sha + "#bad-meta-patch", "must not specify patches"},
+		{"bomtree@" + sha + "#bad-bin-nosrc", "src is required"},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			if _, err := ev.EvalRefs(ctx, []string{tc.ref}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: expected error containing %q, got %v", tc.ref, tc.want, err)
+			}
+		})
+	}
+}
+
+func TestSystemDesktopAndDisplayManager(t *testing.T) {
+	ws, err := EvalWorkspaceSource("system.bt", []byte(`
+system(
+    profile = "workstation",
+    desktop = "labwc",
+    packages = ["bomtree#git"],
+)
+`))
+	if err != nil {
+		t.Fatalf("eval single desktop: %v", err)
+	}
+	if !ws.System.HasDesktop() || len(ws.System.Desktop) != 1 || ws.System.Desktop[0] != "labwc" {
+		t.Fatalf("unexpected Desktop: %+v", ws.System)
+	}
+	if got := ws.System.EffectiveDisplayManager(); got != "greetd" {
+		t.Fatalf("EffectiveDisplayManager = %q, want greetd", got)
+	}
+	if got := ws.System.DisplayManagerServiceName(); got != "greetd.service" {
+		t.Fatalf("DisplayManagerServiceName = %q, want greetd.service", got)
+	}
+	wantRefs := []string{"bomtree#git", "bomtree#desktop-labwc", "bomtree#greetd"}
+	if got := ws.System.ResolvedPackages(); strings.Join(got, ",") != strings.Join(wantRefs, ",") {
+		t.Fatalf("ResolvedPackages = %v, want %v", got, wantRefs)
+	}
+
+	ws2, err := EvalWorkspaceSource("system2.bt", []byte(`
+system(
+    desktop = ["desktop-labwc", "sway", "custom#desktop-hyprland", "sway"],
+    display_manager = "custom#sddm:0.21",
+    packages = ["bomtree#vim", "bomtree#desktop-sway"],
+)
+`))
+	if err != nil {
+		t.Fatalf("eval multi desktop: %v", err)
+	}
+	if got := ws2.System.DisplayManagerServiceName(); got != "sddm.service" {
+		t.Fatalf("DisplayManagerServiceName = %q, want sddm.service", got)
+	}
+	wantMulti := []string{"bomtree#vim", "bomtree#desktop-sway", "bomtree#desktop-labwc", "custom#desktop-hyprland", "custom#sddm:0.21"}
+	if got := ws2.System.ResolvedPackages(); strings.Join(got, ",") != strings.Join(wantMulti, ",") {
+		t.Fatalf("ResolvedPackages = %v, want %v", got, wantMulti)
+	}
+
+	wsNone, err := EvalWorkspaceSource("system3.bt", []byte(`
+system(
+    desktop = "labwc",
+    display_manager = "none",
+    packages = ["bomtree#git"],
+)
+`))
+	if err != nil {
+		t.Fatalf("eval dm=none: %v", err)
+	}
+	if wsNone.System.EffectiveDisplayManager() != "" || wsNone.System.DisplayManagerServiceName() != "" {
+		t.Fatalf("expected empty DM for none, got %+v", wsNone.System)
+	}
+
+	for _, bad := range []string{
+		`system(desktop = "BAD NAME!")`,
+		`system(desktop = [""])`,
+		`system(display_manager = "bad dm")`,
+		`system(display_manager = 123)`,
+	} {
+		if _, err := EvalWorkspaceSource("bad.bt", []byte(bad)); err == nil {
+			t.Fatalf("expected error for %s", bad)
+		}
+	}
+}
+
+

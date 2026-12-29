@@ -77,6 +77,9 @@ func NewMatcher(pkgs []eval.PackageSummary) *Matcher {
 		byProduct: make(map[string][]int),
 	}
 	for i, pkg := range pkgs {
+		if pkg.Kind == "meta" {
+			continue
+		}
 		base := normalizeToken(lookupBaseName(pkg.Name))
 		rule, hasRule := knownPackages[lookupBaseName(pkg.Name)]
 		eco, coord := parseEcosystemTarget(pkg)

@@ -366,7 +366,7 @@ func (e *Evaluator) resolveTargetWithOutput(
 	}
 
 	outputs := append([]string(nil), def.Outputs...)
-	if effectiveKind == "binary" && len(outputs) == 0 {
+	if (effectiveKind == "binary" || effectiveKind == "meta") && len(outputs) == 0 {
 		outputs = []string{"out"}
 	}
 
@@ -696,7 +696,7 @@ func availableOutputs(n *Node) string {
 		return ""
 	}
 	if len(n.Outputs) == 0 {
-		if n.Kind == "binary" {
+		if n.Kind == "binary" || n.Kind == "meta" {
 			return "out"
 		}
 		return "(none)"
@@ -721,7 +721,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		var (
 			name        string
 			version     string
-			srcV        starlark.Value
+			srcV        starlark.Value = starlark.None
 			extraSrcsV  starlark.Value = starlark.None
 			patchesV    starlark.Value = starlark.None
 			license     string
@@ -746,7 +746,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
 			"name", &name,
 			"version", &version,
-			"src", &srcV,
+			"src?", &srcV,
 			"extra_srcs?", &extraSrcsV,
 			"patches?", &patchesV,
 			"license", &license,
@@ -777,8 +777,8 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		if version == "" {
 			return nil, fmt.Errorf("package(%q): version must not be empty", name)
 		}
-		if kind != "binary" && kind != "source" {
-			return nil, fmt.Errorf("package(%q:%s): invalid kind %q (must be \"binary\" or \"source\")", name, version, kind)
+		if kind != "binary" && kind != "source" && kind != "meta" {
+			return nil, fmt.Errorf("package(%q:%s): invalid kind %q (must be \"binary\", \"source\", or \"meta\")", name, version, kind)
 		}
 		if license == "" {
 			return nil, fmt.Errorf("package(%q:%s): license must not be empty", name, version)
@@ -793,6 +793,18 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			return nil, fmt.Errorf("package(%q:%s): invalid description (must be a single line)", name, version)
 		}
 		description = strings.TrimSpace(description)
+		if kind == "meta" {
+			if srcV != nil && srcV != starlark.None {
+				return nil, fmt.Errorf("package(%q:%s): kind \"meta\" must not specify src", name, version)
+			}
+			if patchesV != nil && patchesV != starlark.None {
+				return nil, fmt.Errorf("package(%q:%s): kind \"meta\" must not specify patches", name, version)
+			}
+		} else {
+			if srcV == nil || srcV == starlark.None {
+				return nil, fmt.Errorf("package(%q:%s): src is required for kind %q", name, version, kind)
+			}
+		}
 		if patchesV != starlark.None {
 			if _, isCallable := patchesV.(starlark.Callable); !isCallable {
 				if _, err := unpackPatchDecls(fn.Name(), "patches", patchesV); err != nil {
@@ -801,9 +813,13 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			}
 		}
 
-		srcSpec, err := unpackSourceSpec(srcV)
-		if err != nil {
-			return nil, fmt.Errorf("package(%q:%s): %w", name, version, err)
+		var srcSpec SourceSpec
+		if kind != "meta" {
+			var err error
+			srcSpec, err = unpackSourceSpec(srcV)
+			if err != nil {
+				return nil, fmt.Errorf("package(%q:%s): %w", name, version, err)
+			}
 		}
 		aliases, err := unpackStringDict(fn.Name(), "aliases", aliasesV)
 		if err != nil {
@@ -836,7 +852,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		if err != nil {
 			return nil, err
 		}
-		if kind == "binary" && len(outputs) > 0 {
+		if (kind == "binary" || kind == "meta") && len(outputs) > 0 {
 			seenOut := make(map[string]bool, len(outputs))
 			for _, o := range outputs {
 				if err := ref.ValidateOutputName(o); err != nil {

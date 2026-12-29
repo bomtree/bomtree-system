@@ -46,19 +46,21 @@ type Generation struct {
 	RepoCommits  []string  `json:"repo_commits,omitempty"`
 
 	// OS generation metadata.
-	ID           int            `json:"id"`
-	ParentID     int            `json:"parent_id,omitempty"`
-	Profile      string         `json:"profile"`
-	ClosureHash  string         `json:"closure_hash"`
-	CFSPath      string         `json:"cfs_path"`
-	KernelPath   string         `json:"kernel_path,omitempty"`
-	KernelSHA256 string         `json:"kernel_sha256,omitempty"`
-	InitrdPath   string         `json:"initrd_path,omitempty"`
-	InitrdSHA256 string         `json:"initrd_sha256,omitempty"`
-	Packages     []PackageEntry `json:"packages,omitempty"`
-	EtcSnapshot  string         `json:"etc_snapshot,omitempty"`
-	RebootMode   string         `json:"reboot_mode"`
-	BootEntry    string         `json:"boot_entry,omitempty"`
+	ID             int            `json:"id"`
+	ParentID       int            `json:"parent_id,omitempty"`
+	Profile        string         `json:"profile"`
+	Desktop        []string       `json:"desktop,omitempty"`
+	DisplayManager string         `json:"display_manager,omitempty"`
+	ClosureHash    string         `json:"closure_hash"`
+	CFSPath        string         `json:"cfs_path"`
+	KernelPath     string         `json:"kernel_path,omitempty"`
+	KernelSHA256   string         `json:"kernel_sha256,omitempty"`
+	InitrdPath     string         `json:"initrd_path,omitempty"`
+	InitrdSHA256   string         `json:"initrd_sha256,omitempty"`
+	Packages       []PackageEntry `json:"packages,omitempty"`
+	EtcSnapshot    string         `json:"etc_snapshot,omitempty"`
+	RebootMode     string         `json:"reboot_mode"`
+	BootEntry      string         `json:"boot_entry,omitempty"`
 }
 
 // Manager manages atomic OS generations, /etc sync/snapshots, and systemd-boot entries.
@@ -82,6 +84,11 @@ func NewManager(st *store.Store, etcDir, varLibDir, bootDir string) *Manager {
 // ApplyOptions configures creating and activating a new OS generation.
 type ApplyOptions struct {
 	Profile                string
+	Desktop                []string
+	DisplayManager         string
+	ManageDesktopUnits     bool
+	DesktopEnabled         bool
+	DisplayManagerService  string
 	Manifests              []*store.Manifest
 	Realisations           []string
 	SrcHashes              []string
@@ -290,19 +297,21 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 	}
 
 	gen := &Generation{
-		Name:         fmt.Sprintf("gen-%d", nextID),
-		Kind:         "generation",
-		CreatedAt:    time.Now().UTC(),
-		Closures:     []string{tree.ClosureHash},
-		PkgHashes:    pkgHashes,
-		SrcHashes:    append([]string(nil), opts.SrcHashes...),
-		Realisations: append([]string(nil), opts.Realisations...),
-		RepoCommits:  append([]string(nil), opts.RepoCommits...),
-		ID:           nextID,
-		Profile:      profile,
-		ClosureHash:  tree.ClosureHash,
-		CFSPath:      cfsPath,
-		Packages:     pkgs,
+		Name:           fmt.Sprintf("gen-%d", nextID),
+		Kind:           "generation",
+		CreatedAt:      time.Now().UTC(),
+		Closures:       []string{tree.ClosureHash},
+		PkgHashes:      pkgHashes,
+		SrcHashes:      append([]string(nil), opts.SrcHashes...),
+		Realisations:   append([]string(nil), opts.Realisations...),
+		RepoCommits:    append([]string(nil), opts.RepoCommits...),
+		ID:             nextID,
+		Profile:        profile,
+		Desktop:        append([]string(nil), opts.Desktop...),
+		DisplayManager: opts.DisplayManager,
+		ClosureHash:    tree.ClosureHash,
+		CFSPath:        cfsPath,
+		Packages:       pkgs,
 	}
 	if prev != nil {
 		gen.ParentID = prev.ID
@@ -348,7 +357,45 @@ func (m *Manager) Apply(opts ApplyOptions) (*ApplyResult, error) {
 	// Snapshot & sync /etc from factory defaults in the new closure.
 	var etcRep *etc.SyncReport
 	if !opts.SkipEtcSync && m.EtcDir != "" && m.VarLibDir != "" {
-		etcRep, err = etc.SyncFromTree(m.Store, tree, m.EtcDir, m.VarLibDir, strconv.Itoa(nextID))
+		if opts.ManageDesktopUnits {
+			const (
+				relDefaultTarget  = "systemd/system/default.target"
+				relDisplayManager = "systemd/system/display-manager.service"
+			)
+			var extraFiles []etc.FactoryFile
+			var removeTracked []string
+			if opts.DesktopEnabled {
+				extraFiles = append(extraFiles, etc.FactoryFile{
+					RelPath:       relDefaultTarget,
+					Mode:          0o777,
+					SymlinkTarget: "/usr/lib/systemd/system/graphical.target",
+				})
+				if opts.DisplayManagerService != "" {
+					extraFiles = append(extraFiles, etc.FactoryFile{
+						RelPath:       relDisplayManager,
+						Mode:          0o777,
+						SymlinkTarget: "/usr/lib/systemd/system/" + opts.DisplayManagerService,
+					})
+				} else {
+					removeTracked = append(removeTracked, relDisplayManager)
+				}
+			} else {
+				removeTracked = append(removeTracked, relDisplayManager)
+				db, dbErr := etc.LoadState(etc.StateDBPath(m.VarLibDir))
+				if dbErr == nil {
+					if _, tracked := db.Files[relDefaultTarget]; tracked {
+						extraFiles = append(extraFiles, etc.FactoryFile{
+							RelPath:       relDefaultTarget,
+							Mode:          0o777,
+							SymlinkTarget: "/usr/lib/systemd/system/multi-user.target",
+						})
+					}
+				}
+			}
+			etcRep, err = etc.SyncFromTreeWithExtras(m.Store, tree, m.EtcDir, m.VarLibDir, strconv.Itoa(nextID), extraFiles, removeTracked)
+		} else {
+			etcRep, err = etc.SyncFromTree(m.Store, tree, m.EtcDir, m.VarLibDir, strconv.Itoa(nextID))
+		}
 		if err != nil {
 			return nil, fmt.Errorf("syncing /etc factory defaults: %w", err)
 		}

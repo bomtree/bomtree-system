@@ -187,7 +187,7 @@ func cmdOCI(ctx context.Context, args []string) error {
 					env[k] = v
 				}
 			} else if ws.System != nil {
-				refs = append(refs, ws.System.Packages...)
+				refs = append(refs, ws.System.ResolvedPackages()...)
 				for k, v := range ws.System.Env {
 					env[k] = v
 				}

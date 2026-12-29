@@ -54,7 +54,11 @@ func cmdApply(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if ws.System == nil || len(ws.System.Packages) == 0 {
+	var sysPkgRefs []string
+	if ws.System != nil {
+		sysPkgRefs = ws.System.ResolvedPackages()
+	}
+	if len(sysPkgRefs) == 0 {
 		return fmt.Errorf("workspace %s defines no system(packages=[...]) packages", *wsFile)
 	}
 
@@ -78,7 +82,7 @@ func cmdApply(ctx context.Context, args []string) error {
 		return err
 	}
 	ev := eval.NewEvaluator(mgr, host, target, ws.Overrides, pins)
-	g, err := ev.EvalRefs(ctx, ws.System.Packages)
+	g, err := ev.EvalRefs(ctx, sysPkgRefs)
 	if err != nil {
 		return err
 	}
@@ -138,7 +142,7 @@ func cmdApply(ctx context.Context, args []string) error {
 	if prev, perr := gm.Current(); perr == nil && prev != nil {
 		for _, p := range prev.Packages {
 			switch p.Package {
-			case "bomtree-os-base", "bomtree-base", "bomtree-demo", "bomtree-demo-base":
+			case "bomtree-os-base", "bomtree-base", "bomtree-demo", "bomtree-demo-base", "bomtree-demo-systemd", "bomtree-demo-systemd-base":
 			default:
 				continue
 			}
@@ -191,6 +195,11 @@ func cmdApply(ctx context.Context, args []string) error {
 
 	res, err := gm.Apply(generation.ApplyOptions{
 		Profile:                ws.System.Profile,
+		Desktop:                ws.System.Desktop,
+		DisplayManager:         ws.System.EffectiveDisplayManager(),
+		ManageDesktopUnits:     true,
+		DesktopEnabled:         ws.System.HasDesktop(),
+		DisplayManagerService:  ws.System.DisplayManagerServiceName(),
 		Manifests:              manifests,
 		Realisations:           realisations,
 		SrcHashes:              srcHashes,
@@ -642,6 +651,7 @@ func cmdImage(ctx context.Context, args []string) error {
 	var manifests []*store.Manifest
 	var realisations []string
 	var repoCommits []string
+	var wsSys *eval.SystemDecl
 	effectiveKernel := *kernelPath
 
 	if *wsFile != "" || *packagesFlag != "" {
@@ -666,7 +676,8 @@ func cmdImage(ctx context.Context, args []string) error {
 				return err
 			}
 			if ws.System != nil {
-				pkgRefs = append(pkgRefs, ws.System.Packages...)
+				wsSys = ws.System
+				pkgRefs = append(pkgRefs, ws.System.ResolvedPackages()...)
 			}
 		}
 		if *packagesFlag != "" {
@@ -839,7 +850,7 @@ func cmdImage(ctx context.Context, args []string) error {
 	}
 
 	gm := generation.NewManager(st, *etcDir, *varLibDir, *bootDir)
-	res, err := gm.Apply(generation.ApplyOptions{
+	applyOpts := generation.ApplyOptions{
 		Profile:                *profile,
 		Manifests:              manifests,
 		Realisations:           realisations,
@@ -851,7 +862,15 @@ func cmdImage(ctx context.Context, args []string) error {
 		MaterializeDirFallback: *materializeDir,
 		BootTimeoutSeconds:     *bootTimeout,
 		BootConsoleMode:        *bootConsoleMode,
-	})
+	}
+	if wsSys != nil {
+		applyOpts.Desktop = wsSys.Desktop
+		applyOpts.DisplayManager = wsSys.EffectiveDisplayManager()
+		applyOpts.ManageDesktopUnits = true
+		applyOpts.DesktopEnabled = wsSys.HasDesktop()
+		applyOpts.DisplayManagerService = wsSys.DisplayManagerServiceName()
+	}
+	res, err := gm.Apply(applyOpts)
 	if err != nil {
 		return err
 	}

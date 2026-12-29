@@ -3,7 +3,9 @@ package eval
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"sort"
+	"strings"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
@@ -46,9 +48,11 @@ type ImageDecl struct {
 
 // SystemDecl represents a system(...) declaration in system.bt.
 type SystemDecl struct {
-	Packages []string          `json:"packages"`
-	Profile  string            `json:"profile,omitempty"`
-	Env      map[string]string `json:"env,omitempty"`
+	Packages       []string          `json:"packages"`
+	Profile        string            `json:"profile,omitempty"`
+	Desktop        []string          `json:"desktop,omitempty"`
+	DisplayManager string            `json:"display_manager,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
 }
 
 // WorkspaceConfig holds the evaluated contents of bomtree.bt or system.bt.
@@ -174,13 +178,17 @@ func EvalWorkspaceSource(filename string, src []byte) (*WorkspaceConfig, error) 
 
 	systemBuiltin := func(thread *starlark.Thread, fn *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		var (
-			pkgsV   starlark.Value = starlark.None
-			profile                = "workstation"
-			envV    starlark.Value = starlark.None
+			pkgsV    starlark.Value = starlark.None
+			profile                 = "workstation"
+			desktopV starlark.Value = starlark.None
+			dmV      starlark.Value = starlark.None
+			envV     starlark.Value = starlark.None
 		)
 		if err := starlark.UnpackArgs(fn.Name(), args, kwargs,
 			"packages?", &pkgsV,
 			"profile?", &profile,
+			"desktop?", &desktopV,
+			"display_manager?", &dmV,
 			"env?", &envV,
 		); err != nil {
 			return nil, err
@@ -192,14 +200,24 @@ func EvalWorkspaceSource(filename string, src []byte) (*WorkspaceConfig, error) 
 		if err != nil {
 			return nil, err
 		}
+		desktops, err := unpackDesktopEntries(fn.Name(), desktopV)
+		if err != nil {
+			return nil, err
+		}
+		dm, err := unpackDisplayManager(fn.Name(), dmV)
+		if err != nil {
+			return nil, err
+		}
 		env, err := unpackStringDict(fn.Name(), "env", envV)
 		if err != nil {
 			return nil, err
 		}
 		cfg.System = &SystemDecl{
-			Packages: pkgs,
-			Profile:  profile,
-			Env:      env,
+			Packages:       pkgs,
+			Profile:        profile,
+			Desktop:        desktops,
+			DisplayManager: dm,
+			Env:            env,
 		}
 		return starlark.None, nil
 	}
@@ -411,3 +429,187 @@ func (c *WorkspaceConfig) Aliases() map[string]string {
 	}
 	return out
 }
+
+var desktopNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+// ValidateDesktopEntry validates a single entry in system(desktop = ...).
+// Entries may be either a short name matching ^[a-z0-9][a-z0-9._-]*$ (e.g. "labwc"
+// or "desktop-labwc") or a full package ref containing '#' (e.g. "custom#desktop-hyprland").
+func ValidateDesktopEntry(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return fmt.Errorf("desktop entry must not be empty")
+	}
+	if strings.Contains(s, "#") {
+		if _, err := ref.Parse(s); err != nil {
+			return fmt.Errorf("invalid desktop package reference %q: %w", s, err)
+		}
+		return nil
+	}
+	if !desktopNameRe.MatchString(s) {
+		return fmt.Errorf("invalid desktop name %q (expected ^[a-z0-9][a-z0-9._-]*$ or repo#pkg ref)", s)
+	}
+	return nil
+}
+
+// ValidateDisplayManager validates system(display_manager = ...).
+// Valid values are "none", a short name matching ^[a-z0-9][a-z0-9._-]*$, or a full package ref containing '#'.
+func ValidateDisplayManager(s string) error {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "none" {
+		return nil
+	}
+	if strings.Contains(s, "#") {
+		if _, err := ref.Parse(s); err != nil {
+			return fmt.Errorf("invalid display_manager package reference %q: %w", s, err)
+		}
+		return nil
+	}
+	if !desktopNameRe.MatchString(s) {
+		return fmt.Errorf("invalid display_manager name %q (expected \"none\", ^[a-z0-9][a-z0-9._-]*$, or repo#pkg ref)", s)
+	}
+	return nil
+}
+
+func unpackDesktopEntries(fnName string, v starlark.Value) ([]string, error) {
+	if v == nil || v == starlark.None {
+		return nil, nil
+	}
+	var raw []string
+	switch x := v.(type) {
+	case starlark.String:
+		s := strings.TrimSpace(string(x))
+		if s == "" {
+			return nil, nil
+		}
+		raw = []string{s}
+	default:
+		list, err := unpackStringList(fnName, "desktop", v)
+		if err != nil {
+			return nil, err
+		}
+		raw = list
+	}
+	var out []string
+	seen := make(map[string]bool, len(raw))
+	for _, entry := range raw {
+		entry = strings.TrimSpace(entry)
+		if err := ValidateDesktopEntry(entry); err != nil {
+			return nil, fmt.Errorf("%s(): %w", fnName, err)
+		}
+		if seen[entry] {
+			continue
+		}
+		seen[entry] = true
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+func unpackDisplayManager(fnName string, v starlark.Value) (string, error) {
+	if v == nil || v == starlark.None {
+		return "", nil
+	}
+	s, ok := v.(starlark.String)
+	if !ok {
+		return "", fmt.Errorf("%s(): display_manager must be a string or None, got %s", fnName, v.Type())
+	}
+	val := strings.TrimSpace(string(s))
+	if err := ValidateDisplayManager(val); err != nil {
+		return "", fmt.Errorf("%s(): %w", fnName, err)
+	}
+	return val, nil
+}
+
+// HasDesktop reports whether at least one desktop environment is declared.
+func (s *SystemDecl) HasDesktop() bool {
+	return s != nil && len(s.Desktop) > 0
+}
+
+// EffectiveDisplayManager returns the configured display manager name/ref,
+// defaulting to "greetd" when a desktop is enabled and display_manager is empty.
+// Returns "" when desktop is disabled or display_manager is "none".
+func (s *SystemDecl) EffectiveDisplayManager() string {
+	if !s.HasDesktop() || s.DisplayManager == "none" {
+		return ""
+	}
+	if s.DisplayManager == "" {
+		return "greetd"
+	}
+	return s.DisplayManager
+}
+
+// DisplayManagerServiceName returns the systemd unit name (e.g. "greetd.service")
+// for EffectiveDisplayManager, or "" when no display manager is active.
+func (s *SystemDecl) DisplayManagerServiceName() string {
+	dm := s.EffectiveDisplayManager()
+	if dm == "" {
+		return ""
+	}
+	pkgName := dm
+	if strings.Contains(dm, "#") {
+		if r, err := ref.Parse(dm); err == nil {
+			pkgName = r.Package
+		}
+	}
+	return pkgName + ".service"
+}
+
+// DesktopPackageRefs resolves Desktop and EffectiveDisplayManager into deduplicated package refs.
+func (s *SystemDecl) DesktopPackageRefs() []string {
+	if !s.HasDesktop() {
+		return nil
+	}
+	var refs []string
+	seen := make(map[string]bool, len(s.Desktop)+1)
+	add := func(r string) {
+		if r == "" || seen[r] {
+			return
+		}
+		seen[r] = true
+		refs = append(refs, r)
+	}
+	for _, d := range s.Desktop {
+		switch {
+		case strings.Contains(d, "#"):
+			add(d)
+		case strings.HasPrefix(d, "desktop-"):
+			add("bomtree#" + d)
+		default:
+			add("bomtree#desktop-" + d)
+		}
+	}
+	if dm := s.EffectiveDisplayManager(); dm != "" {
+		if strings.Contains(dm, "#") {
+			add(dm)
+		} else {
+			add("bomtree#" + dm)
+		}
+	}
+	return refs
+}
+
+// ResolvedPackages returns Packages combined with any desktop/display_manager package refs,
+// deduplicated while preserving order.
+func (s *SystemDecl) ResolvedPackages() []string {
+	if s == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool, len(s.Packages)+len(s.Desktop)+1)
+	add := func(r string) {
+		if r == "" || seen[r] {
+			return
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	for _, p := range s.Packages {
+		add(p)
+	}
+	for _, p := range s.DesktopPackageRefs() {
+		add(p)
+	}
+	return out
+}
+

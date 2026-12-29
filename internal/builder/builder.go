@@ -510,13 +510,17 @@ func (b *Builder) buildBinaryNode(
 		}
 	}
 
-	// 3. Cache miss -> Phase 1 fetch + Phase 2 sandboxed build.
-	if emit != nil {
-		emit(PhaseFetching, "", 0)
-	}
-	srcManifest, err := fetch.FetchSource(ctx, b.Store, node.Package, node.Version, node.License, node.PURL, node.Source)
-	if err != nil {
-		return nil, fmt.Errorf("phase 1 fetch: %w", err)
+	// 3. Cache miss -> Phase 1 fetch (skipped for source-less meta packages) + Phase 2 sandboxed build.
+	var srcManifest *store.Manifest
+	if node.Kind != "meta" || node.Source.Handler != "" {
+		if emit != nil {
+			emit(PhaseFetching, "", 0)
+		}
+		var fetchErr error
+		srcManifest, fetchErr = fetch.FetchSource(ctx, b.Store, node.Package, node.Version, node.License, node.PURL, node.Source)
+		if fetchErr != nil {
+			return nil, fmt.Errorf("phase 1 fetch: %w", fetchErr)
+		}
 	}
 
 	stageDir, err := os.MkdirTemp(filepath.Join(b.Store.Root, "tmp"), "build-")
@@ -702,14 +706,17 @@ func (b *Builder) buildBinaryNode(
 		}
 	}
 
-	// Stage /src/main.
-	srcMainDir := filepath.Join(stageDir, "src_main")
-	if err := b.Store.MaterializeManifest(srcManifest, srcMainDir); err != nil {
-		return nil, fmt.Errorf("materializing src/main: %w", err)
-	}
-	if len(node.Patches) > 0 {
-		if err := ApplyPatches(srcMainDir, node.Patches); err != nil {
-			return nil, fmt.Errorf("applying patches: %w", err)
+	// Stage /src/main (skipped for source-less meta packages).
+	srcMainDir := ""
+	if srcManifest != nil {
+		srcMainDir = filepath.Join(stageDir, "src_main")
+		if err := b.Store.MaterializeManifest(srcManifest, srcMainDir); err != nil {
+			return nil, fmt.Errorf("materializing src/main: %w", err)
+		}
+		if len(node.Patches) > 0 {
+			if err := ApplyPatches(srcMainDir, node.Patches); err != nil {
+				return nil, fmt.Errorf("applying patches: %w", err)
+			}
 		}
 	}
 
@@ -794,28 +801,30 @@ func (b *Builder) buildBinaryNode(
 		}
 	}
 
-	// Execute Phase 2 sandbox.
-	if emit != nil {
-		emit(PhaseBuilding, "", 0)
-	}
-	_, err = sandbox.Run(ctx, sandbox.Config{
-		WorkDir:        filepath.Join(stageDir, "work"),
-		UsrDir:         usrStage,
-		WrappersUsrDir: wrappersUsr,
-		AllowHostUsr:   b.Opts.AllowHostUsr,
-		DisableSeccomp: b.Opts.DisableSeccomp,
-		SrcMainDir:     srcMainDir,
-		ExtraSrcs:      extraSrcsMap,
-		SrcDeps:        srcDepsMap,
-		BridgesDir:     bridgesDir,
-		OutDir:         outRoot,
-		BuildCmd:       node.BuildCmd,
-		Env:            mergedEnv,
-		Package:        node.Package,
-		Version:        node.Version,
-	})
-	if err != nil {
-		return nil, err
+	// Execute Phase 2 sandbox (skipped for pure meta packages with empty build_cmd).
+	if node.Kind != "meta" || strings.TrimSpace(node.BuildCmd) != "" {
+		if emit != nil {
+			emit(PhaseBuilding, "", 0)
+		}
+		_, err = sandbox.Run(ctx, sandbox.Config{
+			WorkDir:        filepath.Join(stageDir, "work"),
+			UsrDir:         usrStage,
+			WrappersUsrDir: wrappersUsr,
+			AllowHostUsr:   b.Opts.AllowHostUsr,
+			DisableSeccomp: b.Opts.DisableSeccomp,
+			SrcMainDir:     srcMainDir,
+			ExtraSrcs:      extraSrcsMap,
+			SrcDeps:        srcDepsMap,
+			BridgesDir:     bridgesDir,
+			OutDir:         outRoot,
+			BuildCmd:       node.BuildCmd,
+			Env:            mergedEnv,
+			Package:        node.Package,
+			Version:        node.Version,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Relocate shared libraries into /usr/lib/bomtree/<pkg>-<libhash>/ (or <pkg>-<split>-<libhash>/) proactively.

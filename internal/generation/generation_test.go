@@ -328,3 +328,117 @@ func TestRollbackRelocatedStoreCFS(t *testing.T) {
 		t.Fatalf("expected ActiveID=1, got %d", rb.ActiveID)
 	}
 }
+
+func TestApplyDesktopUnitLifecycle(t *testing.T) {
+	root := t.TempDir()
+	st := store.New(filepath.Join(root, "bomtree"))
+	etcDir := filepath.Join(root, "etc")
+	varLib := filepath.Join(root, "var-lib")
+
+	mgr := NewManager(st, etcDir, varLib, "")
+	mBase := buildTestManifest(t, st, "base", "1.0", map[string]string{"usr/bin/app": "v1"})
+
+	defaultTarget := filepath.Join(etcDir, "systemd/system/default.target")
+	dmLink := filepath.Join(etcDir, "systemd/system/display-manager.service")
+
+	// 1. Pure headless: zero desktop symlinks created.
+	if _, err := mgr.Apply(ApplyOptions{
+		Profile:            "server",
+		Manifests:          []*store.Manifest{mBase},
+		ManageDesktopUnits: true,
+		DesktopEnabled:     false,
+	}); err != nil {
+		t.Fatalf("gen1 headless: %v", err)
+	}
+	if _, err := os.Lstat(defaultTarget); !os.IsNotExist(err) {
+		t.Fatalf("expected no default.target on pure headless install, err=%v", err)
+	}
+	if _, err := os.Lstat(dmLink); !os.IsNotExist(err) {
+		t.Fatalf("expected no display-manager.service on pure headless install, err=%v", err)
+	}
+
+	// 2. Enable desktop labwc with greetd.
+	res2, err := mgr.Apply(ApplyOptions{
+		Profile:               "workstation",
+		Desktop:               []string{"labwc"},
+		DisplayManager:        "greetd",
+		ManageDesktopUnits:    true,
+		DesktopEnabled:        true,
+		DisplayManagerService: "greetd.service",
+		Manifests:             []*store.Manifest{mBase},
+	})
+	if err != nil {
+		t.Fatalf("gen2 labwc: %v", err)
+	}
+	if len(res2.Generation.Desktop) != 1 || res2.Generation.DisplayManager != "greetd" {
+		t.Fatalf("unexpected gen2 desktop metadata: %+v", res2.Generation)
+	}
+	if tgt, err := os.Readlink(defaultTarget); err != nil || tgt != "/usr/lib/systemd/system/graphical.target" {
+		t.Fatalf("default.target = %q err=%v, want graphical.target", tgt, err)
+	}
+	if tgt, err := os.Readlink(dmLink); err != nil || tgt != "/usr/lib/systemd/system/greetd.service" {
+		t.Fatalf("display-manager.service = %q err=%v, want greetd.service", tgt, err)
+	}
+
+	// 3. Switch display manager to sddm -> auto-updated.
+	if _, err := mgr.Apply(ApplyOptions{
+		Profile:               "workstation",
+		Desktop:               []string{"labwc"},
+		DisplayManager:        "sddm",
+		ManageDesktopUnits:    true,
+		DesktopEnabled:        true,
+		DisplayManagerService: "sddm.service",
+		Manifests:             []*store.Manifest{mBase},
+	}); err != nil {
+		t.Fatalf("gen3 sddm: %v", err)
+	}
+	if tgt, err := os.Readlink(dmLink); err != nil || tgt != "/usr/lib/systemd/system/sddm.service" {
+		t.Fatalf("display-manager.service = %q err=%v, want sddm.service", tgt, err)
+	}
+
+	// 4. Admin overrides default.target to multi-user.target -> preserved as conflict on apply.
+	_ = os.Remove(defaultTarget)
+	if err := os.Symlink("/usr/lib/systemd/system/multi-user.target", defaultTarget); err != nil {
+		t.Fatal(err)
+	}
+	res4, err := mgr.Apply(ApplyOptions{
+		Profile:               "workstation",
+		Desktop:               []string{"labwc"},
+		DisplayManager:        "sddm",
+		ManageDesktopUnits:    true,
+		DesktopEnabled:        true,
+		DisplayManagerService: "sddm.service",
+		Manifests:             []*store.Manifest{mBase},
+	})
+	if err != nil {
+		t.Fatalf("gen4 admin override: %v", err)
+	}
+	if res4.EtcReport == nil || res4.EtcReport.Conflicts != 0 {
+		// Factory target (graphical.target) did not change between gen3 and gen4, so admin override stays untouched.
+		t.Fatalf("unexpected gen4 etc report: %+v", res4.EtcReport)
+	}
+	if tgt, err := os.Readlink(defaultTarget); err != nil || tgt != "/usr/lib/systemd/system/multi-user.target" {
+		t.Fatalf("expected admin default.target preserved, got %q err=%v", tgt, err)
+	}
+
+	// 5. Remove desktop -> display-manager.service removed, default.target cleanly converges to multi-user.target.
+	res5, err := mgr.Apply(ApplyOptions{
+		Profile:            "server",
+		ManageDesktopUnits: true,
+		DesktopEnabled:     false,
+		Manifests:          []*store.Manifest{mBase},
+	})
+	if err != nil {
+		t.Fatalf("gen5 remove desktop: %v", err)
+	}
+	if res5.EtcReport == nil || res5.EtcReport.Removed != 1 || res5.EtcReport.Conflicts != 0 {
+		t.Fatalf("unexpected gen5 etc report: %+v", res5.EtcReport)
+	}
+	if _, err := os.Lstat(dmLink); !os.IsNotExist(err) {
+		t.Fatalf("expected display-manager.service removed, err=%v", err)
+	}
+	if tgt, err := os.Readlink(defaultTarget); err != nil || tgt != "/usr/lib/systemd/system/multi-user.target" {
+		t.Fatalf("expected default.target multi-user.target, got %q err=%v", tgt, err)
+	}
+}
+

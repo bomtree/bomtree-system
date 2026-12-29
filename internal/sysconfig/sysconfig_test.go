@@ -98,3 +98,86 @@ func TestAddPackagesInitializesMissingFile(t *testing.T) {
 		t.Fatalf("unexpected packages: %v", ws.System.Packages)
 	}
 }
+
+func TestSetAddRemoveDesktopPreservesConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "system.bt")
+	orig := `# Header comment
+repos = {
+    "bomtree": repo(url = "https://github.com/bomtree/bomtree", rev = "main"),
+}
+
+overrides = [
+    override(target = "bomtree#mesa", replacement = "bomtree#mesa[-llvm]"),
+]
+
+system(
+    profile = "workstation",
+    # keep packages comment
+    packages = [
+        "bomtree#git",
+    ],
+)
+`
+	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set single desktop + dm.
+	u1, err := SetDesktop(path, []string{"labwc"}, "greetd")
+	if err != nil {
+		t.Fatalf("SetDesktop: %v", err)
+	}
+	for _, want := range []string{"# Header comment", "# keep packages comment", `mesa[-llvm]`, `desktop = "labwc"`, `display_manager = "greetd"`} {
+		if !strings.Contains(string(u1), want) {
+			t.Fatalf("missing %q in updated system.bt:\n%s", want, string(u1))
+		}
+	}
+	if err := WriteAtomic(path, u1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add second desktop -> becomes list.
+	added, u2, err := AddDesktop(path, []string{"labwc", "sway"}, "")
+	if err != nil {
+		t.Fatalf("AddDesktop: %v", err)
+	}
+	if len(added) != 1 || added[0] != "sway" {
+		t.Fatalf("unexpected added: %v", added)
+	}
+	if err := WriteAtomic(path, u2); err != nil {
+		t.Fatal(err)
+	}
+	ws2, err := eval.EvalWorkspace(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws2.System.Desktop) != 2 || ws2.System.Desktop[0] != "labwc" || ws2.System.Desktop[1] != "sway" {
+		t.Fatalf("unexpected desktops: %+v", ws2.System)
+	}
+
+	// Remove one desktop -> shrinks back to string.
+	removed, rem, u3, err := RemoveDesktop(path, []string{"desktop-labwc"})
+	if err != nil {
+		t.Fatalf("RemoveDesktop one: %v", err)
+	}
+	if len(removed) != 1 || removed[0] != "labwc" || len(rem) != 1 || rem[0] != "sway" {
+		t.Fatalf("unexpected remove result: removed=%v rem=%v", removed, rem)
+	}
+	if !strings.Contains(string(u3), `desktop = "sway"`) {
+		t.Fatalf("expected single string desktop:\n%s", string(u3))
+	}
+	if err := WriteAtomic(path, u3); err != nil {
+		t.Fatal(err)
+	}
+
+	// Remove all -> desktop = None.
+	removedAll, remAll, u4, err := RemoveDesktop(path, nil)
+	if err != nil {
+		t.Fatalf("RemoveDesktop all: %v", err)
+	}
+	if len(removedAll) != 1 || len(remAll) != 0 || !strings.Contains(string(u4), "desktop = None") {
+		t.Fatalf("unexpected remove-all: removed=%v rem=%v\n%s", removedAll, remAll, string(u4))
+	}
+}
+

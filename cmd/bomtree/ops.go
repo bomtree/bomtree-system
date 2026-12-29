@@ -49,8 +49,10 @@ func lockWorkspaceSystem(ctx context.Context, storeDir, wsFile, lockOut, targetA
 	for _, name := range ws.SortedShellNames() {
 		allRefs = append(allRefs, ws.Shells[name].Packages...)
 	}
+	var sysPkgRefs []string
 	if ws.System != nil {
-		allRefs = append(allRefs, ws.System.Packages...)
+		sysPkgRefs = ws.System.ResolvedPackages()
+		allRefs = append(allRefs, sysPkgRefs...)
 	}
 	ev := eval.NewEvaluator(mgr, host, target, ws.Overrides, pins)
 	var g *eval.Graph
@@ -74,7 +76,7 @@ func lockWorkspaceSystem(ctx context.Context, storeDir, wsFile, lockOut, targetA
 	}
 	var sysRoots []string
 	if ws.System != nil {
-		n := len(ws.System.Packages)
+		n := len(sysPkgRefs)
 		sysRoots = append([]string(nil), g.Roots[cursor:cursor+n]...)
 	}
 	lf := lockfile.FromGraph(pins, ws.Overrides, shells, sysRoots, g)
@@ -180,7 +182,7 @@ func cmdRemove(ctx context.Context, args []string) error {
 	}
 	// If no packages remain, skip apply cleanly (previous generation remains active for rollback).
 	ws, err := eval.EvalWorkspace(*wsFile)
-	if err == nil && (ws.System == nil || len(ws.System.Packages) == 0) {
+	if err == nil && (ws.System == nil || len(ws.System.ResolvedPackages()) == 0) {
 		fmt.Println("No system packages remain in system.bt; skipped activation (previous generation kept).")
 		return nil
 	}
