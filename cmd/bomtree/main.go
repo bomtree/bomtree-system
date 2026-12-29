@@ -694,7 +694,7 @@ func buildClosureHelper(
 	remote *cache.Client,
 	policy *cache.TrustPolicy,
 	cliRefs []string,
-) (st *store.Store, cfsPath, usrDir string, tree *composefs.MergedTree, pkgHashes []string, env map[string]string, err error) {
+) (st *store.Store, cfsPath, usrDir string, tree *composefs.MergedTree, manifests []*store.Manifest, pkgHashes []string, env map[string]string, err error) {
 	refs := append([]string(nil), cliRefs...)
 	var aliases map[string]string
 	var overrides []eval.OverrideRule
@@ -705,7 +705,7 @@ func buildClosureHelper(
 	if targetArch != "" {
 		target, err = eval.ParseArch(targetArch)
 		if err != nil {
-			return nil, "", "", nil, nil, nil, err
+			return nil, "", "", nil, nil, nil, nil, err
 		}
 	}
 
@@ -714,7 +714,7 @@ func buildClosureHelper(
 		var evalErr error
 		ws, evalErr = eval.EvalWorkspace(wsFile)
 		if evalErr != nil {
-			return nil, "", "", nil, nil, nil, evalErr
+			return nil, "", "", nil, nil, nil, nil, evalErr
 		}
 		aliases = ws.Aliases()
 		overrides = ws.Overrides
@@ -737,7 +737,7 @@ func buildClosureHelper(
 					env[k] = v
 				}
 			} else {
-				return nil, "", "", nil, nil, nil, fmt.Errorf("workspace %s has no shell %q", wsFile, shellName)
+				return nil, "", "", nil, nil, nil, nil, fmt.Errorf("workspace %s has no shell %q", wsFile, shellName)
 			}
 		}
 	}
@@ -746,7 +746,7 @@ func buildClosureHelper(
 	if withUserTools {
 		ut, utErr := shell.LoadUserTools(userToolsFile)
 		if utErr != nil {
-			return nil, "", "", nil, nil, nil, fmt.Errorf("loading user tools: %w", utErr)
+			return nil, "", "", nil, nil, nil, nil, fmt.Errorf("loading user tools: %w", utErr)
 		}
 		if aliases == nil {
 			aliases = make(map[string]string)
@@ -762,7 +762,7 @@ func buildClosureHelper(
 	}
 
 	if len(refs) == 0 {
-		return nil, "", "", nil, nil, nil, fmt.Errorf("no packages specified for shell closure")
+		return nil, "", "", nil, nil, nil, nil, fmt.Errorf("no packages specified for shell closure")
 	}
 
 	mgr := repo.NewManager(storeDir, aliases)
@@ -770,14 +770,14 @@ func buildClosureHelper(
 	if ws != nil {
 		pins, err = resolveWorkspaceRepos(ctx, mgr, ws)
 		if err != nil {
-			return nil, "", "", nil, nil, nil, err
+			return nil, "", "", nil, nil, nil, nil, err
 		}
 	}
 	ev := eval.NewEvaluator(mgr, host, target, overrides, pins)
 	ev.DefaultRevs = defaultImplicitRevs(wsFile)
 	g, err := ev.EvalRefs(ctx, refs)
 	if err != nil {
-		return nil, "", "", nil, nil, nil, err
+		return nil, "", "", nil, nil, nil, nil, err
 	}
 
 	st = store.New(storeDir)
@@ -791,28 +791,17 @@ func buildClosureHelper(
 	})
 	bres, err := b.BuildGraph(ctx, g)
 	if err != nil {
-		return nil, "", "", nil, nil, nil, err
+		return nil, "", "", nil, nil, nil, nil, err
 	}
 
-	var manifests []*store.Manifest
-	seenOut := make(map[string]bool)
-	for _, id := range bres.Order {
-		nr := bres.Nodes[id]
-		if nr.Status == builder.StatusHostProvided {
-			continue
-		}
-		outHash, ok := nr.Outputs["out"]
-		if !ok || seenOut[outHash] {
-			continue
-		}
-		seenOut[outHash] = true
-		m, err := st.ReadPkgManifestByHash(outHash, "out")
-		if err != nil {
-			return nil, "", "", nil, nil, nil, err
-		}
-		manifests = append(manifests, m)
-		pkgHashes = append(pkgHashes, outHash)
+	rc, err := builder.CollectRuntimeClosure(g, bres, st, builder.RuntimeClosureOptions{
+		AllowIncompleteClosure: hostToolchain,
+	})
+	if err != nil {
+		return nil, "", "", nil, nil, nil, nil, err
 	}
+	manifests = rc.Manifests
+	pkgHashes = rc.PkgHashes
 
 	if ensureInteractiveShell && !hostToolchain && target.OS == "linux" {
 		manifests, pkgHashes = appendInteractiveShellFallback(st, target.Arch, manifests, pkgHashes)
@@ -820,9 +809,9 @@ func buildClosureHelper(
 
 	cfsPath, tree, _, err = composefs.CompileOrGet(st, manifests)
 	if err != nil {
-		return nil, "", "", nil, nil, nil, err
+		return nil, "", "", nil, nil, nil, nil, err
 	}
-	return st, cfsPath, usrDir, tree, pkgHashes, env, nil
+	return st, cfsPath, usrDir, tree, manifests, pkgHashes, env, nil
 }
 
 func manifestHasShell(m *store.Manifest) bool {
@@ -974,7 +963,7 @@ func cmdShell(ctx context.Context, args []string) error {
 	refs := fs.Args()
 	effectiveWS := defaultWorkspaceFile(*wsFile)
 
-	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
+	st, _, _, tree, manifests, pkgHashes, env, err := buildClosureHelper(
 		ctx, *storeDir, *targetArch, effectiveWS, *shellName, *hostToolchain, *withUserTools, *userToolsFile, true, remote, policy, refs,
 	)
 	if err != nil {
@@ -990,15 +979,6 @@ func cmdShell(ctx context.Context, args []string) error {
 		}); err != nil {
 			return fmt.Errorf("pinning shell %q: %w", *pinName, err)
 		}
-	}
-
-	var manifests []*store.Manifest
-	for _, h := range pkgHashes {
-		m, err := st.ReadPkgManifestByHash(h, "out")
-		if err != nil {
-			return err
-		}
-		manifests = append(manifests, m)
 	}
 
 	code, err := launchWithDaemonOrFallback(ctx, st, *runDir, *socketPath, tree, manifests, *hostToolchain, nil, env)
@@ -1042,19 +1022,11 @@ func cmdRun(ctx context.Context, args []string) error {
 		return fmt.Errorf("usage: bomtree run [flags] <ref> -- <cmd> [args...]")
 	}
 
-	st, _, _, tree, pkgHashes, env, err := buildClosureHelper(
+	st, _, _, tree, manifests, _, env, err := buildClosureHelper(
 		ctx, *storeDir, *targetArch, defaultWorkspaceFile(*wsFile), "", *hostToolchain, false, "", false, remote, policy, []string{pkgRef},
 	)
 	if err != nil {
 		return err
-	}
-	var manifests []*store.Manifest
-	for _, h := range pkgHashes {
-		m, err := st.ReadPkgManifestByHash(h, "out")
-		if err != nil {
-			return err
-		}
-		manifests = append(manifests, m)
 	}
 
 	code, err := launchWithDaemonOrFallback(ctx, st, *runDir, *socketPath, tree, manifests, *hostToolchain, cmdArgs, env)
@@ -1431,17 +1403,21 @@ func printTree(g *eval.Graph) {
 		if i > 0 {
 			fmt.Println()
 		}
-		printNode(g.Nodes, rootID, "", "root", make(map[string]bool))
+		printNode(g.Nodes, rootID, g.RootOutput(i), "", "root", make(map[string]bool))
 	}
 }
 
-func printNode(nodes map[string]*eval.Node, id, indent, edgeKind string, seen map[string]bool) {
+func printNode(nodes map[string]*eval.Node, id, output, indent, edgeKind string, seen map[string]bool) {
 	n, ok := nodes[id]
 	if !ok {
 		fmt.Printf("%s[%s] <missing %s>\n", indent, edgeKind, id)
 		return
 	}
 	feats := ref.FormatEnabledFeatures(n.Features)
+	outSuffix := ""
+	if output != "" && output != "out" {
+		outSuffix = "^" + output
+	}
 	shortHash := n.InputHash
 	if strings.HasPrefix(shortHash, "sha256:") && len(shortHash) > 19 {
 		shortHash = shortHash[:19]
@@ -1450,23 +1426,34 @@ func printNode(nodes map[string]*eval.Node, id, indent, edgeKind string, seen ma
 	if n.OverriddenFrom != "" {
 		suffix = " (overridden)"
 	}
-	if seen[id] {
-		fmt.Printf("%s[%s] %s:%s%s [%s] %s ...%s\n",
-			indent, edgeKind, n.Package, n.Version, feats, n.TargetArch, shortHash, suffix)
+	seenKey := id + "^" + output
+	if seen[seenKey] {
+		fmt.Printf("%s[%s] %s:%s%s%s [%s] %s ...%s\n",
+			indent, edgeKind, n.Package, n.Version, feats, outSuffix, n.TargetArch, shortHash, suffix)
 		return
 	}
-	seen[id] = true
-	fmt.Printf("%s[%s] %s:%s%s [%s] %s%s\n",
-		indent, edgeKind, n.Package, n.Version, feats, n.TargetArch, shortHash, suffix)
+	seen[seenKey] = true
+	fmt.Printf("%s[%s] %s:%s%s%s [%s] %s%s\n",
+		indent, edgeKind, n.Package, n.Version, feats, outSuffix, n.TargetArch, shortHash, suffix)
 	childIndent := indent + "  "
 	for _, dep := range n.BuildDeps {
-		printNode(nodes, dep, childIndent, "build", seen)
+		for _, split := range n.BuildDepSplits(dep) {
+			printNode(nodes, dep, split, childIndent, "build", seen)
+		}
 	}
-	for _, dep := range n.RuntimeDeps {
-		printNode(nodes, dep, childIndent, "runtime", seen)
+	for _, dep := range n.RuntimeOutputsFor(output) {
+		targetID := dep.NodeID
+		if targetID == "" {
+			targetID = id
+		}
+		targetOut := dep.Output
+		if targetOut == "" {
+			targetOut = "out"
+		}
+		printNode(nodes, targetID, targetOut, childIndent, "runtime", seen)
 	}
 	for _, dep := range n.SourceDeps {
-		printNode(nodes, dep, childIndent, "source", seen)
+		printNode(nodes, dep, "", childIndent, "source", seen)
 	}
 }
 

@@ -257,6 +257,43 @@ func evalStringDict(thread *starlark.Thread, evalCtx *starlarkstruct.Struct, v s
 	return unpackStringDict(pkg, field, v)
 }
 
+func evalStringListDict(thread *starlark.Thread, evalCtx *starlarkstruct.Struct, v starlark.Value, pkg, field string) (map[string][]string, error) {
+	if v == nil || v == starlark.None {
+		return nil, nil
+	}
+	if fn, ok := v.(starlark.Callable); ok {
+		res, err := starlark.Call(thread, fn, starlark.Tuple{evalCtx}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%s.%s callback error: %w", pkg, field, err)
+		}
+		v = res
+	}
+	if v == nil || v == starlark.None {
+		return nil, nil
+	}
+	dict, ok := v.(*starlark.Dict)
+	if !ok {
+		return nil, fmt.Errorf("%s.%s must be a dict, got %s", pkg, field, v.Type())
+	}
+	if dict.Len() == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]string, dict.Len())
+	for _, item := range dict.Items() {
+		k, ok := item[0].(starlark.String)
+		if !ok {
+			return nil, fmt.Errorf("%s.%s keys must be strings, got %s", pkg, field, item[0].Type())
+		}
+		key := string(k)
+		vals, err := unpackStringList(pkg, fmt.Sprintf("%s[%q]", field, key), item[1])
+		if err != nil {
+			return nil, err
+		}
+		out[key] = vals
+	}
+	return out, nil
+}
+
 var extraSrcKeyRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func evalExtraSources(thread *starlark.Thread, evalCtx *starlarkstruct.Struct, v starlark.Value, pkg, field string) (map[string]SourceSpec, error) {

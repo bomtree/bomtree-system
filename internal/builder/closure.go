@@ -27,9 +27,10 @@ type RuntimeClosure struct {
 	Packages  []string // sorted unique pkg:version strings
 }
 
-// CollectRuntimeClosure walks g.Roots following only Node.RuntimeDeps, skips source
-// nodes, rejects host_provided runtime nodes unless AllowIncompleteClosure is true,
-// and loads the requested split manifests in deterministic topological order.
+// CollectRuntimeClosure walks g.Roots (using g.RootOutput(i)) following only
+// Node.RuntimeOutputsFor(split), skips source nodes, rejects host_provided runtime
+// nodes unless AllowIncompleteClosure is true, and loads the requested split manifests
+// in deterministic topological order.
 func CollectRuntimeClosure(
 	g *eval.Graph,
 	bres *BuildResult,
@@ -40,30 +41,60 @@ func CollectRuntimeClosure(
 		return nil, fmt.Errorf("CollectRuntimeClosure: graph, build result, and store are required")
 	}
 
-	outputs := normalizeOutputs(opts.Outputs)
-	if len(outputs) == 0 {
-		outputs = []string{"out"}
+	explicitOutputs := normalizeOutputs(opts.Outputs)
+	wantOut := len(explicitOutputs) == 0
+	var extraOutputs []string
+	for _, s := range explicitOutputs {
+		if s == "out" {
+			wantOut = true
+		} else {
+			extraOutputs = append(extraOutputs, s)
+		}
 	}
 
-	reachable := make(map[string]bool)
-	queue := append([]string(nil), g.Roots...)
+	type outputKey struct {
+		id    string
+		split string
+	}
+	visited := make(map[outputKey]bool)
+	reachedSplits := make(map[string]map[string]bool)
+	queue := make([]outputKey, 0, len(g.Roots))
+	for i, rootID := range g.Roots {
+		k := outputKey{id: rootID, split: g.RootOutput(i)}
+		if !visited[k] {
+			queue = append(queue, k)
+		}
+	}
 	for len(queue) > 0 {
-		id := queue[0]
+		cur := queue[0]
 		queue = queue[1:]
-		if reachable[id] {
+		if visited[cur] {
 			continue
 		}
-		node, ok := g.Nodes[id]
+		node, ok := g.Nodes[cur.id]
 		if !ok {
-			return nil, fmt.Errorf("missing node %q in graph", id)
+			return nil, fmt.Errorf("missing node %q in graph", cur.id)
 		}
 		if node.Kind == "source" {
 			continue
 		}
-		reachable[id] = true
-		for _, depID := range node.RuntimeDeps {
-			if !reachable[depID] {
-				queue = append(queue, depID)
+		visited[cur] = true
+		if reachedSplits[cur.id] == nil {
+			reachedSplits[cur.id] = make(map[string]bool)
+		}
+		reachedSplits[cur.id][cur.split] = true
+		for _, dep := range node.RuntimeOutputsFor(cur.split) {
+			targetID := dep.NodeID
+			if targetID == "" {
+				targetID = cur.id
+			}
+			targetSplit := dep.Output
+			if targetSplit == "" {
+				targetSplit = "out"
+			}
+			next := outputKey{id: targetID, split: targetSplit}
+			if !visited[next] {
+				queue = append(queue, next)
 			}
 		}
 	}
@@ -73,7 +104,8 @@ func CollectRuntimeClosure(
 	seenPkgVer := make(map[string]bool)
 
 	for _, id := range bres.Order {
-		if !reachable[id] {
+		splitSet := reachedSplits[id]
+		if len(splitSet) == 0 {
 			continue
 		}
 		node := g.Nodes[id]
@@ -98,7 +130,34 @@ func CollectRuntimeClosure(
 			rc.Packages = append(rc.Packages, pv)
 		}
 
-		for _, split := range outputs {
+		// Collect reached splits (skipping "out" only when caller explicitly asked for non-"out" splits only)
+		// plus any extra splits explicitly requested in opts.Outputs (e.g. "dev").
+		collectSet := make(map[string]bool, len(splitSet)+len(extraOutputs))
+		for s := range splitSet {
+			if s == "out" && !wantOut {
+				continue
+			}
+			collectSet[s] = true
+		}
+		for _, s := range extraOutputs {
+			if h, has := nr.Outputs[s]; has && h != "" {
+				collectSet[s] = true
+			}
+		}
+
+		var splitsToLoad []string
+		hasOut := collectSet["out"]
+		for s := range collectSet {
+			if s != "out" {
+				splitsToLoad = append(splitsToLoad, s)
+			}
+		}
+		sort.Strings(splitsToLoad)
+		if hasOut {
+			splitsToLoad = append([]string{"out"}, splitsToLoad...)
+		}
+
+		for _, split := range splitsToLoad {
 			outHash, has := nr.Outputs[split]
 			if !has || outHash == "" {
 				continue

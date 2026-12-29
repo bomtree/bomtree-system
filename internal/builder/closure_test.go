@@ -112,3 +112,101 @@ func TestCollectRuntimeClosure(t *testing.T) {
 		t.Fatalf("expected only app manifest when incomplete allowed, got %+v", rcInc.Manifests)
 	}
 }
+
+func TestCollectRuntimeClosureOutputDeps(t *testing.T) {
+	st := store.New(t.TempDir())
+	if err := st.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	writeManifest := func(pkg, ver, split, filePath string) string {
+		t.Helper()
+		m := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "binary",
+			Package:       pkg,
+			Version:       ver,
+			Output:        split,
+			Entries: []store.Entry{
+				{Path: filePath, Type: "reg", Mode: 0o644, Size: 1, SHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			},
+		}
+		if _, err := st.WritePkgManifest(m); err != nil {
+			t.Fatal(err)
+		}
+		return m.OutputHash
+	}
+
+	extraOut := writeManifest("extra", "1.0", "out", "usr/bin/extra")
+	sysLibs := writeManifest("systemd", "263", "libs", "usr/lib/libudev.so.1")
+	sysOut := writeManifest("systemd", "263", "out", "usr/lib/systemd/systemd")
+	mesaOut := writeManifest("mesa", "26.3", "out", "usr/lib/libEGL.so.1")
+
+	nodes := map[string]*eval.Node{
+		"extra": {ID: "extra", Kind: "binary", Package: "extra", Version: "1.0"},
+		"systemd": {
+			ID:      "systemd",
+			Kind:    "binary",
+			Package: "systemd",
+			Version: "263",
+			Outputs: []string{"out", "libs", "dev"},
+			OutputDeps: map[string][]eval.DepRef{
+				"libs": {},
+				"out": {
+					{NodeID: "", Output: "libs"},
+					{NodeID: "extra", Output: "out"},
+				},
+			},
+		},
+		"mesa": {
+			ID:                "mesa",
+			Kind:              "binary",
+			Package:           "mesa",
+			Version:           "26.3",
+			RuntimeDeps:       []string{"systemd"},
+			RuntimeDepOutputs: map[string][]string{"systemd": {"libs"}},
+		},
+	}
+	bres := &BuildResult{
+		Order: []string{"extra", "systemd", "mesa"},
+		Nodes: map[string]*NodeResult{
+			"extra":   {NodeID: "extra", Kind: "binary", Package: "extra", Version: "1.0", Status: StatusBuilt, Outputs: map[string]string{"out": extraOut}},
+			"systemd": {NodeID: "systemd", Kind: "binary", Package: "systemd", Version: "263", Status: StatusBuilt, Outputs: map[string]string{"out": sysOut, "libs": sysLibs}},
+			"mesa":    {NodeID: "mesa", Kind: "binary", Package: "mesa", Version: "26.3", Status: StatusBuilt, Outputs: map[string]string{"out": mesaOut}},
+		},
+	}
+
+	// mesa depends on systemd^libs -> must get systemd:libs + mesa:out ONLY (no systemd:out, no extra:out).
+	rcMesa, err := CollectRuntimeClosure(&eval.Graph{Roots: []string{"mesa"}, Nodes: nodes}, bres, st, RuntimeClosureOptions{})
+	if err != nil {
+		t.Fatalf("CollectRuntimeClosure(mesa): %v", err)
+	}
+	if len(rcMesa.Manifests) != 2 {
+		t.Fatalf("expected 2 manifests for mesa, got %d: %+v", len(rcMesa.Manifests), rcMesa.Manifests)
+	}
+	for _, m := range rcMesa.Manifests {
+		if m.Package == "extra" || (m.Package == "systemd" && m.Output != "libs") {
+			t.Fatalf("unexpected manifest in mesa closure: %s:%s", m.Package, m.Output)
+		}
+	}
+
+	// systemd (default "out") depends on ^libs + extra:out -> must get extra:out, systemd:out, systemd:libs.
+	rcSys, err := CollectRuntimeClosure(&eval.Graph{Roots: []string{"systemd"}, Nodes: nodes}, bres, st, RuntimeClosureOptions{})
+	if err != nil {
+		t.Fatalf("CollectRuntimeClosure(systemd): %v", err)
+	}
+	if len(rcSys.Manifests) != 3 {
+		t.Fatalf("expected 3 manifests for systemd:out, got %d: %+v", len(rcSys.Manifests), rcSys.Manifests)
+	}
+	if len(rcSys.NodeIDs) != 2 {
+		t.Fatalf("expected deduplicated NodeIDs [extra systemd], got %v", rcSys.NodeIDs)
+	}
+
+	// systemd^libs root -> must get ONLY systemd:libs.
+	rcLibs, err := CollectRuntimeClosure(&eval.Graph{Roots: []string{"systemd"}, RootOutputs: []string{"libs"}, Nodes: nodes}, bres, st, RuntimeClosureOptions{})
+	if err != nil {
+		t.Fatalf("CollectRuntimeClosure(systemd^libs): %v", err)
+	}
+	if len(rcLibs.Manifests) != 1 || rcLibs.Manifests[0].Package != "systemd" || rcLibs.Manifests[0].Output != "libs" {
+		t.Fatalf("expected only systemd:libs, got %+v", rcLibs.Manifests)
+	}
+}

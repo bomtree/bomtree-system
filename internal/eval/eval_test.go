@@ -2,6 +2,9 @@ package eval
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1465,6 +1468,240 @@ package(
 		if _, err := evalOne("bomtree@" + sha1 + "#" + tc.pkg); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: expected error containing %q, got: %v", tc.pkg, tc.want, err)
 		}
+	}
+}
+
+func TestOutputDepsAndSelectors(t *testing.T) {
+	ctx := context.Background()
+	host, _ := ParseArch("x86_64")
+
+	files := map[string]string{
+		"REPO.bt": "name = \"test\"\n",
+		"pkgs/e/extra/BUILD.bt": `package(
+    name = "extra",
+    version = "1.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/extra.tar.gz", hash = "sha256:0000000000000001"),
+)
+`,
+		"pkgs/s/systemd/BUILD.bt": `package(
+    name = "systemd",
+    version = "263",
+    license = "LGPL-2.1-or-later",
+    outputs = ["out", "libs", "dev"],
+    output_deps = {
+        "libs": [],
+        "out": ["^libs", "//pkgs/e/extra"],
+    },
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/systemd.tar.gz", hash = "sha256:0000000000000002"),
+)
+`,
+		"pkgs/d/dyn/BUILD.bt": `package(
+    name = "dyn",
+    version = "1.0",
+    license = "MIT",
+    outputs = ["out", "libs"],
+    output_deps = lambda ctx: {
+        "libs": [],
+        "out": ["^libs"] if ctx.target.os == "linux" else [],
+    },
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/dyn.tar.gz", hash = "sha256:0000000000000003"),
+)
+`,
+		"pkgs/m/mesa/BUILD.bt": `package(
+    name = "mesa",
+    version = "1.0",
+    license = "MIT",
+    runtime_deps = ["//pkgs/s/systemd^libs"],
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/mesa.tar.gz", hash = "sha256:0000000000000004"),
+)
+`,
+		"pkgs/b/bad-root-out/BUILD.bt": `package(
+    name = "bad-root-out",
+    version = "1.0",
+    license = "MIT",
+    runtime_deps = ["//pkgs/s/systemd^nope"],
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000005"),
+)
+`,
+		"pkgs/b/bad-key/BUILD.bt": `package(
+    name = "bad-key",
+    version = "1.0",
+    license = "MIT",
+    outputs = ["out", "libs"],
+    output_deps = {"nope": []},
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000006"),
+)
+`,
+		"pkgs/b/bad-sib/BUILD.bt": `package(
+    name = "bad-sib",
+    version = "1.0",
+    license = "MIT",
+    outputs = ["out", "libs"],
+    output_deps = {"out": ["^missing"]},
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000007"),
+)
+`,
+		"pkgs/c/cyc-self/BUILD.bt": `package(
+    name = "cyc-self",
+    version = "1.0",
+    license = "MIT",
+    outputs = ["out", "libs"],
+    output_deps = {"libs": ["^libs"]},
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000008"),
+)
+`,
+		"pkgs/c/cyc-mutual/BUILD.bt": `package(
+    name = "cyc-mutual",
+    version = "1.0",
+    license = "MIT",
+    outputs = ["out", "libs"],
+    output_deps = {"out": ["^libs"], "libs": ["^out"]},
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000009"),
+)
+`,
+		"pkgs/d/dup-out/BUILD.bt": `package(
+    name = "dup-out",
+    version = "1.0",
+    license = "MIT",
+    outputs = ["out", "libs", "libs"],
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000010"),
+)
+`,
+		"pkgs/s/srcpkg/BUILD.bt": `package(
+    name = "srcpkg",
+    version = "1.0",
+    kind = "source",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/src.tar.gz", hash = "sha256:0000000000000011"),
+)
+`,
+		"pkgs/b/bad-src-out/BUILD.bt": `package(
+    name = "bad-src-out",
+    version = "1.0",
+    license = "MIT",
+    source_deps = ["//pkgs/s/srcpkg^libs"],
+    src = source_spec(handler = "https_tarball", url = "https://example.invalid/a.tar.gz", hash = "sha256:0000000000000012"),
+)
+`,
+	}
+
+	repoDir, sha1 := commitRepo(t, files, "v1")
+	evalRefs := func(refs ...string) (*Graph, error) {
+		mgr := repo.NewManager(t.TempDir(), map[string]string{"bomtree": repoDir})
+		ev := NewEvaluator(mgr, host, host, nil, nil)
+		return ev.EvalRefs(ctx, refs)
+	}
+
+	// 1. Input hash invariance for plain package (no output_deps / non-default selectors).
+	gExtra, err := evalRefs("bomtree@" + sha1 + "#extra")
+	if err != nil {
+		t.Fatalf("eval extra: %v", err)
+	}
+	if len(gExtra.RootOutputs) != 0 {
+		t.Fatalf("expected nil RootOutputs for plain root, got %v", gExtra.RootOutputs)
+	}
+	extraNode := gExtra.Nodes[gExtra.Roots[0]]
+	if len(extraNode.BuildDepOutputs) != 0 || len(extraNode.RuntimeDepOutputs) != 0 || len(extraNode.OutputDeps) != 0 {
+		t.Fatalf("plain node should have empty output maps: %+v", extraNode)
+	}
+	// Verify legacy JSON payload produces identical input_hash.
+	legacyRaw, _ := json.Marshal(struct {
+		Kind         string                `json:"kind"`
+		Package      string                `json:"package"`
+		Version      string                `json:"version"`
+		HostOS       string                `json:"host_os"`
+		HostArch     string                `json:"host_arch"`
+		TargetOS     string                `json:"target_os"`
+		TargetArch   string                `json:"target_arch"`
+		Features     []string              `json:"features,omitempty"`
+		Outputs      []string              `json:"outputs,omitempty"`
+		Source       SourceSpec            `json:"source"`
+		ExtraSources map[string]SourceSpec `json:"extra_sources,omitempty"`
+		Patches      []string              `json:"patches,omitempty"`
+		BuildDeps    []string              `json:"build_deps,omitempty"`
+		RuntimeDeps  []string              `json:"runtime_deps,omitempty"`
+		SourceDeps   []string              `json:"source_deps,omitempty"`
+		BuildCmd     string                `json:"build_cmd,omitempty"`
+		TestCmd      string                `json:"test_cmd,omitempty"`
+		Env          map[string]string     `json:"env,omitempty"`
+	}{
+		Kind:       extraNode.Kind,
+		Package:    extraNode.Package,
+		Version:    extraNode.Version,
+		HostOS:     extraNode.HostOS,
+		HostArch:   extraNode.HostArch,
+		TargetOS:   extraNode.TargetOS,
+		TargetArch: extraNode.TargetArch,
+		Outputs:    extraNode.Outputs,
+		Source:     extraNode.Source,
+	})
+	sum := sha256.Sum256(legacyRaw)
+	wantLegacyHash := "sha256:" + hex.EncodeToString(sum[:])
+	if extraNode.InputHash != wantLegacyHash {
+		t.Fatalf("input_hash changed for legacy package: got %s want %s", extraNode.InputHash, wantLegacyHash)
+	}
+
+	// 2. Root selector ^libs sets RootOutputs.
+	gRootLibs, err := evalRefs("bomtree@" + sha1 + "#systemd^libs")
+	if err != nil {
+		t.Fatalf("eval systemd^libs: %v", err)
+	}
+	if got := gRootLibs.RootOutput(0); got != "libs" {
+		t.Fatalf("RootOutput(0) = %q, want libs", got)
+	}
+	sysNode := gRootLibs.Nodes[gRootLibs.Roots[0]]
+	if len(sysNode.RuntimeOutputsFor("libs")) != 0 {
+		t.Fatalf("expected 0 deps for systemd:libs, got %+v", sysNode.RuntimeOutputsFor("libs"))
+	}
+	outDeps := sysNode.RuntimeOutputsFor("out")
+	if len(outDeps) != 2 || outDeps[0].NodeID != "" || outDeps[0].Output != "libs" || outDeps[1].Output != "out" {
+		t.Fatalf("unexpected systemd:out deps: %+v", outDeps)
+	}
+
+	// 3. Downstream dep selector mesa -> systemd^libs.
+	gMesa, err := evalRefs("bomtree@" + sha1 + "#mesa")
+	if err != nil {
+		t.Fatalf("eval mesa: %v", err)
+	}
+	mesaNode := gMesa.Nodes[gMesa.Roots[0]]
+	if len(mesaNode.RuntimeDeps) != 1 {
+		t.Fatalf("expected 1 runtime dep for mesa, got %v", mesaNode.RuntimeDeps)
+	}
+	splits := mesaNode.RuntimeDepSplits(mesaNode.RuntimeDeps[0])
+	if len(splits) != 1 || splits[0] != "libs" {
+		t.Fatalf("expected RuntimeDepSplits=[libs], got %v", splits)
+	}
+
+	// 4. Lambda output_deps.
+	gDyn, err := evalRefs("bomtree@" + sha1 + "#dyn")
+	if err != nil {
+		t.Fatalf("eval dyn: %v", err)
+	}
+	dynNode := gDyn.Nodes[gDyn.Roots[0]]
+	if got := dynNode.RuntimeOutputsFor("out"); len(got) != 1 || got[0].NodeID != "" || got[0].Output != "libs" {
+		t.Fatalf("unexpected dyn:out deps on linux: %+v", got)
+	}
+
+	// 5. Error cases.
+	for _, tc := range []struct {
+		ref  string
+		want string
+	}{
+		{"bomtree@" + sha1 + "#systemd^nope", "does not declare output"},
+		{"bomtree@" + sha1 + "#bad-root-out", "does not declare output"},
+		{"bomtree@" + sha1 + "#bad-key", "not a declared output"},
+		{"bomtree@" + sha1 + "#bad-sib", "sibling output"},
+		{"bomtree@" + sha1 + "#cyc-self", "sibling output cycle"},
+		{"bomtree@" + sha1 + "#cyc-mutual", "sibling output cycle"},
+		{"bomtree@" + sha1 + "#dup-out", "duplicate output"},
+		{"bomtree@" + sha1 + "#bad-src-out", "not permitted on source_deps"},
+	} {
+		t.Run("err:"+tc.ref, func(t *testing.T) {
+			if _, err := evalRefs(tc.ref); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: expected error containing %q, got: %v", tc.ref, tc.want, err)
+			}
+		})
 	}
 }
 

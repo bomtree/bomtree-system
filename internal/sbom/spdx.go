@@ -240,7 +240,23 @@ func ExportSPDX3(g *eval.Graph, st *store.Store, opts Options) ([]byte, error) {
 
 	for _, id := range nodeIDs {
 		n := g.Nodes[id]
-		addRels(n, n.RuntimeDeps, "dependsOn")
+		rtDeps := n.RuntimeDeps
+		if len(n.OutputDeps) > 0 {
+			seen := make(map[string]bool, len(rtDeps))
+			for _, d := range rtDeps {
+				seen[d] = true
+			}
+			rtDeps = append([]string(nil), rtDeps...)
+			for _, list := range n.OutputDeps {
+				for _, d := range list {
+					if d.NodeID != "" && !seen[d.NodeID] {
+						seen[d.NodeID] = true
+						rtDeps = append(rtDeps, d.NodeID)
+					}
+				}
+			}
+		}
+		addRels(n, rtDeps, "dependsOn")
 		addRels(n, n.BuildDeps, "buildTool")
 		addRels(n, n.SourceDeps, "staticallyLinks")
 	}

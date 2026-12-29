@@ -171,3 +171,51 @@ func TestBuildGraphPullsOnlyRequiredSplits(t *testing.T) {
 		t.Fatalf("expected cache_hit on partial local store, got cc=%s app=%s", res2.Nodes["cc"].Status, res2.Nodes["app"].Status)
 	}
 }
+
+func TestComputeRequiredSplitsOutputDeps(t *testing.T) {
+	nodes := map[string]*eval.Node{
+		"extra": {ID: "extra", Kind: "binary"},
+		"systemd": {
+			ID:      "systemd",
+			Kind:    "binary",
+			Outputs: []string{"out", "libs", "dev"},
+			OutputDeps: map[string][]eval.DepRef{
+				"libs": {},
+				"out": {
+					{NodeID: "", Output: "libs"},
+					{NodeID: "extra", Output: "out"},
+				},
+			},
+		},
+		"mesa": {
+			ID:                "mesa",
+			Kind:              "binary",
+			RuntimeDeps:       []string{"systemd"},
+			RuntimeDepOutputs: map[string][]string{"systemd": {"libs"}},
+		},
+		"init": {
+			ID:          "init",
+			Kind:        "binary",
+			RuntimeDeps: []string{"systemd"},
+		},
+	}
+
+	gotMesa := computeRequiredSplits(&eval.Graph{Roots: []string{"mesa"}, Nodes: nodes}, nil)
+	wantMesa := map[string][]string{
+		"mesa":    {"out"},
+		"systemd": {"libs"},
+	}
+	if !reflect.DeepEqual(gotMesa, wantMesa) {
+		t.Fatalf("mesa required splits = %v, want %v", gotMesa, wantMesa)
+	}
+
+	gotInit := computeRequiredSplits(&eval.Graph{Roots: []string{"init"}, Nodes: nodes}, nil)
+	wantInit := map[string][]string{
+		"init":    {"out"},
+		"systemd": {"libs", "out"},
+		"extra":   {"out"},
+	}
+	if !reflect.DeepEqual(gotInit, wantInit) {
+		t.Fatalf("init required splits = %v, want %v", gotInit, wantInit)
+	}
+}
