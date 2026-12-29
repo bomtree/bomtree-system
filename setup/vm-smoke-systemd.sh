@@ -122,6 +122,7 @@ done
 
 check "bomtreed socket exists" test -S /run/bomtree/bomtreed.sock
 check "sudo is 04755 and runs" check_sudo_setuid
+check "git and git-remote-https are runnable" sh -c 'git --version | grep -q "^git version " && test -x "$(git --exec-path)/git-remote-https"'
 check "bomtree generations lists active gen" check_generations
 check "bomtree etc diff succeeds" check_etc_diff
 check ".cfs image exists in /bomtree/env" check_cfs_exists

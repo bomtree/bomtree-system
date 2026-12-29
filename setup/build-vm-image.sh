@@ -543,6 +543,7 @@ system(
         "bomtree#dbus",
         "bomtree#openssh",
         "bomtree#sudo",
+        "bomtree#git",
         "bomtree#bash",
         "bomtree#coreutils",
         "bomtree#util-linux",
