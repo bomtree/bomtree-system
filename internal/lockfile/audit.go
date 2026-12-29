@@ -188,13 +188,7 @@ func matchesAffectedVersion(ver string, affected []string) bool {
 func buildReverseIndex(lf *Lockfile) map[string][]string {
 	rev := make(map[string][]string)
 	for fromID, n := range lf.Packages {
-		for _, dep := range n.BuildDeps {
-			rev[dep] = append(rev[dep], fromID)
-		}
-		for _, dep := range n.RuntimeDeps {
-			rev[dep] = append(rev[dep], fromID)
-		}
-		for _, dep := range n.SourceDeps {
+		for _, dep := range n.AllDepNodeIDs() {
 			rev[dep] = append(rev[dep], fromID)
 		}
 	}

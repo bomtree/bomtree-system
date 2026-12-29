@@ -125,16 +125,7 @@ func ExportCycloneDX(g *eval.Graph, st *store.Store, opts Options) ([]byte, erro
 		}
 		components = append(components, comp)
 
-		seen := make(map[string]bool)
-		var depRefs []string
-		for _, list := range [][]string{n.BuildDeps, n.RuntimeDeps, n.SourceDeps} {
-			for _, depID := range list {
-				if !seen[depID] {
-					seen[depID] = true
-					depRefs = append(depRefs, depID)
-				}
-			}
-		}
+		depRefs := n.AllDepNodeIDs()
 		sort.Strings(depRefs)
 		dependencies = append(dependencies, map[string]any{
 			"ref":       n.ID,

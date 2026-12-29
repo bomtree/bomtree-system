@@ -736,3 +736,69 @@ func TestTailLines(t *testing.T) {
 		t.Fatalf("got %d bytes, want <= 50", len(gotBytes))
 	}
 }
+
+func TestFinalizeSplitPlatformArtifacts(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("gcc not available")
+	}
+
+	ctx := context.Background()
+	phOut := SelfLibDirPlaceholder("splitpkg")
+	phLibs := SelfLibDirPlaceholder("splitpkg-libs")
+	realLibs := "/usr/lib/bomtree/splitpkg-libs-0123456789ab"
+
+	wrappersUsr := t.TempDir()
+	if err := GenerateWrappers(filepath.Join(wrappersUsr, "lib/bomtree-wrappers/bin"), []string{phOut, phLibs}, ""); err != nil {
+		t.Fatalf("GenerateWrappers: %v", err)
+	}
+
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "main.c"), []byte("int main(void) { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outRoot := t.TempDir()
+	res, err := Run(ctx, Config{
+		WorkDir:        t.TempDir(),
+		UsrDir:         t.TempDir(),
+		WrappersUsrDir: wrappersUsr,
+		AllowHostUsr:   true,
+		SrcMainDir:     srcDir,
+		OutDir:         outRoot,
+		Package:        "splitpkg",
+		Version:        "1.0",
+		BuildCmd: `
+mkdir -p "$OUT/out/usr/bin"
+gcc main.c -o "$OUT/out/usr/bin/split-bin"
+`,
+	})
+	if err != nil {
+		t.Fatalf("compile failed: %v\nstderr: %s", err, res.Stderr)
+	}
+
+	splitOut := filepath.Join(outRoot, "out")
+	placeholders := map[string]string{
+		phOut:  "",
+		phLibs: realLibs,
+	}
+	if err := FinalizeSplitPlatformArtifacts(splitOut, placeholders, []string{realLibs}); err != nil {
+		t.Fatalf("FinalizeSplitPlatformArtifacts: %v", err)
+	}
+
+	binPath := filepath.Join(splitOut, "usr", "bin", "split-bin")
+	ef, err := elf.Open(binPath)
+	if err != nil {
+		t.Fatalf("elf.Open(%s): %v", binPath, err)
+	}
+	runpaths, err := ef.DynString(elf.DT_RUNPATH)
+	_ = ef.Close()
+	if err != nil {
+		t.Fatalf("DynString(DT_RUNPATH): %v", err)
+	}
+	joined := strings.Join(runpaths, ":")
+	if !strings.Contains(joined, realLibs) {
+		t.Fatalf("DT_RUNPATH %q missing patched sibling libDir %q", joined, realLibs)
+	}
+	if strings.Contains(joined, SelfLibDirHashPlaceholder) {
+		t.Fatalf("DT_RUNPATH %q still contains unpatched placeholder", joined)
+	}
+}

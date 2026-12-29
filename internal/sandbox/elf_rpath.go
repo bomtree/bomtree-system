@@ -39,6 +39,40 @@ func finalizeLinuxELFArtifacts(outDir, pkgName string, depLibDirs []string) erro
 	})
 }
 
+func finalizeLinuxELFSplitArtifacts(splitDir string, placeholderToReal map[string]string) error {
+	if len(placeholderToReal) == 0 {
+		return nil
+	}
+	placeholders := make([]string, 0, len(placeholderToReal))
+	for ph := range placeholderToReal {
+		if ph != "" {
+			placeholders = append(placeholders, ph)
+		}
+	}
+	sort.Strings(placeholders)
+	if len(placeholders) == 0 {
+		return nil
+	}
+
+	return filepath.WalkDir(splitDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !d.Type().IsRegular() {
+			return nil
+		}
+		if !hasELFMagic(p) {
+			return nil
+		}
+		for _, ph := range placeholders {
+			if _, err := patchELFSelfRunpath(p, ph, placeholderToReal[ph]); err != nil {
+				return fmt.Errorf("patching DT_RUNPATH (%s) in %s: %w", ph, p, err)
+			}
+		}
+		return nil
+	})
+}
+
 func findRealSelfLibDir(outDir, pkgName, placeholder string, depLibDirs []string) string {
 	prefix := "/usr/lib/bomtree/" + store.SafeName(pkgName) + "-"
 	for i := len(depLibDirs) - 1; i >= 0; i-- {

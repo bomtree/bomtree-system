@@ -925,3 +925,185 @@ func TestRuntimeOnlySkipsUncachedBuildDeps(t *testing.T) {
 		}
 	}
 }
+
+func TestPerDepOutputSelectionAndEarlyCutoff(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("gcc not available")
+	}
+
+	ctx := context.Background()
+	libTar, libHash := makeTarGz(t, map[string]string{
+		"hello.h": "int hello_val(void);\n",
+		"hello.c": "#include \"hello.h\"\nint hello_val(void) { return 42; }\n",
+		"cli.c":   "#include <stdio.h>\n#include \"hello.h\"\nint main(void) { printf(\"cli=%d\\n\", hello_val()); return 0; }\n",
+	})
+	extraTar, extraHash := makeTarGz(t, map[string]string{
+		"extra.txt": "extra-daemon-dep\n",
+	})
+	consumerTar, consumerHash := makeTarGz(t, map[string]string{
+		"main.c": "#include <stdio.h>\n#include \"hello.h\"\nint main(void) { printf(\"consumer=%d\\n\", hello_val()); return 0; }\n",
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/libpkg.tar.gz":
+			_, _ = w.Write(libTar)
+		case "/extra.tar.gz":
+			_, _ = w.Write(extraTar)
+		case "/consumer.tar.gz":
+			_, _ = w.Write(consumerTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	makeRepo := func(cliMsg string) string {
+		files := map[string]string{
+			"REPO.bt": "name = \"test\"\n",
+			"pkgs/e/extra/BUILD.bt": `package(
+    name = "extra",
+    version = "1.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/extra.tar.gz", hash = "` + extraHash + `"),
+    outputs = ["out"],
+    build_cmd = "mkdir -p \"$OUT/out/usr/share\" && cp extra.txt \"$OUT/out/usr/share/extra.txt\"",
+)
+`,
+			"pkgs/l/libpkg/BUILD.bt": `package(
+    name = "libpkg",
+    version = "1.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/libpkg.tar.gz", hash = "` + libHash + `"),
+    outputs = ["out", "libs", "dev"],
+    output_deps = {
+        "libs": [],
+        "out": ["^libs", "//pkgs/e/extra"],
+    },
+    build_cmd = """
+mkdir -p "$OUT/libs/usr/lib" "$OUT/out/usr/bin" "$OUT/out/usr/include" "$OUT/out/usr/lib/pkgconfig"
+gcc -shared -fPIC -Wl,-soname,libhello.so.1 -Wl,--build-id=none hello.c -o "$OUT/libs/usr/lib/libhello.so.1"
+ln -sf libhello.so.1 "$OUT/libs/usr/lib/libhello.so"
+cp hello.h "$OUT/out/usr/include/hello.h"
+printf 'prefix=/usr\\nlibdir=/usr/lib\\nincludedir=/usr/include\\nName: hello\\nVersion: 1.0\\nLibs: -L${libdir} -lhello\\n' > "$OUT/out/usr/lib/pkgconfig/hello.pc"
+gcc -I. -L"$OUT/libs/usr/lib" -Wl,--build-id=none cli.c -o "$OUT/out/usr/bin/hello-cli" -lhello
+echo "` + cliMsg + `" > "$OUT/out/usr/share-marker"
+""",
+    test_cmd = "hello-cli | grep -qx cli=42",
+)
+`,
+			"pkgs/c/consumer/BUILD.bt": `package(
+    name = "consumer",
+    version = "1.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/consumer.tar.gz", hash = "` + consumerHash + `"),
+    runtime_deps = ["//pkgs/l/libpkg^libs"],
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+gcc -Wl,--build-id=none main.c -o "$OUT/out/usr/bin/consumer" -lhello
+""",
+    test_cmd = "consumer | grep -qx consumer=42",
+)
+`,
+		}
+		return commitFiles(t, files, "v1")
+	}
+
+	st := store.New(t.TempDir())
+	host, _ := eval.ParseArch("x86_64")
+	b := New(st, Options{AllowHostUsr: true})
+
+	// 1. Build libpkg (out + libs + dev) and consumer (depends on libpkg^libs).
+	repoV1 := makeRepo("cli-v1")
+	mgr1 := repo.NewManager(st.Root, map[string]string{"r1": repoV1})
+	ev1 := eval.NewEvaluator(mgr1, host, host, nil, nil)
+	g1, err := ev1.EvalRefs(ctx, []string{"r1@v1#libpkg", "r1@v1#consumer"})
+	if err != nil {
+		t.Fatalf("eval v1: %v", err)
+	}
+	res1, err := b.BuildGraph(ctx, g1)
+	if err != nil {
+		t.Fatalf("BuildGraph v1: %v", err)
+	}
+
+	libRes := res1.Nodes[g1.Roots[0]]
+	consRes := res1.Nodes[g1.Roots[1]]
+	if libRes.Status != StatusBuilt || consRes.Status != StatusBuilt {
+		t.Fatalf("expected built, got libpkg=%s consumer=%s", libRes.Status, consRes.Status)
+	}
+
+	// Verify libpkg:libs manifest has relocated LibDir under /usr/lib/bomtree/libpkg-libs-...
+	libsManifest, err := st.ReadPkgManifestByHash(libRes.Outputs["libs"], "libs")
+	if err != nil {
+		t.Fatalf("ReadPkgManifestByHash(libs): %v", err)
+	}
+	if !strings.HasPrefix(libsManifest.LibDir, "/usr/lib/bomtree/libpkg-libs-") {
+		t.Fatalf("unexpected libpkg:libs LibDir %q", libsManifest.LibDir)
+	}
+	verifyRunpath(t, st, libRes.Outputs["out"], "usr/bin/hello-cli", libsManifest.LibDir)
+	verifyRunpath(t, st, consRes.Outputs["out"], "usr/bin/consumer", libsManifest.LibDir)
+
+	// Verify CollectRuntimeClosure for consumer contains libpkg:libs and excludes libpkg:out & extra:out.
+	gCons1, err := eval.NewEvaluator(mgr1, host, host, nil, nil).EvalRefs(ctx, []string{"r1@v1#consumer"})
+	if err != nil {
+		t.Fatalf("eval consumer: %v", err)
+	}
+	rcCons, err := CollectRuntimeClosure(gCons1, res1, st, RuntimeClosureOptions{})
+	if err != nil {
+		t.Fatalf("CollectRuntimeClosure(consumer): %v", err)
+	}
+	if len(rcCons.Manifests) != 2 {
+		t.Fatalf("expected 2 manifests (libpkg:libs + consumer:out), got %d", len(rcCons.Manifests))
+	}
+	for _, m := range rcCons.Manifests {
+		if m.Package == "extra" || (m.Package == "libpkg" && m.Output != "libs") {
+			t.Fatalf("unexpected manifest in consumer runtime closure: %s:%s", m.Package, m.Output)
+		}
+	}
+
+	// 2. Delete libpkg:out manifest from store; RuntimeOnly BuildGraph for consumer must still cache-hit!
+	outHex := store.TrimHashPrefix(libRes.Outputs["out"])
+	if matches, _ := filepath.Glob(filepath.Join(st.Root, "pkg", outHex+"-*-out.manifest")); len(matches) == 1 {
+		if err := os.Remove(matches[0]); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		t.Fatalf("expected 1 manifest matching %s, got %v", outHex, matches)
+	}
+	bRuntime := New(st, Options{RuntimeOnly: true})
+	resRuntime, err := bRuntime.BuildGraph(ctx, gCons1)
+	if err != nil {
+		t.Fatalf("RuntimeOnly BuildGraph(consumer) failed without libpkg:out: %v", err)
+	}
+	if resRuntime.Nodes[gCons1.Roots[0]].Status != StatusCacheHit {
+		t.Fatalf("expected consumer cache_hit, got %s", resRuntime.Nodes[gCons1.Roots[0]].Status)
+	}
+
+	// 3. Modify libpkg:out only (keep libs and dev byte-identical) -> consumer must hit early_cutoff!
+	repoV2 := makeRepo("cli-v2")
+	mgr2 := repo.NewManager(st.Root, map[string]string{"r2": repoV2})
+	g2, err := eval.NewEvaluator(mgr2, host, host, nil, nil).EvalRefs(ctx, []string{"r2@v1#consumer"})
+	if err != nil {
+		t.Fatalf("eval v2: %v", err)
+	}
+	res2, err := b.BuildGraph(ctx, g2)
+	if err != nil {
+		t.Fatalf("BuildGraph v2: %v", err)
+	}
+	libNodeID := g2.Nodes[g2.Roots[0]].RuntimeDeps[0]
+	libRes2 := res2.Nodes[libNodeID]
+	consRes2 := res2.Nodes[g2.Roots[0]]
+	if libRes2.Status != StatusBuilt {
+		t.Fatalf("expected libpkg rebuilt, got %s", libRes2.Status)
+	}
+	if libRes2.Outputs["libs"] != libRes.Outputs["libs"] {
+		t.Fatalf("expected identical libpkg:libs hash: %s vs %s", libRes2.Outputs["libs"], libRes.Outputs["libs"])
+	}
+	if libRes2.Outputs["out"] == libRes.Outputs["out"] {
+		t.Fatalf("expected libpkg:out hash to change")
+	}
+	if consRes2.Status != StatusEarlyCutoff {
+		t.Fatalf("expected consumer early_cutoff when only libpkg:out changed, got %s", consRes2.Status)
+	}
+}

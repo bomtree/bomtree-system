@@ -95,3 +95,9 @@ func RelocateSharedLibs(outDir, devDir, pkgName string, hasDevOutput bool) (stri
 func FinalizePlatformArtifacts(outDir, pkgName, _ string, depLibDirs []string) error {
 	return finalizeLinuxELFArtifacts(outDir, pkgName, depLibDirs)
 }
+
+// FinalizeSplitPlatformArtifacts patches multiple self/sibling split DT_RUNPATH placeholders
+// on Linux ELF binaries and shared libraries in splitDir (stripping any entry mapped to "").
+func FinalizeSplitPlatformArtifacts(splitDir string, placeholderToReal map[string]string, _ []string) error {
+	return finalizeLinuxELFSplitArtifacts(splitDir, placeholderToReal)
+}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 
 	"go.starlark.net/starlark"
@@ -21,7 +22,7 @@ var (
 )
 
 // PackageDef holds the unevaluated Starlark registration from package(...).
-// Callable attributes (build_deps, runtime_deps, source_deps, build_cmd, env)
+// Callable attributes (build_deps, runtime_deps, output_deps, source_deps, build_cmd, env)
 // remain uninvoked until resolved against a concrete ctx.
 type PackageDef struct {
 	Name         string
@@ -43,6 +44,7 @@ type PackageDef struct {
 	Outputs      []string
 	BuildDeps    starlark.Value
 	RuntimeDeps  starlark.Value
+	OutputDeps   starlark.Value
 	SourceDeps   starlark.Value
 	BuildCmd     starlark.Value
 	TestCmd      starlark.Value
@@ -100,6 +102,8 @@ func (e *Evaluator) EvalRefs(ctx context.Context, rawRefs []string) (*Graph, err
 	}
 
 	roots := make([]string, 0, len(rawRefs))
+	rootOutputs := make([]string, 0, len(rawRefs))
+	hasNonDefaultRootOut := false
 	for _, raw := range rawRefs {
 		r, err := ref.Parse(raw)
 		if err != nil {
@@ -109,11 +113,24 @@ func (e *Evaluator) EvalRefs(ctx context.Context, rawRefs []string) (*Graph, err
 		if err != nil {
 			return nil, err
 		}
-		nodeID, err := e.resolveTarget(ctx, rr, r.Package, r.Version, r.Features, e.Host, e.Target, false, nil)
+		nodeID, resolvedOut, err := e.resolveTargetWithOutput(ctx, rr, r.Package, r.Version, r.Features, r.Output, e.Host, e.Target, false, nil)
 		if err != nil {
 			return nil, err
 		}
+		if resolvedOut != "" {
+			if node := e.resolved[nodeID]; node != nil && !node.HasOutput(resolvedOut) {
+				return nil, fmt.Errorf("package %q does not declare output %q (available: %s)", node.Package, resolvedOut, availableOutputs(node))
+			}
+		}
+		normOut := resolvedOut
+		if normOut == "" {
+			normOut = "out"
+		}
+		if normOut != "out" {
+			hasNonDefaultRootOut = true
+		}
 		roots = append(roots, nodeID)
+		rootOutputs = append(rootOutputs, normOut)
 	}
 
 	nodesCopy := make(map[string]*Node, len(e.resolved))
@@ -125,12 +142,16 @@ func (e *Evaluator) EvalRefs(ctx context.Context, rawRefs []string) (*Graph, err
 		reposCopy[k] = v
 	}
 
-	return &Graph{
+	g := &Graph{
 		Roots:     roots,
 		Nodes:     nodesCopy,
 		Repos:     reposCopy,
 		Overrides: append([]OverrideRule(nil), e.Overrides...),
-	}, nil
+	}
+	if hasNonDefaultRootOut {
+		g.RootOutputs = rootOutputs
+	}
+	return g, nil
 }
 
 func (e *Evaluator) resolveRepo(ctx context.Context, repoSpec, rev, commitPrefix string) (repo.ResolvedRepo, error) {
@@ -213,44 +234,45 @@ func (e *Evaluator) matchOverride(repoURL, pkg, reqVersion, resolvedVersion stri
 	return OverrideRule{}, false
 }
 
-func (e *Evaluator) resolveTarget(
+func (e *Evaluator) resolveTargetWithOutput(
 	ctx context.Context,
 	rr repo.ResolvedRepo,
 	pkg string,
 	reqVersion string,
 	featureMods []ref.FeatureMod,
+	reqOutput string,
 	host Platform,
 	target Platform,
 	forceSource bool,
 	overrideChain map[string]bool,
-) (string, error) {
+) (string, string, error) {
 	// Check override matching against requested (repo, pkg, reqVersion) before loading.
 	if rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, "", nil); ok {
-		return e.applyOverride(ctx, rule, rr, pkg, reqVersion, host, target, forceSource, overrideChain)
+		return e.applyOverride(ctx, rule, rr, pkg, reqVersion, reqOutput, host, target, forceSource, overrideChain)
 	}
 
 	filePath, err := ref.PackageToFilePath(pkg)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defs, err := e.loadPackageFile(rr, filePath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	def, err := selectVersion(defs, pkg, reqVersion)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	// Check override again now that concrete version and aliases are known.
 	if rule, ok := e.matchOverride(rr.URL, pkg, reqVersion, def.Version, def.Aliases); ok {
-		return e.applyOverride(ctx, rule, rr, pkg, def.Version, host, target, forceSource, overrideChain)
+		return e.applyOverride(ctx, rule, rr, pkg, def.Version, reqOutput, host, target, forceSource, overrideChain)
 	}
 
 	effectiveKind := def.Kind
 	if forceSource {
 		if effectiveKind != "source" {
-			return "", fmt.Errorf("source_dep %s:%s has kind %q, expected \"source\"", pkg, def.Version, effectiveKind)
+			return "", "", fmt.Errorf("source_dep %s:%s has kind %q, expected \"source\"", pkg, def.Version, effectiveKind)
 		}
 	}
 
@@ -264,16 +286,16 @@ func (e *Evaluator) resolveTarget(
 
 	features, err := resolveFeatures(def, featureMods)
 	if err != nil {
-		return "", fmt.Errorf("%s:%s: %w", pkg, def.Version, err)
+		return "", "", fmt.Errorf("%s:%s: %w", pkg, def.Version, err)
 	}
 
 	nodeID := MakeNodeID(rr.URL, rr.CommitSHA, def.Name, def.Version, features, nodeTargetOS, nodeTargetArch)
 	if _, exists := e.resolved[nodeID]; exists {
-		return nodeID, nil
+		return nodeID, reqOutput, nil
 	}
 	if e.inProgress[nodeID] {
 		cycle := append(append([]string(nil), e.stack...), nodeID)
-		return "", fmt.Errorf("dependency cycle detected:\n  %s", strings.Join(cycle, "\n  -> "))
+		return "", "", fmt.Errorf("dependency cycle detected:\n  %s", strings.Join(cycle, "\n  -> "))
 	}
 
 	e.inProgress[nodeID] = true
@@ -288,35 +310,39 @@ func (e *Evaluator) resolveTarget(
 
 	buildDepLabels, err := evalStringList(thread, evalCtx, def.BuildDeps, def.Name, "build_deps")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	runtimeDepLabels, err := evalStringList(thread, evalCtx, def.RuntimeDeps, def.Name, "runtime_deps")
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	outputDepLabels, err := evalStringListDict(thread, evalCtx, def.OutputDeps, def.Name, "output_deps")
+	if err != nil {
+		return "", "", err
 	}
 	sourceDepLabels, err := evalStringList(thread, evalCtx, def.SourceDeps, def.Name, "source_deps")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	buildCmd, err := evalStringValue(thread, evalCtx, def.BuildCmd, def.Name, "build_cmd")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	testCmd, err := evalStringValue(thread, evalCtx, def.TestCmd, def.Name, "test_cmd")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	envMap, err := evalStringDict(thread, evalCtx, def.Env, def.Name, "env")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	extraSources, err := evalExtraSources(thread, evalCtx, def.ExtraSources, def.Name, "extra_srcs")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	patchDecls, err := evalPatchDecls(thread, evalCtx, def.Patches, def.Name, "patches")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	var patches []PatchSpec
 	if len(patchDecls) > 0 {
@@ -326,7 +352,7 @@ func (e *Evaluator) resolveTarget(
 			repoRel := path.Join(def.PkgDir, pd.Name)
 			raw, readErr := rfs.ReadFile(repoRel)
 			if readErr != nil {
-				return "", fmt.Errorf("%s:%s: reading patch %q (%s): %w", def.Name, def.Version, pd.Name, repoRel, readErr)
+				return "", "", fmt.Errorf("%s:%s: reading patch %q (%s): %w", def.Name, def.Version, pd.Name, repoRel, readErr)
 			}
 			sum := sha256.Sum256(raw)
 			patches = append(patches, PatchSpec{
@@ -339,72 +365,80 @@ func (e *Evaluator) resolveTarget(
 		}
 	}
 
-	// build_deps resolve for the build host platform (host -> host).
-	buildDeps, err := e.resolveDepList(ctx, rr, buildDepLabels, host, host, false)
-	if err != nil {
-		return "", fmt.Errorf("%s:%s build_deps: %w", def.Name, def.Version, err)
-	}
-	// runtime_deps resolve for the target platform (host -> target).
-	runtimeDeps, err := e.resolveDepList(ctx, rr, runtimeDepLabels, host, resolvedTarget, false)
-	if err != nil {
-		return "", fmt.Errorf("%s:%s runtime_deps: %w", def.Name, def.Version, err)
-	}
-	// source_deps are architecture-independent kind="source" packages.
-	sourceDeps, err := e.resolveDepList(ctx, rr, sourceDepLabels, host, resolvedTarget, true)
-	if err != nil {
-		return "", fmt.Errorf("%s:%s source_deps: %w", def.Name, def.Version, err)
-	}
-
 	outputs := append([]string(nil), def.Outputs...)
 	if effectiveKind == "binary" && len(outputs) == 0 {
 		outputs = []string{"out"}
 	}
 
+	// build_deps resolve for the build host platform (host -> host).
+	buildDeps, buildDepOutputs, err := e.resolveDepList(ctx, rr, buildDepLabels, host, host, false)
+	if err != nil {
+		return "", "", fmt.Errorf("%s:%s build_deps: %w", def.Name, def.Version, err)
+	}
+	// runtime_deps resolve for the target platform (host -> target).
+	runtimeDeps, runtimeDepOutputs, err := e.resolveDepList(ctx, rr, runtimeDepLabels, host, resolvedTarget, false)
+	if err != nil {
+		return "", "", fmt.Errorf("%s:%s runtime_deps: %w", def.Name, def.Version, err)
+	}
+	// output_deps resolve per declared output split for the target platform (host -> target).
+	outputDeps, err := e.resolveOutputDeps(ctx, rr, def.Name, def.Version, outputs, outputDepLabels, host, resolvedTarget)
+	if err != nil {
+		return "", "", err
+	}
+	// source_deps are architecture-independent kind="source" packages.
+	sourceDeps, _, err := e.resolveDepList(ctx, rr, sourceDepLabels, host, resolvedTarget, true)
+	if err != nil {
+		return "", "", fmt.Errorf("%s:%s source_deps: %w", def.Name, def.Version, err)
+	}
+
 	node := &Node{
-		ID:           nodeID,
-		Kind:         effectiveKind,
-		RepoURL:      rr.URL,
-		CommitSHA:    rr.CommitSHA,
-		Package:      def.Name,
-		Version:      def.Version,
-		License:      def.License,
-		PURL:         def.PURL,
-		Homepage:     def.Homepage,
-		Maintainer:   def.Maintainer,
-		Description:  def.Description,
-		HostOS:       host.OS,
-		HostArch:     host.Arch,
-		TargetOS:     nodeTargetOS,
-		TargetArch:   nodeTargetArch,
-		Features:     features,
-		Outputs:      outputs,
-		Source:       def.Source,
-		ExtraSources: extraSources,
-		Patches:      patches,
-		BuildDeps:    buildDeps,
-		RuntimeDeps:  runtimeDeps,
-		SourceDeps:   sourceDeps,
-		BuildCmd:     buildCmd,
-		TestCmd:      testCmd,
-		Env:          envMap,
+		ID:                nodeID,
+		Kind:              effectiveKind,
+		RepoURL:           rr.URL,
+		CommitSHA:         rr.CommitSHA,
+		Package:           def.Name,
+		Version:           def.Version,
+		License:           def.License,
+		PURL:              def.PURL,
+		Homepage:          def.Homepage,
+		Maintainer:        def.Maintainer,
+		Description:       def.Description,
+		HostOS:            host.OS,
+		HostArch:          host.Arch,
+		TargetOS:          nodeTargetOS,
+		TargetArch:        nodeTargetArch,
+		Features:          features,
+		Outputs:           outputs,
+		Source:            def.Source,
+		ExtraSources:      extraSources,
+		Patches:           patches,
+		BuildDeps:         buildDeps,
+		BuildDepOutputs:   buildDepOutputs,
+		RuntimeDeps:       runtimeDeps,
+		RuntimeDepOutputs: runtimeDepOutputs,
+		OutputDeps:        outputDeps,
+		SourceDeps:        sourceDeps,
+		BuildCmd:          buildCmd,
+		TestCmd:           testCmd,
+		Env:               envMap,
 	}
 	if err := node.ComputeInputHash(e.resolved); err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	e.resolved[nodeID] = node
-	return nodeID, nil
+	return nodeID, reqOutput, nil
 }
 
 func (e *Evaluator) applyOverride(
 	ctx context.Context,
 	rule OverrideRule,
 	origRepo repo.ResolvedRepo,
-	origPkg, origVersion string,
+	origPkg, origVersion, reqOutput string,
 	host, target Platform,
 	forceSource bool,
 	overrideChain map[string]bool,
-) (string, error) {
+) (string, string, error) {
 	if overrideChain == nil {
 		overrideChain = make(map[string]bool)
 	}
@@ -413,22 +447,26 @@ func (e *Evaluator) applyOverride(
 		origKey += ":" + origVersion
 	}
 	if overrideChain[origKey] {
-		return "", fmt.Errorf("override loop detected involving %q (rule %q -> %q)", origKey, rule.Target, rule.Replacement)
+		return "", "", fmt.Errorf("override loop detected involving %q (rule %q -> %q)", origKey, rule.Target, rule.Replacement)
 	}
 	overrideChain[origKey] = true
 	defer delete(overrideChain, origKey)
 
 	repRef, err := ref.Parse(rule.Replacement)
 	if err != nil {
-		return "", fmt.Errorf("invalid override replacement %q: %w", rule.Replacement, err)
+		return "", "", fmt.Errorf("invalid override replacement %q: %w", rule.Replacement, err)
 	}
 	repRepo, err := e.resolveRepo(ctx, repRef.Repo, repRef.Rev, repRef.CommitPrefix)
 	if err != nil {
-		return "", fmt.Errorf("resolving override replacement repo %q: %w", repRef.Repo, err)
+		return "", "", fmt.Errorf("resolving override replacement repo %q: %w", repRef.Repo, err)
 	}
-	nodeID, err := e.resolveTarget(ctx, repRepo, repRef.Package, repRef.Version, repRef.Features, host, target, forceSource, overrideChain)
+	effectiveOut := reqOutput
+	if repRef.Output != "" {
+		effectiveOut = repRef.Output
+	}
+	nodeID, resolvedOut, err := e.resolveTargetWithOutput(ctx, repRepo, repRef.Package, repRef.Version, repRef.Features, effectiveOut, host, target, forceSource, overrideChain)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if node, ok := e.resolved[nodeID]; ok && node.OverriddenFrom == "" {
 		from := fmt.Sprintf("%s@%s#%s", origRepo.URL, origRepo.CommitSHA, origPkg)
@@ -437,7 +475,7 @@ func (e *Evaluator) applyOverride(
 		}
 		node.OverriddenFrom = from
 	}
-	return nodeID, nil
+	return nodeID, resolvedOut, nil
 }
 
 func (e *Evaluator) resolveDepList(
@@ -446,41 +484,224 @@ func (e *Evaluator) resolveDepList(
 	rawLabels []string,
 	host, target Platform,
 	forceSource bool,
-) ([]string, error) {
+) ([]string, map[string][]string, error) {
 	if len(rawLabels) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	seen := make(map[string]bool, len(rawLabels))
 	out := make([]string, 0, len(rawLabels))
+	depSplitSets := make(map[string]map[string]bool)
+	nonDefaultDeps := make(map[string]bool)
 	for _, raw := range rawLabels {
-		var nodeID string
+		var nodeID, resolvedOut, reqOut string
 		var err error
 		if strings.HasPrefix(raw, "//") {
 			lbl, parseErr := ref.ParseLabel(raw)
 			if parseErr != nil {
-				return nil, parseErr
+				return nil, nil, parseErr
 			}
-			nodeID, err = e.resolveTarget(ctx, currentRepo, lbl.Package, lbl.Version, lbl.Features, host, target, forceSource, nil)
+			reqOut = lbl.Output
+			if forceSource && reqOut != "" {
+				return nil, nil, fmt.Errorf("output selector ^%s is not permitted on source_deps (%q)", reqOut, raw)
+			}
+			nodeID, resolvedOut, err = e.resolveTargetWithOutput(ctx, currentRepo, lbl.Package, lbl.Version, lbl.Features, reqOut, host, target, forceSource, nil)
 		} else {
 			r, parseErr := ref.Parse(raw)
 			if parseErr != nil {
-				return nil, fmt.Errorf("invalid dependency %q (expected '//...' label or repo ref): %w", raw, parseErr)
+				return nil, nil, fmt.Errorf("invalid dependency %q (expected '//...' label or repo ref): %w", raw, parseErr)
+			}
+			reqOut = r.Output
+			if forceSource && reqOut != "" {
+				return nil, nil, fmt.Errorf("output selector ^%s is not permitted on source_deps (%q)", reqOut, raw)
 			}
 			rr, repoErr := e.resolveRepo(ctx, r.Repo, r.Rev, r.CommitPrefix)
 			if repoErr != nil {
-				return nil, repoErr
+				return nil, nil, repoErr
 			}
-			nodeID, err = e.resolveTarget(ctx, rr, r.Package, r.Version, r.Features, host, target, forceSource, nil)
+			nodeID, resolvedOut, err = e.resolveTargetWithOutput(ctx, rr, r.Package, r.Version, r.Features, reqOut, host, target, forceSource, nil)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if resolvedOut != "" {
+			if node := e.resolved[nodeID]; node != nil && !node.HasOutput(resolvedOut) {
+				return nil, nil, fmt.Errorf("package %q does not declare output %q (available: %s)", node.Package, resolvedOut, availableOutputs(node))
+			}
+		}
+		normOut := resolvedOut
+		if normOut == "" {
+			normOut = "out"
+		}
+		if depSplitSets[nodeID] == nil {
+			depSplitSets[nodeID] = make(map[string]bool)
+		}
+		depSplitSets[nodeID][normOut] = true
+		if normOut != "out" {
+			nonDefaultDeps[nodeID] = true
 		}
 		if !seen[nodeID] {
 			seen[nodeID] = true
 			out = append(out, nodeID)
 		}
 	}
-	return out, nil
+	var depOutputs map[string][]string
+	if len(nonDefaultDeps) > 0 {
+		depOutputs = make(map[string][]string, len(nonDefaultDeps))
+		for depID := range nonDefaultDeps {
+			splits := make([]string, 0, len(depSplitSets[depID]))
+			for s := range depSplitSets[depID] {
+				splits = append(splits, s)
+			}
+			sort.Strings(splits)
+			depOutputs[depID] = splits
+		}
+	}
+	return out, depOutputs, nil
+}
+
+func (e *Evaluator) resolveOutputDeps(
+	ctx context.Context,
+	currentRepo repo.ResolvedRepo,
+	pkg, version string,
+	outputs []string,
+	raw map[string][]string,
+	host, target Platform,
+) (map[string][]DepRef, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	declared := make(map[string]bool, len(outputs))
+	for _, o := range outputs {
+		declared[o] = true
+	}
+
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		if !declared[k] {
+			return nil, fmt.Errorf("%s:%s output_deps: key %q is not a declared output (available: %s)", pkg, version, k, strings.Join(outputs, ", "))
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	resolved := make(map[string][]DepRef, len(keys))
+	siblingEdges := make(map[string][]string, len(keys))
+	for _, outName := range keys {
+		seen := make(map[DepRef]bool)
+		deps := make([]DepRef, 0, len(raw[outName]))
+		for _, entry := range raw[outName] {
+			sibOut, isSib, err := ref.ParseSiblingOutput(entry)
+			if err != nil {
+				return nil, fmt.Errorf("%s:%s output_deps[%q]: %w", pkg, version, outName, err)
+			}
+			var dr DepRef
+			if isSib {
+				if !declared[sibOut] {
+					return nil, fmt.Errorf("%s:%s output_deps[%q]: sibling output %q is not declared (available: %s)", pkg, version, outName, sibOut, strings.Join(outputs, ", "))
+				}
+				dr = DepRef{NodeID: "", Output: sibOut}
+				siblingEdges[outName] = append(siblingEdges[outName], sibOut)
+			} else {
+				var depID, resolvedOut string
+				if strings.HasPrefix(entry, "//") {
+					lbl, parseErr := ref.ParseLabel(entry)
+					if parseErr != nil {
+						return nil, fmt.Errorf("%s:%s output_deps[%q]: %w", pkg, version, outName, parseErr)
+					}
+					depID, resolvedOut, err = e.resolveTargetWithOutput(ctx, currentRepo, lbl.Package, lbl.Version, lbl.Features, lbl.Output, host, target, false, nil)
+				} else {
+					r, parseErr := ref.Parse(entry)
+					if parseErr != nil {
+						return nil, fmt.Errorf("%s:%s output_deps[%q]: invalid dependency %q: %w", pkg, version, outName, entry, parseErr)
+					}
+					rr, repoErr := e.resolveRepo(ctx, r.Repo, r.Rev, r.CommitPrefix)
+					if repoErr != nil {
+						return nil, fmt.Errorf("%s:%s output_deps[%q]: %w", pkg, version, outName, repoErr)
+					}
+					depID, resolvedOut, err = e.resolveTargetWithOutput(ctx, rr, r.Package, r.Version, r.Features, r.Output, host, target, false, nil)
+				}
+				if err != nil {
+					return nil, fmt.Errorf("%s:%s output_deps[%q]: %w", pkg, version, outName, err)
+				}
+				if resolvedOut != "" {
+					if node := e.resolved[depID]; node != nil && !node.HasOutput(resolvedOut) {
+						return nil, fmt.Errorf("%s:%s output_deps[%q]: package %q does not declare output %q (available: %s)", pkg, version, outName, node.Package, resolvedOut, availableOutputs(node))
+					}
+				}
+				normOut := resolvedOut
+				if normOut == "" {
+					normOut = "out"
+				}
+				dr = DepRef{NodeID: depID, Output: normOut}
+			}
+			if !seen[dr] {
+				seen[dr] = true
+				deps = append(deps, dr)
+			}
+		}
+		resolved[outName] = deps
+	}
+
+	if err := checkSiblingOutputCycles(pkg, version, siblingEdges); err != nil {
+		return nil, err
+	}
+	return resolved, nil
+}
+
+func checkSiblingOutputCycles(pkg, version string, edges map[string][]string) error {
+	keys := make([]string, 0, len(edges))
+	for k := range edges {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	const (
+		unvisited = 0
+		visiting  = 1
+		done      = 2
+	)
+	state := make(map[string]int, len(edges))
+	var stack []string
+	var dfs func(cur string) error
+	dfs = func(cur string) error {
+		state[cur] = visiting
+		stack = append(stack, cur)
+		for _, nxt := range edges[cur] {
+			switch state[nxt] {
+			case visiting:
+				cycle := append(append([]string(nil), stack...), nxt)
+				return fmt.Errorf("%s:%s output_deps: sibling output cycle detected: %s", pkg, version, strings.Join(cycle, " -> "))
+			case unvisited:
+				if err := dfs(nxt); err != nil {
+					return err
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[cur] = done
+		return nil
+	}
+	for _, k := range keys {
+		if state[k] == unvisited {
+			if err := dfs(k); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func availableOutputs(n *Node) string {
+	if n == nil {
+		return ""
+	}
+	if len(n.Outputs) == 0 {
+		if n.Kind == "binary" {
+			return "out"
+		}
+		return "(none)"
+	}
+	return strings.Join(n.Outputs, ", ")
 }
 
 func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*PackageDef, error) {
@@ -516,6 +737,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			outputsV     starlark.Value = starlark.None
 			buildDepsV   starlark.Value = starlark.None
 			runtimeDeps  starlark.Value = starlark.None
+			outputDepsV  starlark.Value = starlark.None
 			sourceDepsV  starlark.Value = starlark.None
 			buildCmdV    starlark.Value = starlark.String("")
 			testCmdV     starlark.Value = starlark.String("")
@@ -540,6 +762,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			"outputs?", &outputsV,
 			"build_deps?", &buildDepsV,
 			"runtime_deps?", &runtimeDeps,
+			"output_deps?", &outputDepsV,
 			"source_deps?", &sourceDepsV,
 			"build_cmd?", &buildCmdV,
 			"test_cmd?", &testCmdV,
@@ -613,6 +836,18 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 		if err != nil {
 			return nil, err
 		}
+		if kind == "binary" && len(outputs) > 0 {
+			seenOut := make(map[string]bool, len(outputs))
+			for _, o := range outputs {
+				if err := ref.ValidateOutputName(o); err != nil {
+					return nil, fmt.Errorf("package(%q:%s): %w", name, version, err)
+				}
+				if seenOut[o] {
+					return nil, fmt.Errorf("package(%q:%s): duplicate output %q", name, version, o)
+				}
+				seenOut[o] = true
+			}
+		}
 
 		defs = append(defs, &PackageDef{
 			Name:         name,
@@ -634,6 +869,7 @@ func (e *Evaluator) loadPackageFile(rr repo.ResolvedRepo, filePath string) ([]*P
 			Outputs:      outputs,
 			BuildDeps:    buildDepsV,
 			RuntimeDeps:  runtimeDeps,
+			OutputDeps:   outputDepsV,
 			SourceDeps:   sourceDepsV,
 			BuildCmd:     buildCmdV,
 			TestCmd:      testCmdV,

@@ -9,6 +9,7 @@ import (
 
 var (
 	featureNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*$`)
+	outputNameRe  = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 	hexSHARe      = regexp.MustCompile(`^[0-9a-f]{4,40}$`)
 	pkgCharRe     = regexp.MustCompile(`^[a-zA-Z0-9._/-]+$`)
 )
@@ -20,7 +21,7 @@ type FeatureMod struct {
 }
 
 // Ref represents a parsed Bomtree package reference:
-// <repo>[@<rev>[@<commit-prefix>]]#<package>[:<version>][[feat1,-feat2,...]]
+// <repo>[@<rev>[@<commit-prefix>]]#<package>[:<version>][[feat1,-feat2,...]][^<output>]
 type Ref struct {
 	Repo         string       `json:"repo"`
 	Rev          string       `json:"rev,omitempty"`
@@ -28,15 +29,17 @@ type Ref struct {
 	Package      string       `json:"package"`
 	Version      string       `json:"version,omitempty"`
 	Features     []FeatureMod `json:"features,omitempty"`
+	Output       string       `json:"output,omitempty"`
 }
 
 // Label represents a parsed intra-repo Starlark label:
-// //<path>[:<version>][[feat1,-feat2,...]]
+// //<path>[:<version>][[feat1,-feat2,...]][^<output>]
 type Label struct {
 	Path     string       `json:"path"`
 	Package  string       `json:"package"`
 	Version  string       `json:"version,omitempty"`
 	Features []FeatureMod `json:"features,omitempty"`
+	Output   string       `json:"output,omitempty"`
 }
 
 // IsHexSHA reports whether s is a valid 4-to-40-character lowercase hex SHA prefix or full SHA.
@@ -96,7 +99,12 @@ func Parse(raw string) (Ref, error) {
 		return Ref{}, fmt.Errorf("invalid reference %q: %w", raw, err)
 	}
 
-	pkgAndVer, features, err := parseFeatures(right)
+	withoutOut, output, err := parseOutput(right)
+	if err != nil {
+		return Ref{}, fmt.Errorf("invalid reference %q: %w", raw, err)
+	}
+
+	pkgAndVer, features, err := parseFeatures(withoutOut)
 	if err != nil {
 		return Ref{}, fmt.Errorf("invalid reference %q: %w", raw, err)
 	}
@@ -113,6 +121,7 @@ func Parse(raw string) (Ref, error) {
 		Package:      pkg,
 		Version:      version,
 		Features:     features,
+		Output:       output,
 	}, nil
 }
 
@@ -241,6 +250,53 @@ func ValidatePackageName(pkg string) error {
 	return nil
 }
 
+// ValidateOutputName checks that a binary package output name is safe and well-formed.
+// The reserved source output name "src" is rejected.
+func ValidateOutputName(name string) error {
+	if name == "" {
+		return fmt.Errorf("empty output name")
+	}
+	if name == "src" {
+		return fmt.Errorf("invalid output name %q: reserved for source packages", name)
+	}
+	if !outputNameRe.MatchString(name) {
+		return fmt.Errorf("invalid output name %q: must match %s", name, outputNameRe.String())
+	}
+	return nil
+}
+
+// ParseSiblingOutput parses a sibling output reference of the form "^<output>".
+// If raw does not start with '^', it returns ("", false, nil).
+func ParseSiblingOutput(raw string) (string, bool, error) {
+	if !strings.HasPrefix(raw, "^") {
+		return "", false, nil
+	}
+	name := raw[1:]
+	if strings.Contains(name, "^") {
+		return "", true, fmt.Errorf("multiple '^' output separators in %q", raw)
+	}
+	if err := ValidateOutputName(name); err != nil {
+		return "", true, err
+	}
+	return name, true, nil
+}
+
+func parseOutput(s string) (rest, output string, err error) {
+	idx := strings.IndexByte(s, '^')
+	if idx < 0 {
+		return s, "", nil
+	}
+	if strings.IndexByte(s[idx+1:], '^') >= 0 {
+		return "", "", fmt.Errorf("multiple '^' output separators in %q", s)
+	}
+	rest = s[:idx]
+	output = s[idx+1:]
+	if err := ValidateOutputName(output); err != nil {
+		return "", "", err
+	}
+	return rest, output, nil
+}
+
 // String formats a Ref back into its canonical string representation.
 func (r Ref) String() string {
 	var b strings.Builder
@@ -272,6 +328,10 @@ func (r Ref) String() string {
 		}
 		b.WriteByte(']')
 	}
+	if r.Output != "" {
+		b.WriteByte('^')
+		b.WriteString(r.Output)
+	}
 	return b.String()
 }
 
@@ -292,7 +352,7 @@ func FormatEnabledFeatures(features map[string]bool) string {
 }
 
 // ParseLabel parses an intra-repo label of the form:
-// //<path>[:<version>][[feat1,-feat2,...]]
+// //<path>[:<version>][[feat1,-feat2,...]][^<output>]
 func ParseLabel(raw string) (Label, error) {
 	if !strings.HasPrefix(raw, "//") {
 		return Label{}, fmt.Errorf("invalid label %q: must start with '//'", raw)
@@ -302,7 +362,12 @@ func ParseLabel(raw string) (Label, error) {
 		return Label{}, fmt.Errorf("invalid label %q: empty path", raw)
 	}
 
-	pathAndVer, features, err := parseFeatures(rest)
+	withoutOut, output, err := parseOutput(rest)
+	if err != nil {
+		return Label{}, fmt.Errorf("invalid label %q: %w", raw, err)
+	}
+
+	pathAndVer, features, err := parseFeatures(withoutOut)
 	if err != nil {
 		return Label{}, fmt.Errorf("invalid label %q: %w", raw, err)
 	}
@@ -334,6 +399,7 @@ func ParseLabel(raw string) (Label, error) {
 		Package:  pkg,
 		Version:  version,
 		Features: features,
+		Output:   output,
 	}, nil
 }
 

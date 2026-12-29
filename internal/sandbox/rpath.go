@@ -299,6 +299,12 @@ func relocateSharedLibsWithSpec(outDir, devDir, pkgName string, hasDevOutput boo
 	return libDir, movedRegular, nil
 }
 
+// MoveDevArtifacts moves usr/include, usr/lib/pkgconfig (rewriting libdir to libDir),
+// and usr/lib/*.a from outDir into devDir.
+func MoveDevArtifacts(outDir, devDir, libDir string) error {
+	return moveDevArtifacts(outDir, devDir, libDir)
+}
+
 func moveDevArtifacts(outDir, devDir, libDir string) error {
 	// Move usr/include -> devDir/usr/include if present as a real directory.
 	srcInc, ok, err := lstatRealDir(outDir, "usr", "include")

@@ -215,44 +215,83 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 	return res, nil
 }
 
-// tryResolveCachedRuntimeClosure checks whether every non-source node reachable from
-// g.Roots via RuntimeDeps already has a verified local realisation in b.Store. If so,
-// it returns a BuildResult containing only those runtime nodes with StatusCacheHit,
-// bypassing BuildDeps and SourceDeps completely.
+// tryResolveCachedRuntimeClosure checks whether every non-source (node, split) reachable from
+// g.Roots (using g.RootOutput(i)) via RuntimeOutputsFor already has a verified local realisation
+// in b.Store. If so, it returns a BuildResult containing only those runtime nodes with
+// StatusCacheHit, bypassing BuildDeps and SourceDeps completely.
 func (b *Builder) tryResolveCachedRuntimeClosure(g *eval.Graph, runtimeSplits []string) (*BuildResult, bool) {
-	visited := make(map[string]bool)
-	visiting := make(map[string]bool)
+	var extraSplits []string
+	for _, s := range runtimeSplits {
+		if s != "" && s != "out" {
+			extraSplits = append(extraSplits, s)
+		}
+	}
+
+	visitedKey := make(map[string]bool)
+	visitingKey := make(map[string]bool)
+	visitedNode := make(map[string]bool)
+	neededSplits := make(map[string]map[string]bool)
 	var order []string
-	var visit func(id string) bool
-	visit = func(id string) bool {
-		if visited[id] {
+
+	var visit func(id, split string) bool
+	visit = func(id, split string) bool {
+		if split == "" {
+			split = "out"
+		}
+		key := id + "\x00" + split
+		if visitedKey[key] {
 			return true
 		}
-		if visiting[id] {
+		if visitingKey[key] {
 			return false
 		}
 		n, ok := g.Nodes[id]
 		if !ok || n == nil || n.Kind == "source" {
 			return true
 		}
-		visiting[id] = true
-		deps := append([]string(nil), n.RuntimeDeps...)
-		sort.Strings(deps)
-		for _, depID := range deps {
-			if !visit(depID) {
+		visitingKey[key] = true
+		if neededSplits[id] == nil {
+			neededSplits[id] = make(map[string]bool)
+		}
+		neededSplits[id][split] = true
+		for _, dep := range n.RuntimeOutputsFor(split) {
+			targetID := dep.NodeID
+			if targetID == "" {
+				targetID = id
+			}
+			targetSplit := dep.Output
+			if targetSplit == "" {
+				targetSplit = "out"
+			}
+			if !visit(targetID, targetSplit) {
 				return false
 			}
 		}
-		delete(visiting, id)
-		visited[id] = true
-		order = append(order, id)
+		delete(visitingKey, key)
+		visitedKey[key] = true
+		if !visitedNode[id] {
+			visitedNode[id] = true
+			order = append(order, id)
+		}
 		return true
 	}
 
-	roots := append([]string(nil), g.Roots...)
-	sort.Strings(roots)
+	type rootPair struct {
+		id    string
+		split string
+	}
+	roots := make([]rootPair, len(g.Roots))
+	for i, r := range g.Roots {
+		roots[i] = rootPair{id: r, split: g.RootOutput(i)}
+	}
+	sort.Slice(roots, func(i, j int) bool {
+		if roots[i].id != roots[j].id {
+			return roots[i].id < roots[j].id
+		}
+		return roots[i].split < roots[j].split
+	})
 	for _, r := range roots {
-		if !visit(r) {
+		if !visit(r.id, r.split) {
 			return nil, false
 		}
 	}
@@ -273,7 +312,17 @@ func (b *Builder) tryResolveCachedRuntimeClosure(g *eval.Graph, runtimeSplits []
 		if err != nil {
 			return nil, false
 		}
-		libDir, ok := b.verifyRealisationOutputs(cached, runtimeSplits)
+		splitSet := neededSplits[id]
+		splits := make([]string, 0, len(splitSet)+len(extraSplits))
+		for s := range splitSet {
+			splits = append(splits, s)
+		}
+		for _, s := range extraSplits {
+			if _, has := cached.Outputs[s]; has && !splitSet[s] {
+				splits = append(splits, s)
+			}
+		}
+		libDir, ok := b.verifyRealisationOutputs(cached, splits)
 		if !ok {
 			return nil, false
 		}
@@ -497,9 +546,55 @@ func (b *Builder) buildBinaryNode(
 	seenLibDirs := make(map[string]bool)
 	seenDeps := make(map[string]bool)
 
-	var stageDep func(depID string, collectLibDir bool) error
+	var stageDep func(depID, split string, collectLibDir, stageDev bool) error
 	visitedRuntime := make(map[string]bool)
-	stageDep = func(depID string, collectLibDir bool) error {
+	stageOneSplit := func(depRes *NodeResult, depID, split string, collectLibDir bool) error {
+		outHash, has := depRes.Outputs[split]
+		if !has {
+			return nil
+		}
+		m, err := b.Store.ReadPkgManifestByHash(outHash, split)
+		if err != nil && errors.Is(err, os.ErrNotExist) && b.Opts.RemoteCache != nil && b.Opts.TrustPolicy != nil {
+			_, _, pullErr := b.Opts.RemoteCache.PullRealisation(ctx, b.Store, depRes.InputHash, b.Opts.TrustPolicy, split)
+			if pullErr != nil && errors.Is(pullErr, os.ErrNotExist) && depRes.EffectiveInputHash != "" && depRes.EffectiveInputHash != depRes.InputHash {
+				_, _, _ = b.Opts.RemoteCache.PullRealisation(ctx, b.Store, depRes.EffectiveInputHash, b.Opts.TrustPolicy, split)
+			}
+			m, err = b.Store.ReadPkgManifestByHash(outHash, split)
+		}
+		if err != nil {
+			return fmt.Errorf("reading %s manifest for %s: %w", split, depID, err)
+		}
+		if split != "dev" && split != "doc" && split != "debug" && collectLibDir && m.LibDir != "" && !seenLibDirs[m.LibDir] {
+			seenLibDirs[m.LibDir] = true
+			libDirs = append(libDirs, m.LibDir)
+		}
+		seenKey := depID + "\x00" + split
+		if seenDeps[seenKey] {
+			return nil
+		}
+		seenDeps[seenKey] = true
+		// Strip leading "usr/" by materializing into stage parent that contains usr/.
+		depStageRoot := filepath.Join(stageDir, "dep_root")
+		if err := os.MkdirAll(depStageRoot, 0o755); err != nil {
+			return err
+		}
+		if err := b.Store.MaterializeManifest(m, depStageRoot); err != nil {
+			return fmt.Errorf("materializing %s:%s (%s): %w", m.Package, m.Version, split, err)
+		}
+		// Merge depStageRoot/usr (if present) into usrStage.
+		depUsr := filepath.Join(depStageRoot, "usr")
+		if info, err := os.Stat(depUsr); err == nil && info.IsDir() {
+			if err := mergeCopyDir(depUsr, usrStage); err != nil {
+				return err
+			}
+		}
+		_ = os.RemoveAll(depStageRoot)
+		return nil
+	}
+	stageDep = func(depID, split string, collectLibDir, stageDev bool) error {
+		if split == "" {
+			split = "out"
+		}
 		depRes, ok := results[depID]
 		if !ok {
 			return fmt.Errorf("missing built dependency %q", depID)
@@ -510,55 +605,31 @@ func (b *Builder) buildBinaryNode(
 		if b.Opts.AllowHostUsr && b.Opts.HostProvidedPkgs[depRes.Package] {
 			return nil
 		}
-		for _, split := range []string{"out", "dev"} {
-			outHash, has := depRes.Outputs[split]
-			if !has {
-				continue
-			}
-			m, err := b.Store.ReadPkgManifestByHash(outHash, split)
-			if err != nil && errors.Is(err, os.ErrNotExist) && b.Opts.RemoteCache != nil && b.Opts.TrustPolicy != nil {
-				_, _, pullErr := b.Opts.RemoteCache.PullRealisation(ctx, b.Store, depRes.InputHash, b.Opts.TrustPolicy, split)
-				if pullErr != nil && errors.Is(pullErr, os.ErrNotExist) && depRes.EffectiveInputHash != "" && depRes.EffectiveInputHash != depRes.InputHash {
-					_, _, _ = b.Opts.RemoteCache.PullRealisation(ctx, b.Store, depRes.EffectiveInputHash, b.Opts.TrustPolicy, split)
-				}
-				m, err = b.Store.ReadPkgManifestByHash(outHash, split)
-			}
-			if err != nil {
-				return fmt.Errorf("reading %s manifest for %s: %w", split, depID, err)
-			}
-			if split == "out" && collectLibDir && m.LibDir != "" && !seenLibDirs[m.LibDir] {
-				seenLibDirs[m.LibDir] = true
-				libDirs = append(libDirs, m.LibDir)
-			}
-			if seenDeps[depID+":"+split] {
-				continue
-			}
-			seenDeps[depID+":"+split] = true
-			// Strip leading "usr/" by materializing into stage parent that contains usr/.
-			depStageRoot := filepath.Join(stageDir, "dep_root")
-			if err := os.MkdirAll(depStageRoot, 0o755); err != nil {
+		if err := stageOneSplit(depRes, depID, split, collectLibDir); err != nil {
+			return err
+		}
+		if stageDev {
+			if err := stageOneSplit(depRes, depID, "dev", false); err != nil {
 				return err
 			}
-			if err := b.Store.MaterializeManifest(m, depStageRoot); err != nil {
-				return fmt.Errorf("materializing %s:%s (%s): %w", m.Package, m.Version, split, err)
-			}
-			// Merge depStageRoot/usr (if present) into usrStage.
-			depUsr := filepath.Join(depStageRoot, "usr")
-			if info, err := os.Stat(depUsr); err == nil && info.IsDir() {
-				if err := mergeCopyDir(depUsr, usrStage); err != nil {
-					return err
-				}
-			}
-			_ = os.RemoveAll(depStageRoot)
 		}
 		// Recursively stage transitive runtime_deps so build tools and shared libraries
 		// can locate relocated /usr/lib/bomtree/<dep>-<hash> libraries without adding
 		// indirect libDirs to this package's own DT_RUNPATH.
-		if !visitedRuntime[depID] {
-			visitedRuntime[depID] = true
+		visitKey := depID + "\x00" + split
+		if !visitedRuntime[visitKey] {
+			visitedRuntime[visitKey] = true
 			if depNode, ok := g.Nodes[depID]; ok {
-				for _, rdep := range depNode.RuntimeDeps {
-					if err := stageDep(rdep, false); err != nil {
+				for _, rdep := range depNode.RuntimeOutputsFor(split) {
+					targetID := rdep.NodeID
+					if targetID == "" {
+						targetID = depID
+					}
+					targetSplit := rdep.Output
+					if targetSplit == "" {
+						targetSplit = "out"
+					}
+					if err := stageDep(targetID, targetSplit, false, true); err != nil {
 						return err
 					}
 				}
@@ -568,13 +639,34 @@ func (b *Builder) buildBinaryNode(
 	}
 
 	for _, depID := range node.BuildDeps {
-		if err := stageDep(depID, false); err != nil {
-			return nil, err
+		for _, split := range node.BuildDepSplits(depID) {
+			if err := stageDep(depID, split, false, true); err != nil {
+				return nil, err
+			}
 		}
 	}
 	for _, depID := range node.RuntimeDeps {
-		if err := stageDep(depID, true); err != nil {
-			return nil, err
+		for _, split := range node.RuntimeDepSplits(depID) {
+			if err := stageDep(depID, split, true, true); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(node.OutputDeps) > 0 {
+		outKeys := make([]string, 0, len(node.OutputDeps))
+		for k := range node.OutputDeps {
+			outKeys = append(outKeys, k)
+		}
+		sort.Strings(outKeys)
+		for _, k := range outKeys {
+			for _, dep := range node.OutputDeps[k] {
+				if dep.NodeID == "" {
+					continue
+				}
+				if err := stageDep(dep.NodeID, dep.Output, true, true); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
@@ -594,7 +686,16 @@ func (b *Builder) buildBinaryNode(
 				}
 			}
 		} else if node.Package != "gcc" {
-			wrapperLibDirs = append([]string{sandbox.SelfLibDirPlaceholder(node.Package)}, libDirs...)
+			runtimeOutputs := node.RuntimeOutputNames()
+			selfPlaceholders := make([]string, 0, len(runtimeOutputs))
+			for _, split := range runtimeOutputs {
+				relocPkg := node.Package
+				if split != "out" {
+					relocPkg = node.Package + "-" + split
+				}
+				selfPlaceholders = append(selfPlaceholders, sandbox.SelfLibDirPlaceholder(relocPkg))
+			}
+			wrapperLibDirs = append(selfPlaceholders, libDirs...)
 		}
 		if err := sandbox.GenerateWrappers(filepath.Join(wrappersUsr, "lib", "bomtree-wrappers", "bin"), wrapperLibDirs, ""); err != nil {
 			return nil, fmt.Errorf("generating RPATH wrappers: %w", err)
@@ -683,7 +784,11 @@ func (b *Builder) buildBinaryNode(
 		outputs = []string{"out"}
 	}
 	outRoot := filepath.Join(stageDir, "out")
-	for _, split := range []string{"out", "dev", "doc", "debug"} {
+	initSplits := map[string]bool{"out": true, "dev": true, "doc": true, "debug": true}
+	for _, split := range outputs {
+		initSplits[split] = true
+	}
+	for split := range initSplits {
 		if err := os.MkdirAll(filepath.Join(outRoot, split, "usr"), 0o755); err != nil {
 			return nil, err
 		}
@@ -713,7 +818,7 @@ func (b *Builder) buildBinaryNode(
 		return nil, err
 	}
 
-	// Relocate shared libraries into /usr/lib/bomtree/<pkg>-<libhash>/ proactively.
+	// Relocate shared libraries into /usr/lib/bomtree/<pkg>-<libhash>/ (or <pkg>-<split>-<libhash>/) proactively.
 	hasDev := false
 	hasDebug := false
 	for _, o := range outputs {
@@ -724,30 +829,89 @@ func (b *Builder) buildBinaryNode(
 			hasDebug = true
 		}
 	}
-	libDir, err := sandbox.RelocateSharedLibs(filepath.Join(outRoot, "out"), filepath.Join(outRoot, "dev"), node.Package, hasDev)
-	if err != nil {
-		return nil, fmt.Errorf("relocating shared libs: %w", err)
+	runtimeOutputs := node.RuntimeOutputNames()
+	splitLibDirs := make(map[string]string, len(runtimeOutputs))
+	for _, split := range runtimeOutputs {
+		relocPkg := node.Package
+		if split != "out" {
+			relocPkg = node.Package + "-" + split
+		}
+		ld, err := sandbox.RelocateSharedLibs(filepath.Join(outRoot, split), filepath.Join(outRoot, "dev"), relocPkg, hasDev)
+		if err != nil {
+			return nil, fmt.Errorf("relocating shared libs (%s): %w", split, err)
+		}
+		if ld != "" {
+			splitLibDirs[split] = ld
+		}
+	}
+	if hasDev && splitLibDirs["out"] == "" {
+		fallbackLibDir := "/usr/lib"
+		var extraLibDirs []string
+		for _, split := range runtimeOutputs {
+			if split != "out" && splitLibDirs[split] != "" {
+				extraLibDirs = append(extraLibDirs, splitLibDirs[split])
+			}
+		}
+		if len(extraLibDirs) == 1 {
+			fallbackLibDir = extraLibDirs[0]
+		}
+		if err := sandbox.MoveDevArtifacts(filepath.Join(outRoot, "out"), filepath.Join(outRoot, "dev"), fallbackLibDir); err != nil {
+			return nil, fmt.Errorf("moving dev artifacts from out: %w", err)
+		}
+	}
+	libDir := splitLibDirs["out"]
+	if libDir == "" {
+		for _, split := range runtimeOutputs {
+			if splitLibDirs[split] != "" {
+				libDir = splitLibDirs[split]
+				break
+			}
+		}
 	}
 	if hasDebug {
 		if err := sandbox.MoveDSYMs(filepath.Join(outRoot, "out"), filepath.Join(outRoot, "debug")); err != nil {
 			return nil, fmt.Errorf("moving dSYM bundles to debug split: %w", err)
 		}
 	}
-	finalizeLibDirs := libDirs
-	if libDir != "" {
-		finalizeLibDirs = append(append([]string(nil), libDirs...), libDir)
+	finalizeLibDirs := append([]string(nil), libDirs...)
+	for _, split := range runtimeOutputs {
+		if ld := splitLibDirs[split]; ld != "" {
+			finalizeLibDirs = append(finalizeLibDirs, ld)
+		}
 	}
-	if err := sandbox.FinalizePlatformArtifacts(filepath.Join(outRoot, "out"), node.Package, node.Version, finalizeLibDirs); err != nil {
-		return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
+	if len(runtimeOutputs) == 1 && runtimeOutputs[0] == "out" {
+		if err := sandbox.FinalizePlatformArtifacts(filepath.Join(outRoot, "out"), node.Package, node.Version, finalizeLibDirs); err != nil {
+			return nil, fmt.Errorf("finalizing platform artifacts: %w", err)
+		}
+	} else {
+		placeholderToReal := make(map[string]string, len(runtimeOutputs))
+		for _, split := range runtimeOutputs {
+			relocPkg := node.Package
+			if split != "out" {
+				relocPkg = node.Package + "-" + split
+			}
+			placeholderToReal[sandbox.SelfLibDirPlaceholder(relocPkg)] = splitLibDirs[split]
+		}
+		for _, split := range runtimeOutputs {
+			if err := sandbox.FinalizeSplitPlatformArtifacts(filepath.Join(outRoot, split), placeholderToReal, finalizeLibDirs); err != nil {
+				return nil, fmt.Errorf("finalizing platform artifacts (%s): %w", split, err)
+			}
+		}
 	}
 	if (node.TargetOS == "" || node.TargetOS == "linux") && node.Package != "glibc" && node.Package != "gcc" {
-		issues, auditErr := sandbox.AuditELFRPATH(filepath.Join(outRoot, "out"), usrStage, extraUsr)
-		if auditErr != nil {
-			b.warnf("warning: %s:%s: DT_RUNPATH audit failed: %v\n", node.Package, node.Version, auditErr)
+		auditUsrDirs := []string{usrStage, extraUsr}
+		for _, other := range runtimeOutputs {
+			auditUsrDirs = append(auditUsrDirs, filepath.Join(outRoot, other, "usr"))
 		}
-		for _, issue := range issues {
-			b.warnf("warning: %s:%s: %s needs %s (from %s), missing from DT_RUNPATH — may fail under multi-version coexistence\n",
-				node.Package, node.Version, issue.BinaryPath, issue.Needed, strings.Join(issue.ProviderDirs, ", "))
+		for _, split := range runtimeOutputs {
+			issues, auditErr := sandbox.AuditELFRPATH(filepath.Join(outRoot, split), auditUsrDirs...)
+			if auditErr != nil {
+				b.warnf("warning: %s:%s (%s): DT_RUNPATH audit failed: %v\n", node.Package, node.Version, split, auditErr)
+			}
+			for _, issue := range issues {
+				b.warnf("warning: %s:%s (%s): %s needs %s (from %s), missing from DT_RUNPATH — may fail under multi-version coexistence\n",
+					node.Package, node.Version, split, issue.BinaryPath, issue.Needed, strings.Join(issue.ProviderDirs, ", "))
+			}
 		}
 	}
 
@@ -779,8 +943,8 @@ func (b *Builder) buildBinaryNode(
 			Entries:    entries,
 			OutputHash: outHash,
 		}
-		if split == "out" && libDir != "" {
-			m.LibDir = libDir
+		if ld := splitLibDirs[split]; ld != "" {
+			m.LibDir = ld
 		}
 		if _, err := b.Store.WritePkgManifest(m); err != nil {
 			return nil, err
@@ -861,13 +1025,21 @@ func (b *Builder) runPostBuildTest(
 		}
 	}
 
-	visited := make(map[string]bool)
-	var stageRuntime func(depID string) error
-	stageRuntime = func(depID string) error {
-		if visited[depID] {
+	type testOutKey struct {
+		id    string
+		split string
+	}
+	visited := make(map[testOutKey]bool)
+	var stageRuntime func(depID, split string) error
+	stageRuntime = func(depID, split string) error {
+		if split == "" {
+			split = "out"
+		}
+		k := testOutKey{id: depID, split: split}
+		if visited[k] {
 			return nil
 		}
-		visited[depID] = true
+		visited[k] = true
 		depRes, ok := results[depID]
 		if !ok {
 			return fmt.Errorf("post-build test: missing runtime dependency %q", depID)
@@ -878,11 +1050,11 @@ func (b *Builder) runPostBuildTest(
 		if b.Opts.AllowHostUsr && b.Opts.HostProvidedPkgs[depRes.Package] {
 			return nil
 		}
-		outHash, has := depRes.Outputs["out"]
+		outHash, has := depRes.Outputs[split]
 		if has {
-			m, err := b.Store.ReadPkgManifestByHash(outHash, "out")
+			m, err := b.Store.ReadPkgManifestByHash(outHash, split)
 			if err != nil {
-				return fmt.Errorf("post-build test: reading out manifest for %s: %w", depID, err)
+				return fmt.Errorf("post-build test: reading %s manifest for %s: %w", split, depID, err)
 			}
 			depStageRoot := filepath.Join(stageDir, "test_dep_root")
 			_ = os.RemoveAll(depStageRoot)
@@ -890,7 +1062,7 @@ func (b *Builder) runPostBuildTest(
 				return err
 			}
 			if err := b.Store.MaterializeManifest(m, depStageRoot); err != nil {
-				return fmt.Errorf("post-build test: materializing %s:%s (out): %w", m.Package, m.Version, err)
+				return fmt.Errorf("post-build test: materializing %s:%s (%s): %w", m.Package, m.Version, split, err)
 			}
 			depUsr := filepath.Join(depStageRoot, "usr")
 			if info, err := os.Stat(depUsr); err == nil && info.IsDir() {
@@ -901,24 +1073,37 @@ func (b *Builder) runPostBuildTest(
 			_ = os.RemoveAll(depStageRoot)
 		}
 		if depNode, ok := g.Nodes[depID]; ok {
-			for _, rdep := range depNode.RuntimeDeps {
-				if err := stageRuntime(rdep); err != nil {
+			for _, rdep := range depNode.RuntimeOutputsFor(split) {
+				targetID := rdep.NodeID
+				if targetID == "" {
+					targetID = depID
+				}
+				targetSplit := rdep.Output
+				if targetSplit == "" {
+					targetSplit = "out"
+				}
+				if err := stageRuntime(targetID, targetSplit); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	for _, depID := range node.RuntimeDeps {
-		if err := stageRuntime(depID); err != nil {
+	for _, dep := range node.RuntimeOutputsFor("out") {
+		if dep.NodeID == "" {
+			continue // sibling output staged below
+		}
+		if err := stageRuntime(dep.NodeID, dep.Output); err != nil {
 			return err
 		}
 	}
 
-	builtUsr := filepath.Join(outRoot, "out", "usr")
-	if info, err := os.Stat(builtUsr); err == nil && info.IsDir() {
-		if err := mergeCopyDir(builtUsr, testUsr); err != nil {
-			return fmt.Errorf("post-build test: staging built output for %s:%s: %w", node.Package, node.Version, err)
+	for _, split := range node.RuntimeOutputNames() {
+		builtUsr := filepath.Join(outRoot, split, "usr")
+		if info, err := os.Stat(builtUsr); err == nil && info.IsDir() {
+			if err := mergeCopyDir(builtUsr, testUsr); err != nil {
+				return fmt.Errorf("post-build test: staging built output %s for %s:%s: %w", split, node.Package, node.Version, err)
+			}
 		}
 	}
 	if err := synthesizeBomtreeLibSymlinks(testUsr); err != nil {
@@ -1046,12 +1231,15 @@ func (b *Builder) signIfConfigured(r *store.Realisation) error {
 }
 
 // computeRequiredSplits computes, for each node in g, the minimal set of output splits
-// needed for the build: rootSplits (default ["out"]) for roots and their transitive
-// runtime_deps, plus ["out", "dev"] for any node reachable via BuildDeps (and their
-// transitive runtime_deps).
+// needed for the build: reached split(s) (plus any extra non-"out" rootSplits) for roots
+// and their transitive RuntimeOutputsFor(split), plus ["dev"] and reached split(s) for
+// any node reachable via BuildDeps (and their transitive RuntimeOutputsFor(split)).
 func computeRequiredSplits(g *eval.Graph, rootSplits []string) map[string][]string {
-	if len(rootSplits) == 0 {
-		rootSplits = []string{"out"}
+	var extraRootSplits []string
+	for _, s := range rootSplits {
+		if s != "" && s != "out" {
+			extraRootSplits = append(extraRootSplits, s)
+		}
 	}
 	sets := make(map[string]map[string]bool, len(g.Nodes))
 	addSplits := func(id string, splits ...string) {
@@ -1067,31 +1255,46 @@ func computeRequiredSplits(g *eval.Graph, rootSplits []string) map[string][]stri
 		}
 	}
 
-	var markRuntime func(id string, visited map[string]bool, splits ...string)
-	markRuntime = func(id string, visited map[string]bool, splits ...string) {
-		if visited[id] {
+	var markRuntime func(id, split string, visited map[string]bool, extra ...string)
+	markRuntime = func(id, split string, visited map[string]bool, extra ...string) {
+		if split == "" {
+			split = "out"
+		}
+		key := id + "\x00" + split
+		if visited[key] {
 			return
 		}
-		visited[id] = true
+		visited[key] = true
 		n, ok := g.Nodes[id]
 		if !ok {
 			return
 		}
-		addSplits(id, splits...)
-		for _, rdep := range n.RuntimeDeps {
-			markRuntime(rdep, visited, splits...)
+		addSplits(id, split)
+		addSplits(id, extra...)
+		for _, dep := range n.RuntimeOutputsFor(split) {
+			targetID := dep.NodeID
+			if targetID == "" {
+				targetID = id
+			}
+			targetSplit := dep.Output
+			if targetSplit == "" {
+				targetSplit = "out"
+			}
+			markRuntime(targetID, targetSplit, visited, extra...)
 		}
 	}
 
 	rootVisited := make(map[string]bool)
-	for _, r := range g.Roots {
-		markRuntime(r, rootVisited, rootSplits...)
+	for i, r := range g.Roots {
+		markRuntime(r, g.RootOutput(i), rootVisited, extraRootSplits...)
 	}
 
 	buildVisited := make(map[string]bool)
 	for _, n := range g.Nodes {
 		for _, bdep := range n.BuildDeps {
-			markRuntime(bdep, buildVisited, "out", "dev")
+			for _, s := range n.BuildDepSplits(bdep) {
+				markRuntime(bdep, s, buildVisited, "dev")
+			}
 		}
 	}
 
@@ -1121,6 +1324,7 @@ func (b *Builder) verifyRealisationOutputs(r *store.Realisation, splits []string
 		}
 	}
 	checked := 0
+	fallbackLibDir := ""
 	for split, outHash := range r.Outputs {
 		if wanted != nil && !wanted[split] {
 			continue
@@ -1135,10 +1339,15 @@ func (b *Builder) verifyRealisationOutputs(r *store.Realisation, splits []string
 		}
 		if split == "out" {
 			libDir = m.LibDir
+		} else if fallbackLibDir == "" && m.LibDir != "" {
+			fallbackLibDir = m.LibDir
 		}
 	}
 	if checked == 0 {
 		return "", false
+	}
+	if libDir == "" {
+		libDir = fallbackLibDir
 	}
 	return libDir, true
 }
@@ -1150,8 +1359,24 @@ func realisationMatchesEffectiveHash(r *store.Realisation, effHash string) bool 
 	return r.EffectiveInputHash == effHash
 }
 
+func filterOutputs(all map[string]string, splits []string) map[string]string {
+	out := make(map[string]string, len(splits)+1)
+	for _, s := range splits {
+		if s == "" {
+			s = "out"
+		}
+		if h, ok := all[s]; ok {
+			out[s] = h
+		}
+	}
+	if h, ok := all["dev"]; ok {
+		out["dev"] = h
+	}
+	return out
+}
+
 func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) (string, error) {
-	depOutputs := func(ids []string) ([]map[string]string, error) {
+	depOutputs := func(ids []string, selected map[string][]string) ([]map[string]string, error) {
 		if len(ids) == 0 {
 			return nil, nil
 		}
@@ -1161,19 +1386,33 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 			if !ok {
 				return nil, fmt.Errorf("missing resolved result for dependency %q", id)
 			}
+			if selected != nil {
+				if splits, has := selected[id]; has && len(splits) > 0 {
+					out[i] = filterOutputs(r.Outputs, splits)
+					continue
+				}
+			}
 			out[i] = r.Outputs
 		}
 		return out, nil
 	}
-	bDeps, err := depOutputs(node.BuildDeps)
+
+	hasSplitOverrides := len(node.BuildDepOutputs) > 0 || len(node.RuntimeDepOutputs) > 0 || len(node.OutputDeps) > 0
+
+	var bSel, rSel map[string][]string
+	if hasSplitOverrides {
+		bSel = node.BuildDepOutputs
+		rSel = node.RuntimeDepOutputs
+	}
+	bDeps, err := depOutputs(node.BuildDeps, bSel)
 	if err != nil {
 		return "", err
 	}
-	rDeps, err := depOutputs(node.RuntimeDeps)
+	rDeps, err := depOutputs(node.RuntimeDeps, rSel)
 	if err != nil {
 		return "", err
 	}
-	sDeps, err := depOutputs(node.SourceDeps)
+	sDeps, err := depOutputs(node.SourceDeps, nil)
 	if err != nil {
 		return "", err
 	}
@@ -1208,22 +1447,54 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 		}
 	}
 
+	type outputDepHash struct {
+		Output  string            `json:"output"`
+		Outputs map[string]string `json:"outputs,omitempty"`
+	}
+	var outDepsMap map[string][]outputDepHash
+	if len(node.OutputDeps) > 0 {
+		outDepsMap = make(map[string][]outputDepHash, len(node.OutputDeps))
+		for outName, deps := range node.OutputDeps {
+			items := make([]outputDepHash, len(deps))
+			for i, d := range deps {
+				split := d.Output
+				if split == "" {
+					split = "out"
+				}
+				if d.NodeID == "" {
+					items[i] = outputDepHash{Output: split}
+					continue
+				}
+				r, ok := results[d.NodeID]
+				if !ok {
+					return "", fmt.Errorf("missing resolved result for output_deps dependency %q", d.NodeID)
+				}
+				items[i] = outputDepHash{
+					Output:  split,
+					Outputs: filterOutputs(r.Outputs, []string{split}),
+				}
+			}
+			outDepsMap[outName] = items
+		}
+	}
+
 	payload := struct {
-		Package           string              `json:"package"`
-		Version           string              `json:"version"`
-		TargetOS          string              `json:"target_os"`
-		TargetArch        string              `json:"target_arch"`
-		Features          []string            `json:"features,omitempty"`
-		Outputs           []string            `json:"outputs,omitempty"`
-		SourceHash        string              `json:"source_hash"`
-		ExtraSourceHashes map[string]string   `json:"extra_source_hashes,omitempty"`
-		Patches           []patchHashInput    `json:"patches,omitempty"`
-		BuildDeps         []map[string]string `json:"build_deps,omitempty"`
-		RuntimeDeps       []map[string]string `json:"runtime_deps,omitempty"`
-		SourceDeps        []map[string]string `json:"source_deps,omitempty"`
-		BuildCmd          string              `json:"build_cmd,omitempty"`
-		TestCmd           string              `json:"test_cmd,omitempty"`
-		Env               map[string]string   `json:"env,omitempty"`
+		Package           string                     `json:"package"`
+		Version           string                     `json:"version"`
+		TargetOS          string                     `json:"target_os"`
+		TargetArch        string                     `json:"target_arch"`
+		Features          []string                   `json:"features,omitempty"`
+		Outputs           []string                   `json:"outputs,omitempty"`
+		SourceHash        string                     `json:"source_hash"`
+		ExtraSourceHashes map[string]string          `json:"extra_source_hashes,omitempty"`
+		Patches           []patchHashInput           `json:"patches,omitempty"`
+		BuildDeps         []map[string]string        `json:"build_deps,omitempty"`
+		RuntimeDeps       []map[string]string        `json:"runtime_deps,omitempty"`
+		OutputDeps        map[string][]outputDepHash `json:"output_deps,omitempty"`
+		SourceDeps        []map[string]string        `json:"source_deps,omitempty"`
+		BuildCmd          string                     `json:"build_cmd,omitempty"`
+		TestCmd           string                     `json:"test_cmd,omitempty"`
+		Env               map[string]string          `json:"env,omitempty"`
 	}{
 		Package:           node.Package,
 		Version:           node.Version,
@@ -1236,6 +1507,7 @@ func computeEffectiveInputHash(node *eval.Node, results map[string]*NodeResult) 
 		Patches:           patchHashes,
 		BuildDeps:         bDeps,
 		RuntimeDeps:       rDeps,
+		OutputDeps:        outDepsMap,
 		SourceDeps:        sDeps,
 		BuildCmd:          node.BuildCmd,
 		TestCmd:           node.TestCmd,
@@ -1256,13 +1528,7 @@ func topoSort(nodes map[string]*eval.Node) ([]string, error) {
 		inDegree[id] = 0
 	}
 	for id, n := range nodes {
-		seen := make(map[string]bool)
-		allDeps := append(append(append([]string(nil), n.BuildDeps...), n.RuntimeDeps...), n.SourceDeps...)
-		for _, dep := range allDeps {
-			if seen[dep] {
-				continue
-			}
-			seen[dep] = true
+		for _, dep := range n.AllDepNodeIDs() {
 			if _, ok := nodes[dep]; !ok {
 				return nil, fmt.Errorf("node %q references missing dependency %q", id, dep)
 			}

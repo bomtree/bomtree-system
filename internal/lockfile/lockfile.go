@@ -203,6 +203,22 @@ func Why(lf *Lockfile, pkgQuery string) []WhyEdge {
 	for _, node := range lf.Packages {
 		checkList(node, node.BuildDeps, "build")
 		checkList(node, node.RuntimeDeps, "runtime")
+		if len(node.OutputDeps) > 0 {
+			seenRuntime := make(map[string]bool, len(node.RuntimeDeps))
+			for _, id := range node.RuntimeDeps {
+				seenRuntime[id] = true
+			}
+			var extra []string
+			for _, deps := range node.OutputDeps {
+				for _, d := range deps {
+					if d.NodeID != "" && !seenRuntime[d.NodeID] {
+						seenRuntime[d.NodeID] = true
+						extra = append(extra, d.NodeID)
+					}
+				}
+			}
+			checkList(node, extra, "runtime")
+		}
 		checkList(node, node.SourceDeps, "source")
 	}
 

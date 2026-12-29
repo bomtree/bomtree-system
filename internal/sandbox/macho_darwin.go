@@ -134,6 +134,11 @@ func FinalizePlatformArtifacts(outDir, pkgName, version string, depLibDirs []str
 	return nil
 }
 
+// FinalizeSplitPlatformArtifacts finalizes Mach-O artifacts inside a single split directory.
+func FinalizeSplitPlatformArtifacts(splitDir string, _ map[string]string, depLibDirs []string) error {
+	return FinalizePlatformArtifacts(splitDir, "", "", depLibDirs)
+}
+
 func extractMachORPaths(mf *macho.File) map[string]bool {
 	out := make(map[string]bool)
 	for _, load := range mf.Loads {

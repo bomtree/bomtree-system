@@ -220,3 +220,133 @@ func TestParseLabelAndFilePath(t *testing.T) {
 		})
 	}
 }
+
+func TestParseOutputSelectors(t *testing.T) {
+	refCases := []struct {
+		input string
+		want  Ref
+	}{
+		{
+			input: "bomtree#systemd^libs",
+			want: Ref{
+				Repo:    "bomtree",
+				Package: "systemd",
+				Output:  "libs",
+			},
+		},
+		{
+			input: "bomtree@main#systemd:263[feat]^libs",
+			want: Ref{
+				Repo:     "bomtree",
+				Rev:      "main",
+				Package:  "systemd",
+				Version:  "263",
+				Features: []FeatureMod{{Name: "feat", Enabled: true}},
+				Output:   "libs",
+			},
+		},
+		{
+			input: "bomtree#foo^my-out_2",
+			want: Ref{
+				Repo:    "bomtree",
+				Package: "foo",
+				Output:  "my-out_2",
+			},
+		},
+	}
+	for _, tc := range refCases {
+		t.Run("ref:"+tc.input, func(t *testing.T) {
+			got, err := Parse(tc.input)
+			if err != nil {
+				t.Fatalf("Parse(%q) unexpected error: %v", tc.input, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("Parse(%q) = %+v, want %+v", tc.input, got, tc.want)
+			}
+			if rt := got.String(); rt != tc.input {
+				t.Fatalf("String() round-trip = %q, want %q", rt, tc.input)
+			}
+		})
+	}
+
+	labelCases := []struct {
+		input   string
+		wantPkg string
+		wantVer string
+		wantOut string
+		wantFt  []FeatureMod
+	}{
+		{
+			input:   "//pkgs/s/systemd^libs",
+			wantPkg: "systemd",
+			wantOut: "libs",
+		},
+		{
+			input:   "//pkgs/s/systemd:263[-feat]^libs",
+			wantPkg: "systemd",
+			wantVer: "263",
+			wantOut: "libs",
+			wantFt:  []FeatureMod{{Name: "feat", Enabled: false}},
+		},
+	}
+	for _, tc := range labelCases {
+		t.Run("label:"+tc.input, func(t *testing.T) {
+			got, err := ParseLabel(tc.input)
+			if err != nil {
+				t.Fatalf("ParseLabel(%q) unexpected error: %v", tc.input, err)
+			}
+			if got.Package != tc.wantPkg || got.Version != tc.wantVer || got.Output != tc.wantOut {
+				t.Fatalf("ParseLabel(%q) = %+v", tc.input, got)
+			}
+			if !reflect.DeepEqual(got.Features, tc.wantFt) {
+				t.Fatalf("ParseLabel(%q) features = %+v, want %+v", tc.input, got.Features, tc.wantFt)
+			}
+		})
+	}
+
+	badRefs := []string{
+		"bomtree#systemd^",
+		"bomtree#systemd^Libs",
+		"bomtree#systemd^a/b",
+		"bomtree#systemd^src",
+		"bomtree#systemd^libs^dev",
+		"bomtree#systemd[feat^libs]",
+		"bomtree#systemd^1abc",
+	}
+	for _, bad := range badRefs {
+		t.Run("badref:"+bad, func(t *testing.T) {
+			if _, err := Parse(bad); err == nil {
+				t.Fatalf("Parse(%q) expected error, got nil", bad)
+			}
+		})
+	}
+
+	badLabels := []string{
+		"//pkgs/s/systemd^",
+		"//pkgs/s/systemd^Libs",
+		"//pkgs/s/systemd^a/b",
+		"//pkgs/s/systemd^src",
+		"//pkgs/s/systemd^libs^dev",
+		"//pkgs/s/systemd[feat^libs]",
+	}
+	for _, bad := range badLabels {
+		t.Run("badlabel:"+bad, func(t *testing.T) {
+			if _, err := ParseLabel(bad); err == nil {
+				t.Fatalf("ParseLabel(%q) expected error, got nil", bad)
+			}
+		})
+	}
+
+	// Sibling output helper.
+	if name, ok, err := ParseSiblingOutput("^libs"); err != nil || !ok || name != "libs" {
+		t.Fatalf("ParseSiblingOutput(^libs) = (%q, %v, %v), want (libs, true, nil)", name, ok, err)
+	}
+	if name, ok, err := ParseSiblingOutput("//pkgs/s/systemd"); err != nil || ok || name != "" {
+		t.Fatalf("ParseSiblingOutput(label) = (%q, %v, %v), want (\"\", false, nil)", name, ok, err)
+	}
+	for _, bad := range []string{"^", "^src", "^Bad", "^a^b", "^a/b"} {
+		if _, ok, err := ParseSiblingOutput(bad); !ok || err == nil {
+			t.Fatalf("ParseSiblingOutput(%q) expected ok=true and error, got ok=%v err=%v", bad, ok, err)
+		}
+	}
+}
