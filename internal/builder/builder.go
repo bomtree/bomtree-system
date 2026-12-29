@@ -552,6 +552,7 @@ func (b *Builder) buildBinaryNode(
 
 	var stageDep func(depID, split string, collectLibDir, stageDev bool) error
 	visitedRuntime := make(map[string]bool)
+	visitedCollect := make(map[string]bool)
 	stageOneSplit := func(depRes *NodeResult, depID, split string, collectLibDir bool) error {
 		outHash, has := depRes.Outputs[split]
 		if !has {
@@ -619,21 +620,27 @@ func (b *Builder) buildBinaryNode(
 		}
 		// Recursively stage transitive runtime_deps so build tools and shared libraries
 		// can locate relocated /usr/lib/bomtree/<dep>-<hash> libraries without adding
-		// indirect libDirs to this package's own DT_RUNPATH.
+		// indirect libDirs to this package's own DT_RUNPATH. Sibling output splits
+		// (rdep.NodeID == "", e.g. systemd:out -> ^libs) belong to the same direct
+		// dependency, so propagate collectLibDir across them.
 		visitKey := depID + "\x00" + split
-		if !visitedRuntime[visitKey] {
+		if !visitedRuntime[visitKey] || (collectLibDir && !visitedCollect[visitKey]) {
 			visitedRuntime[visitKey] = true
+			if collectLibDir {
+				visitedCollect[visitKey] = true
+			}
 			if depNode, ok := g.Nodes[depID]; ok {
 				for _, rdep := range depNode.RuntimeOutputsFor(split) {
 					targetID := rdep.NodeID
-					if targetID == "" {
+					isSibling := targetID == ""
+					if isSibling {
 						targetID = depID
 					}
 					targetSplit := rdep.Output
 					if targetSplit == "" {
 						targetSplit = "out"
 					}
-					if err := stageDep(targetID, targetSplit, false, true); err != nil {
+					if err := stageDep(targetID, targetSplit, collectLibDir && isSibling, true); err != nil {
 						return err
 					}
 				}

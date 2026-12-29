@@ -1107,3 +1107,146 @@ gcc -Wl,--build-id=none main.c -o "$OUT/out/usr/bin/consumer" -lhello
 		t.Fatalf("expected consumer early_cutoff when only libpkg:out changed, got %s", consRes2.Status)
 	}
 }
+
+func TestSiblingSplitRuntimeDepPropagatesLibDir(t *testing.T) {
+	if _, err := exec.LookPath("gcc"); err != nil {
+		t.Skip("gcc not available")
+	}
+
+	ctx := context.Background()
+	provTar, provHash := makeTarGz(t, map[string]string{
+		"prov_nss.c":    "int prov_nss_val(void) { return 7; }\n",
+		"prov_client.h": "int prov_client_val(void);\n",
+		"prov_client.c": "#include \"prov_client.h\"\nint prov_client_val(void) { return 99; }\n",
+	})
+	consTar, consHash := makeTarGz(t, map[string]string{
+		"cons.h": "int cons_val(void);\n",
+		"cons.c": "#include \"cons.h\"\n#include \"prov_client.h\"\nint cons_val(void) { return prov_client_val(); }\n",
+		"tool.c": "#include <stdio.h>\n#include \"cons.h\"\nint main(void) { printf(\"cons=%d\\n\", cons_val()); return 0; }\n",
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/prov.tar.gz":
+			_, _ = w.Write(provTar)
+		case "/cons.tar.gz":
+			_, _ = w.Write(consTar)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	files := map[string]string{
+		"REPO.bt": "name = \"test\"\n",
+		"pkgs/p/prov/BUILD.bt": `package(
+    name = "prov",
+    version = "1.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/prov.tar.gz", hash = "` + provHash + `"),
+    outputs = ["out", "libs", "dev"],
+    output_deps = {
+        "libs": [],
+        "out": ["^libs"],
+    },
+    build_cmd = """
+mkdir -p "$OUT/out/usr/lib" "$OUT/libs/usr/lib" "$OUT/libs/usr/include"
+gcc -shared -fPIC -Wl,-soname,libprov_nss.so.1 -Wl,--build-id=none prov_nss.c -o "$OUT/out/usr/lib/libprov_nss.so.1"
+gcc -shared -fPIC -Wl,-soname,libprov_client.so.1 -Wl,--build-id=none prov_client.c -o "$OUT/libs/usr/lib/libprov_client.so.1"
+ln -sf libprov_client.so.1 "$OUT/libs/usr/lib/libprov_client.so"
+cp prov_client.h "$OUT/libs/usr/include/prov_client.h"
+""",
+)
+`,
+		"pkgs/c/cons/BUILD.bt": `package(
+    name = "cons",
+    version = "1.0",
+    license = "MIT",
+    src = source_spec(handler = "https_tarball", url = "` + srv.URL + `/cons.tar.gz", hash = "` + consHash + `"),
+    build_deps = ["//pkgs/p/prov"],
+    runtime_deps = ["//pkgs/p/prov"],
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/lib" "$OUT/out/usr/bin"
+gcc -shared -fPIC -Wl,-soname,libcons.so.1 -Wl,--build-id=none cons.c -o "$OUT/out/usr/lib/libcons.so.1" -lprov_client
+ln -sf libcons.so.1 "$OUT/out/usr/lib/libcons.so"
+# Link executable against libcons.so without manual -rpath-link, reproducing dbus linking against libdbus-1.so -> libsystemd.so.0.
+gcc -I. -L"$OUT/out/usr/lib" -Wl,--build-id=none tool.c -o "$OUT/out/usr/bin/cons-tool" -lcons
+""",
+    test_cmd = "cons-tool | grep -qx cons=99",
+)
+`,
+	}
+
+	repoURL := commitFiles(t, files, "v1")
+	st := store.New(t.TempDir())
+	host, _ := eval.ParseArch("x86_64")
+	mgr := repo.NewManager(st.Root, map[string]string{"r": repoURL})
+	g, err := eval.NewEvaluator(mgr, host, host, nil, nil).EvalRefs(ctx, []string{"r@v1#cons"})
+	if err != nil {
+		t.Fatalf("eval cons: %v", err)
+	}
+
+	b := New(st, Options{AllowHostUsr: true})
+	res, err := b.BuildGraph(ctx, g)
+	if err != nil {
+		t.Fatalf("BuildGraph(cons): %v", err)
+	}
+	consNode := g.Nodes[g.Roots[0]]
+	provID := consNode.RuntimeDeps[0]
+	provRes := res.Nodes[provID]
+	consRes := res.Nodes[g.Roots[0]]
+	if provRes.Status != StatusBuilt || consRes.Status != StatusBuilt {
+		t.Fatalf("expected built, got prov=%s cons=%s", provRes.Status, consRes.Status)
+	}
+
+	libsManifest, err := st.ReadPkgManifestByHash(provRes.Outputs["libs"], "libs")
+	if err != nil {
+		t.Fatalf("ReadPkgManifestByHash(prov:libs): %v", err)
+	}
+	if !strings.HasPrefix(libsManifest.LibDir, "/usr/lib/bomtree/prov-libs-") {
+		t.Fatalf("unexpected prov:libs LibDir %q", libsManifest.LibDir)
+	}
+	verifyRunpath(t, st, consRes.Outputs["out"], "usr/bin/cons-tool", libsManifest.LibDir)
+
+	rc, err := CollectRuntimeClosure(g, res, st, RuntimeClosureOptions{})
+	if err != nil {
+		t.Fatalf("CollectRuntimeClosure(cons): %v", err)
+	}
+	if len(rc.Manifests) != 3 {
+		t.Fatalf("expected 3 manifests (prov:out, prov:libs, cons:out), got %d", len(rc.Manifests))
+	}
+	seen := make(map[string]bool, len(rc.Manifests))
+	for _, m := range rc.Manifests {
+		seen[m.Package+":"+m.Output] = true
+	}
+	for _, want := range []string{"prov:out", "prov:libs", "cons:out"} {
+		if !seen[want] {
+			t.Fatalf("missing %s in runtime closure: %v", want, seen)
+		}
+	}
+
+	// Verify AuditELFRPATH reports zero issues on cons:out when prov:out and prov:libs are staged.
+	auditRoot := t.TempDir()
+	for _, m := range rc.Manifests {
+		if err := st.MaterializeManifest(m, auditRoot); err != nil {
+			t.Fatalf("MaterializeManifest(%s:%s): %v", m.Package, m.Output, err)
+		}
+	}
+	consOutDir := t.TempDir()
+	consManifest, err := st.ReadPkgManifestByHash(consRes.Outputs["out"], "out")
+	if err != nil {
+		t.Fatalf("ReadPkgManifestByHash(cons:out): %v", err)
+	}
+	if err := st.MaterializeManifest(consManifest, consOutDir); err != nil {
+		t.Fatalf("MaterializeManifest(cons:out): %v", err)
+	}
+	issues, err := sandbox.AuditELFRPATH(consOutDir, filepath.Join(auditRoot, "usr"))
+	if err != nil {
+		t.Fatalf("AuditELFRPATH: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("expected zero RPATH audit issues on cons:out, got %+v", issues)
+	}
+}
+
