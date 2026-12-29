@@ -1,7 +1,12 @@
 package importer
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +17,7 @@ import (
 
 	"github.com/bomtree/bomtree-system/internal/eval"
 	"github.com/bomtree/bomtree-system/internal/repo"
+	"github.com/bomtree/bomtree-system/internal/store"
 )
 
 func seedHelperRepo(t *testing.T) string {
@@ -244,7 +250,7 @@ def https_tarball(url, hash, strip_prefix = ""):
             **ver_extra
         )
 `)
-	write("lib/rust.bt", `def crate_versions(name, license, versions, homepage = "", maintainer = "", description = "", patches = None):
+	write("lib/rust.bt", `def crate_versions(name, license, versions, homepage = "", maintainer = "", description = "", patches = None, ignored_cves = None):
     crate = name.removeprefix("cargo/")
     extra = {}
     if homepage:
@@ -253,6 +259,8 @@ def https_tarball(url, hash, strip_prefix = ""):
         extra["maintainer"] = maintainer
     if description:
         extra["description"] = description
+    if ignored_cves != None:
+        extra["ignored_cves"] = ignored_cves
     for ver, src in versions.items():
         ver_extra = dict(extra)
         if patches != None and ver in patches:
@@ -416,3 +424,163 @@ checksum = "2222222222222222222222222222222222222222222222222222222222222222"
 	}
 }
 
+func TestImportCargoLockPreservesIgnoredCVEs(t *testing.T) {
+	ctx := context.Background()
+	repoDir := seedPatchAwareHelperRepo(t)
+
+	nixStar := filepath.Join(repoDir, "sources", "cargo", "n", "ni", "nix.bt")
+	if err := os.MkdirAll(filepath.Dir(nixStar), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initialNix := `load("//lib/fetch.bt", "https_tarball")
+load("//lib/rust.bt", "crate_versions")
+
+crate_versions(
+    name = "cargo/nix",
+    license = "MIT",
+    versions = {
+        "0.30.1": https_tarball(
+            url = "https://static.crates.io/crates/nix/nix-0.30.1.crate",
+            hash = "sha256:74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6",
+            strip_prefix = "nix-0.30.1",
+        ),
+    },
+    ignored_cves = {
+        "CVE-2026-110449": "Not Rust *nix bindings crate nix; affects NixOS Nix/Lix package manager",
+        "CVE-2025-52991": "Not Rust *nix bindings crate nix; affects NixOS Nix/Lix/Guix package managers",
+    },
+)
+`
+	if err := os.WriteFile(nixStar, []byte(initialNix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cargoLock := filepath.Join(t.TempDir(), "Cargo.lock")
+	if err := os.WriteFile(cargoLock, []byte(`
+version = 3
+
+[[package]]
+name = "nix"
+version = "0.27.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eb04e9c688eff1c89d72b407f168cf79bb9e867a9d3323ed6c01519eb9cc053"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := ImportCargoLock(ctx, cargoLock, CargoLockOptions{RepoDir: repoDir})
+	if err != nil {
+		t.Fatalf("ImportCargoLock: %v", err)
+	}
+	if rep.VersionsAdded != 1 || rep.Preserved != 1 {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+
+	merged, err := os.ReadFile(nixStar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(merged)
+	for _, want := range []string{
+		`"0.27.1": https_tarball(`,
+		`"0.30.1": https_tarball(`,
+		`"CVE-2025-52991": "Not Rust *nix bindings crate nix; affects NixOS Nix/Lix/Guix package managers"`,
+		`"CVE-2026-110449": "Not Rust *nix bindings crate nix; affects NixOS Nix/Lix package manager"`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected %s to be preserved in:\n%s", want, text)
+		}
+	}
+
+	g := commitAndEval(t, repoDir, []string{
+		"r@v1#cargo/nix:0.27.1",
+		"r@v1#cargo/nix:0.30.1",
+	})
+	if len(g.Roots) != 2 {
+		t.Fatalf("expected 2 evaluated roots, got %d", len(g.Roots))
+	}
+}
+
+func TestImportCargoLockVerifyStripsPrefix(t *testing.T) {
+	ctx := context.Background()
+	repoDir := seedPatchAwareHelperRepo(t)
+
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	files := map[string]string{
+		"demo-1.0.0/Cargo.toml": "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+		"demo-1.0.0/src/lib.rs": "pub fn ok() -> bool { true }\n",
+	}
+	for name, body := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o644,
+			Size: int64(len(body)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	crateBytes := buf.Bytes()
+	sum := sha256.Sum256(crateBytes)
+	hashHex := hex.EncodeToString(sum[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/demo/demo-1.0.0.crate" {
+			_, _ = w.Write(crateBytes)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	cargoLock := filepath.Join(t.TempDir(), "Cargo.lock")
+	if err := os.WriteFile(cargoLock, []byte(`
+version = 3
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "`+hashHex+`"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st := store.New(t.TempDir())
+	if _, err := ImportCargoLock(ctx, cargoLock, CargoLockOptions{
+		RepoDir:       repoDir,
+		CratesBaseURL: srv.URL,
+		Verify:        true,
+		Store:         st,
+	}); err != nil {
+		t.Fatalf("ImportCargoLock with Verify: %v", err)
+	}
+
+	sm, err := st.FindSrcManifest("sha256:"+hashHex, "cargo/demo", "1.0.0")
+	if err != nil {
+		t.Fatalf("FindSrcManifest: %v", err)
+	}
+	got := make(map[string]bool, len(sm.Entries))
+	for _, e := range sm.Entries {
+		got[e.Path] = true
+		if strings.HasPrefix(e.Path, "demo-1.0.0/") {
+			t.Fatalf("expected stripped manifest path, got %q", e.Path)
+		}
+	}
+	for _, want := range []string{"Cargo.toml", "src/lib.rs"} {
+		if !got[want] {
+			t.Fatalf("expected manifest entry %q, got %v", want, got)
+		}
+	}
+}
