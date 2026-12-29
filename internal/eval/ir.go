@@ -55,7 +55,7 @@ type DepRef struct {
 // Node is the canonical Build IR representation of a resolved package target.
 type Node struct {
 	ID                string                `json:"id"`
-	Kind              string                `json:"kind"` // "source" or "binary"
+	Kind              string                `json:"kind"` // "source", "binary", or "meta"
 	RepoURL           string                `json:"repo_url"`
 	CommitSHA         string                `json:"commit_sha"`
 	Package           string                `json:"package"`
@@ -111,7 +111,7 @@ func (n *Node) HasOutput(name string) bool {
 		return false
 	}
 	if len(n.Outputs) == 0 {
-		return n.Kind == "binary" && name == "out"
+		return (n.Kind == "binary" || n.Kind == "meta") && name == "out"
 	}
 	for _, o := range n.Outputs {
 		if o == name {
@@ -128,7 +128,7 @@ func (n *Node) RuntimeOutputNames() []string {
 		return nil
 	}
 	if len(n.Outputs) == 0 {
-		if n.Kind == "binary" {
+		if n.Kind == "binary" || n.Kind == "meta" {
 			return []string{"out"}
 		}
 		return nil

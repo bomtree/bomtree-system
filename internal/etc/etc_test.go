@@ -287,3 +287,64 @@ func TestAdjacentLineThreeWayMerge(t *testing.T) {
 	}
 }
 
+func TestRemoveTrackedPathsAndConvergedHash(t *testing.T) {
+	root := t.TempDir()
+	etcDir := filepath.Join(root, "etc")
+	varLib := filepath.Join(root, "var-lib")
+
+	// Gen 1: install two tracked symlinks.
+	rep1, err := Sync(SyncOptions{
+		EtcDir:    etcDir,
+		VarLibDir: varLib,
+		GenID:     "1",
+		FactoryFiles: []FactoryFile{
+			{RelPath: "systemd/system/display-manager.service", Mode: 0o777, SymlinkTarget: "/usr/lib/systemd/system/greetd.service"},
+			{RelPath: "systemd/system/other.service", Mode: 0o777, SymlinkTarget: "/usr/lib/systemd/system/other.service"},
+		},
+	})
+	if err != nil || rep1.Installed != 2 {
+		t.Fatalf("gen1 sync: rep=%+v err=%v", rep1, err)
+	}
+
+	// Admin modifies other.service locally, leaves display-manager.service unmodified.
+	otherPath := filepath.Join(etcDir, "systemd/system/other.service")
+	_ = os.Remove(otherPath)
+	if err := os.Symlink("/usr/lib/systemd/system/admin-other.service", otherPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-create an untracked symlink that already matches a new factory entry -> converges cleanly.
+	convPath := filepath.Join(etcDir, "systemd/system/converged.target")
+	if err := os.Symlink("/usr/lib/systemd/system/multi-user.target", convPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Gen 2: remove both tracked symlinks + untracked path; add converged.target.
+	rep2, err := Sync(SyncOptions{
+		EtcDir:    etcDir,
+		VarLibDir: varLib,
+		GenID:     "2",
+		FactoryFiles: []FactoryFile{
+			{RelPath: "systemd/system/converged.target", Mode: 0o777, SymlinkTarget: "/usr/lib/systemd/system/multi-user.target"},
+		},
+		RemoveTrackedPaths: []string{
+			"systemd/system/display-manager.service",
+			"systemd/system/other.service",
+			"systemd/system/never-tracked.service",
+		},
+	})
+	if err != nil {
+		t.Fatalf("gen2 sync: %v", err)
+	}
+	if rep2.Removed != 1 || rep2.Conflicts != 0 || rep2.Unchanged != 1 {
+		t.Fatalf("unexpected gen2 report: %+v", rep2)
+	}
+	if _, err := os.Lstat(filepath.Join(etcDir, "systemd/system/display-manager.service")); !os.IsNotExist(err) {
+		t.Fatalf("expected unmodified display-manager.service removed, err=%v", err)
+	}
+	if tgt, err := os.Readlink(otherPath); err != nil || tgt != "/usr/lib/systemd/system/admin-other.service" {
+		t.Fatalf("expected admin-modified other.service preserved, tgt=%q err=%v", tgt, err)
+	}
+}
+
+

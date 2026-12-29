@@ -101,6 +101,8 @@ func main() {
 		err = cmdBumpDep(ctx, args)
 	case "apply":
 		err = cmdApply(ctx, args)
+	case "desktop":
+		err = cmdDesktop(ctx, args)
 	case "install":
 		err = cmdInstall(ctx, args)
 	case "remove":
@@ -166,6 +168,7 @@ Commands:
   remove [flags] <pkg>...          Remove package(s) from system.bt, lock & apply
   upgrade [flags]                  Check for bomtree/bomtreed updates, lock & apply system.bt
   apply [flags]                    Evaluate system.bt, build closure & activate new generation
+  desktop <subcmd> [flags]         Manage desktop env (status|list|set|add|remove|enable|disable)
   soft-reboot [flags]              Prepare /run/nextroot and run systemctl soft-reboot
   rollback [flags] [<gen-id>]      Switch active generation & systemd-boot default back
   generations [flags]              List OS generations in /bomtree/generations
@@ -257,8 +260,10 @@ func cmdLock(ctx context.Context, args []string) error {
 	for _, name := range ws.SortedShellNames() {
 		allRefs = append(allRefs, ws.Shells[name].Packages...)
 	}
+	var sysPkgRefs []string
 	if ws.System != nil {
-		allRefs = append(allRefs, ws.System.Packages...)
+		sysPkgRefs = ws.System.ResolvedPackages()
+		allRefs = append(allRefs, sysPkgRefs...)
 	}
 
 	ev := eval.NewEvaluator(mgr, host, target, ws.Overrides, pins)
@@ -285,7 +290,7 @@ func cmdLock(ctx context.Context, args []string) error {
 	}
 	var systemRoots []string
 	if ws.System != nil {
-		n := len(ws.System.Packages)
+		n := len(sysPkgRefs)
 		systemRoots = append([]string(nil), g.Roots[cursor:cursor+n]...)
 	}
 
@@ -509,6 +514,10 @@ func cmdFetch(ctx context.Context, args []string) error {
 
 	for _, id := range ids {
 		n := g.Nodes[id]
+		if n.Kind == "meta" && n.Source.Handler == "" {
+			fmt.Printf("skipped %s:%s (meta, no source)\n", n.Package, n.Version)
+			continue
+		}
 		m, err := fetch.FetchSource(ctx, st, n.Package, n.Version, n.License, n.PURL, n.Source)
 		if err != nil {
 			return err
@@ -732,7 +741,7 @@ func buildClosureHelper(
 					}
 				}
 			} else if ws.System != nil {
-				refs = append(refs, ws.System.Packages...)
+				refs = append(refs, ws.System.ResolvedPackages()...)
 				for k, v := range ws.System.Env {
 					env[k] = v
 				}
@@ -1272,10 +1281,11 @@ func cmdSBOM(ctx context.Context, args []string) error {
 			if evalErr != nil {
 				return evalErr
 			}
-			if ws.System == nil || len(ws.System.Packages) == 0 {
+			sysPkgs := ws.System.ResolvedPackages()
+			if len(sysPkgs) == 0 {
 				return fmt.Errorf("workspace %s defines no system packages", effectiveWS)
 			}
-			g, err = evalGraphHelper(ctx, *storeDir, *targetArch, effectiveWS, ws.System.Packages)
+			g, err = evalGraphHelper(ctx, *storeDir, *targetArch, effectiveWS, sysPkgs)
 			if err != nil {
 				return err
 			}

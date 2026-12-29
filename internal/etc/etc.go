@@ -61,6 +61,7 @@ const (
 	StatusUpdated           SyncStatus = "updated"
 	StatusUnchanged         SyncStatus = "unchanged"
 	StatusConflictPreserved SyncStatus = "conflict_preserved"
+	StatusRemoved           SyncStatus = "removed"
 )
 
 // SyncEntry reports the result for a single /etc path.
@@ -76,16 +77,18 @@ type SyncReport struct {
 	Updated     int         `json:"updated"`
 	Unchanged   int         `json:"unchanged"`
 	Conflicts   int         `json:"conflicts"`
+	Removed     int         `json:"removed,omitempty"`
 	Entries     []SyncEntry `json:"entries,omitempty"`
 }
 
 // SyncOptions configures syncing factory defaults into etcDir.
 type SyncOptions struct {
-	EtcDir       string
-	VarLibDir    string
-	GenID        string
-	SkipSnapshot bool
-	FactoryFiles []FactoryFile
+	EtcDir             string
+	VarLibDir          string
+	GenID              string
+	SkipSnapshot       bool
+	FactoryFiles       []FactoryFile
+	RemoveTrackedPaths []string
 }
 
 // SnapshotInfo describes a stored per-generation /etc snapshot.
@@ -378,7 +381,7 @@ func Sync(opts SyncOptions) (*SyncReport, error) {
 			continue
 		}
 
-		if (tracked && etcHash == rec.FactorySHA256) || (!tracked && etcHash == newHash) {
+		if etcHash == newHash || (tracked && etcHash == rec.FactorySHA256) {
 			if etcHash != newHash {
 				if err := installFactoryFile(dst, ff); err != nil {
 					return nil, err
@@ -417,6 +420,53 @@ func Sync(opts SyncOptions) (*SyncReport, error) {
 		rep.Entries = append(rep.Entries, SyncEntry{RelPath: rel, Status: StatusConflictPreserved})
 	}
 
+	if len(opts.RemoveTrackedPaths) > 0 {
+		present := make(map[string]bool, len(sorted))
+		for _, ff := range sorted {
+			present[ff.RelPath] = true
+		}
+		toRemove := make([]string, 0, len(opts.RemoveTrackedPaths))
+		seenRemove := make(map[string]bool, len(opts.RemoveTrackedPaths))
+		for _, rawRel := range opts.RemoveTrackedPaths {
+			rel, err := validateRelPath(rawRel)
+			if err != nil {
+				return nil, err
+			}
+			if present[rel] || seenRemove[rel] {
+				continue
+			}
+			seenRemove[rel] = true
+			toRemove = append(toRemove, rel)
+		}
+		sort.Strings(toRemove)
+		for _, rel := range toRemove {
+			rec, tracked := db.Files[rel]
+			if !tracked {
+				continue
+			}
+			dst := filepath.Join(opts.EtcDir, filepath.FromSlash(rel))
+			etcHash, _, _, exists, err := hashLocalPath(dst)
+			if err != nil {
+				return nil, fmt.Errorf("inspecting %s: %w", dst, err)
+			}
+			if !exists {
+				delete(db.Files, rel)
+				continue
+			}
+			if etcHash == rec.FactorySHA256 {
+				if err := os.Remove(dst); err != nil {
+					return nil, fmt.Errorf("removing %s: %w", dst, err)
+				}
+				delete(db.Files, rel)
+				rep.Removed++
+				rep.Entries = append(rep.Entries, SyncEntry{RelPath: rel, Status: StatusRemoved})
+			} else {
+				// Admin modified the managed path; leave it untouched and release ownership.
+				delete(db.Files, rel)
+			}
+		}
+	}
+
 	if err := SaveState(dbPath, db); err != nil {
 		return nil, err
 	}
@@ -425,15 +475,50 @@ func Sync(opts SyncOptions) (*SyncReport, error) {
 
 // SyncFromTree extracts usr/share/factory/etc/* from tree and syncs it into etcDir.
 func SyncFromTree(st *store.Store, tree *composefs.MergedTree, etcDir, varLibDir, genID string) (*SyncReport, error) {
+	return SyncFromTreeWithExtras(st, tree, etcDir, varLibDir, genID, nil, nil)
+}
+
+// SyncFromTreeWithExtras extracts usr/share/factory/etc/* from tree, merges extraFiles
+// (overriding any matching RelPath), and syncs the result into etcDir while optionally
+// removing unmodified tracked paths in removeTracked.
+func SyncFromTreeWithExtras(
+	st *store.Store,
+	tree *composefs.MergedTree,
+	etcDir, varLibDir, genID string,
+	extraFiles []FactoryFile,
+	removeTracked []string,
+) (*SyncReport, error) {
 	files, err := CollectFactoryFromTree(st, tree)
 	if err != nil {
 		return nil, err
 	}
+	if len(extraFiles) > 0 {
+		byPath := make(map[string]FactoryFile, len(files)+len(extraFiles))
+		for _, ff := range files {
+			byPath[ff.RelPath] = ff
+		}
+		for _, ff := range extraFiles {
+			rel, err := validateRelPath(ff.RelPath)
+			if err != nil {
+				return nil, err
+			}
+			ff.RelPath = rel
+			byPath[rel] = ff
+		}
+		files = make([]FactoryFile, 0, len(byPath))
+		for _, ff := range byPath {
+			files = append(files, ff)
+		}
+		sort.Slice(files, func(i, j int) bool {
+			return files[i].RelPath < files[j].RelPath
+		})
+	}
 	return Sync(SyncOptions{
-		EtcDir:       etcDir,
-		VarLibDir:    varLibDir,
-		GenID:        genID,
-		FactoryFiles: files,
+		EtcDir:             etcDir,
+		VarLibDir:          varLibDir,
+		GenID:              genID,
+		FactoryFiles:       files,
+		RemoveTrackedPaths: removeTracked,
 	})
 }
 
