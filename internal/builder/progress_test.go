@@ -4,6 +4,7 @@ package builder
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -74,8 +75,34 @@ func TestBuildGraphEmitsProgressEvents(t *testing.T) {
 			events = append(events, ev)
 		},
 	})
-	if _, err := b.BuildGraph(ctx, g); err != nil {
+	res, err := b.BuildGraph(ctx, g)
+	if err != nil {
 		t.Fatalf("BuildGraph: %v", err)
+	}
+	if res.Nodes["lib-1"].DurationMs < 1 {
+		t.Fatalf("expected lib-1 DurationMs >= 1, got %d", res.Nodes["lib-1"].DurationMs)
+	}
+	if res.Nodes["app-1"].DurationMs < 1 {
+		t.Fatalf("expected app-1 DurationMs >= 1, got %d", res.Nodes["app-1"].DurationMs)
+	}
+	rawJSON, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal(BuildResult): %v", err)
+	}
+	var decoded struct {
+		Nodes map[string]map[string]any `json:"nodes"`
+	}
+	if err := json.Unmarshal(rawJSON, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal(BuildResult): %v", err)
+	}
+	for _, id := range []string{"lib-1", "app-1"} {
+		v, ok := decoded.Nodes[id]["duration_ms"]
+		if !ok {
+			t.Fatalf("expected duration_ms in JSON for %s, got %v", id, decoded.Nodes[id])
+		}
+		if num, ok := v.(float64); !ok || num < 1 {
+			t.Fatalf("expected positive numeric duration_ms for %s, got %#v", id, v)
+		}
 	}
 
 	// BinaryTotal counts only binary nodes (liba, app), not source node data/hello.

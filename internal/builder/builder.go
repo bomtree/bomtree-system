@@ -93,6 +93,7 @@ type NodeResult struct {
 	InputHash          string            `json:"input_hash"`
 	EffectiveInputHash string            `json:"effective_input_hash,omitempty"`
 	Status             BuildStatus       `json:"status"`
+	DurationMs         int64             `json:"duration_ms,omitempty"`
 	LibDir             string            `json:"lib_dir,omitempty"`
 	Outputs            map[string]string `json:"outputs"`
 }
@@ -209,8 +210,14 @@ func (b *Builder) BuildGraph(ctx context.Context, g *eval.Graph) (*BuildResult, 
 		if err != nil {
 			return nil, fmt.Errorf("building %s:%s: %w", node.Package, node.Version, err)
 		}
+		dur := time.Since(nodeStart)
+		durMs := dur.Milliseconds()
+		if nr.Status == StatusBuilt && durMs == 0 {
+			durMs = 1
+		}
+		nr.DurationMs = durMs
 		res.Nodes[id] = nr
-		emit(PhaseDone, nr.Status, time.Since(nodeStart))
+		emit(PhaseDone, nr.Status, dur)
 	}
 	return res, nil
 }
