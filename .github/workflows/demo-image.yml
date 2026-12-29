@@ -35,10 +35,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout bomtree-system
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
@@ -96,7 +96,7 @@ jobs:
             dist/demo/bomtree-os-*.qcow2
 
       - name: Upload GitHub Actions artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bomtree-demo-aarch64
           path: dist/demo/*
