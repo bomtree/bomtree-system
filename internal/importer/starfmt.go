@@ -20,13 +20,23 @@ type VersionSpec struct {
 	StripPrefix string
 }
 
+// PatchDecl represents a single patch entry declared on a source version.
+type PatchDecl struct {
+	Name  string
+	Fixes []string
+}
+
 // SourceFile represents the canonical AST-parsed content of a multi-version source .bt file.
 type SourceFile struct {
 	HelperModule string // e.g. "//lib/go.bt" or "//lib/rust.bt"
 	HelperFunc   string // e.g. "go_module_versions" or "crate_versions"
 	Name         string
 	License      string
+	Homepage     string
+	Maintainer   string
+	Description  string
 	Versions     map[string]VersionSpec
+	Patches      map[string][]PatchDecl
 }
 
 var starOpts = &syntax.FileOptions{
@@ -37,14 +47,18 @@ var starOpts = &syntax.FileOptions{
 }
 
 // MergeAndWriteSourceFile parses any existing .bt file at dst using go.starlark.net/syntax
-// so manually curated licenses and existing versions are preserved, merges incoming versions,
-// validates the formatted Starlark output parses cleanly, and writes it atomically.
+// so manually curated licenses, metadata, patches, and existing versions are preserved,
+// merges incoming versions, validates the formatted Starlark output parses cleanly,
+// and writes it atomically.
 func MergeAndWriteSourceFile(dst string, incoming SourceFile) (added, preserved int, err error) {
 	merged := SourceFile{
 		HelperModule: incoming.HelperModule,
 		HelperFunc:   incoming.HelperFunc,
 		Name:         incoming.Name,
 		License:      incoming.License,
+		Homepage:     incoming.Homepage,
+		Maintainer:   incoming.Maintainer,
+		Description:  incoming.Description,
 		Versions:     make(map[string]VersionSpec),
 	}
 
@@ -56,9 +70,28 @@ func MergeAndWriteSourceFile(dst string, incoming SourceFile) (added, preserved 
 		if existing.License != "" {
 			merged.License = existing.License
 		}
+		if existing.Homepage != "" {
+			merged.Homepage = existing.Homepage
+		}
+		if existing.Maintainer != "" {
+			merged.Maintainer = existing.Maintainer
+		}
+		if existing.Description != "" {
+			merged.Description = existing.Description
+		}
 		for v, spec := range existing.Versions {
 			merged.Versions[v] = spec
 			preserved++
+		}
+		if len(existing.Patches) > 0 {
+			merged.Patches = make(map[string][]PatchDecl, len(existing.Patches))
+			for v, decls := range existing.Patches {
+				cp := make([]PatchDecl, len(decls))
+				for i, d := range decls {
+					cp[i] = PatchDecl{Name: d.Name, Fixes: append([]string(nil), d.Fixes...)}
+				}
+				merged.Patches[v] = cp
+			}
 		}
 	}
 
@@ -67,6 +100,18 @@ func MergeAndWriteSourceFile(dst string, incoming SourceFile) (added, preserved 
 			added++
 		}
 		merged.Versions[v] = spec
+	}
+	if len(incoming.Patches) > 0 {
+		if merged.Patches == nil {
+			merged.Patches = make(map[string][]PatchDecl, len(incoming.Patches))
+		}
+		for v, decls := range incoming.Patches {
+			cp := make([]PatchDecl, len(decls))
+			for i, d := range decls {
+				cp[i] = PatchDecl{Name: d.Name, Fixes: append([]string(nil), d.Fixes...)}
+			}
+			merged.Patches[v] = cp
+		}
 	}
 	if merged.License == "" {
 		merged.License = "NOASSERTION"
@@ -146,6 +191,18 @@ func parseSourceFileAST(filename string, src []byte, helperFunc string) (*Source
 				if s, ok := literalString(kw.Y); ok {
 					out.License = s
 				}
+			case "homepage":
+				if s, ok := literalString(kw.Y); ok {
+					out.Homepage = s
+				}
+			case "maintainer":
+				if s, ok := literalString(kw.Y); ok {
+					out.Maintainer = s
+				}
+			case "description":
+				if s, ok := literalString(kw.Y); ok {
+					out.Description = s
+				}
 			case "versions":
 				dict, ok := kw.Y.(*syntax.DictExpr)
 				if !ok {
@@ -166,10 +223,90 @@ func parseSourceFileAST(filename string, src []byte, helperFunc string) (*Source
 					}
 					out.Versions[ver] = spec
 				}
+			case "patches":
+				dict, ok := kw.Y.(*syntax.DictExpr)
+				if !ok {
+					return nil, fmt.Errorf("patches must be a dict literal")
+				}
+				if out.Patches == nil {
+					out.Patches = make(map[string][]PatchDecl)
+				}
+				for _, entry := range dict.List {
+					de, ok := entry.(*syntax.DictEntry)
+					if !ok {
+						continue
+					}
+					ver, ok := literalString(de.Key)
+					if !ok {
+						continue
+					}
+					list, ok := de.Value.(*syntax.ListExpr)
+					if !ok {
+						return nil, fmt.Errorf("patches[%q] must be a list literal", ver)
+					}
+					decls := make([]PatchDecl, 0, len(list.List))
+					for _, item := range list.List {
+						pd, err := parsePatchDeclExpr(item)
+						if err != nil {
+							return nil, fmt.Errorf("patches[%q]: %w", ver, err)
+						}
+						decls = append(decls, pd)
+					}
+					out.Patches[ver] = decls
+				}
 			}
 		}
 	}
 	return out, nil
+}
+
+func parsePatchDeclExpr(expr syntax.Expr) (PatchDecl, error) {
+	if s, ok := literalString(expr); ok {
+		return PatchDecl{Name: s}, nil
+	}
+	call, ok := expr.(*syntax.CallExpr)
+	if !ok {
+		return PatchDecl{}, fmt.Errorf("expected patch string or patch(...) call")
+	}
+	fnIdent, ok := call.Fn.(*syntax.Ident)
+	if !ok || fnIdent.Name != "patch" {
+		return PatchDecl{}, fmt.Errorf("expected patch(...) call")
+	}
+	var pd PatchDecl
+	for _, arg := range call.Args {
+		if kw, ok := arg.(*syntax.BinaryExpr); ok && kw.Op == syntax.EQ {
+			ki, ok := kw.X.(*syntax.Ident)
+			if !ok {
+				continue
+			}
+			switch ki.Name {
+			case "file", "path", "name":
+				if s, ok := literalString(kw.Y); ok {
+					pd.Name = s
+				}
+			case "fixes":
+				list, ok := kw.Y.(*syntax.ListExpr)
+				if !ok {
+					return PatchDecl{}, fmt.Errorf("patch fixes must be a list literal")
+				}
+				for _, elem := range list.List {
+					s, ok := literalString(elem)
+					if !ok {
+						return PatchDecl{}, fmt.Errorf("patch fixes entries must be string literals")
+					}
+					pd.Fixes = append(pd.Fixes, s)
+				}
+			}
+		} else if pd.Name == "" {
+			if s, ok := literalString(arg); ok {
+				pd.Name = s
+			}
+		}
+	}
+	if pd.Name == "" {
+		return PatchDecl{}, fmt.Errorf("patch(...) call missing filename")
+	}
+	return pd, nil
 }
 
 func parseVersionCall(expr syntax.Expr) (VersionSpec, error) {
@@ -277,6 +414,15 @@ func formatSourceFile(sf SourceFile) string {
 	fmt.Fprintf(&b, "%s(\n", sf.HelperFunc)
 	fmt.Fprintf(&b, "    name = %s,\n", strconv.Quote(sf.Name))
 	fmt.Fprintf(&b, "    license = %s,\n", strconv.Quote(sf.License))
+	if sf.Homepage != "" {
+		fmt.Fprintf(&b, "    homepage = %s,\n", strconv.Quote(sf.Homepage))
+	}
+	if sf.Maintainer != "" {
+		fmt.Fprintf(&b, "    maintainer = %s,\n", strconv.Quote(sf.Maintainer))
+	}
+	if sf.Description != "" {
+		fmt.Fprintf(&b, "    description = %s,\n", strconv.Quote(sf.Description))
+	}
 	b.WriteString("    versions = {\n")
 	for _, v := range vers {
 		sp := sf.Versions[v]
@@ -292,6 +438,34 @@ func formatSourceFile(sf SourceFile) string {
 		b.WriteString("        ),\n")
 	}
 	b.WriteString("    },\n")
+	if len(sf.Patches) > 0 {
+		pvers := make([]string, 0, len(sf.Patches))
+		for v, decls := range sf.Patches {
+			if len(decls) > 0 {
+				pvers = append(pvers, v)
+			}
+		}
+		sort.Strings(pvers)
+		if len(pvers) > 0 {
+			b.WriteString("    patches = {\n")
+			for _, v := range pvers {
+				fmt.Fprintf(&b, "        %s: [\n", strconv.Quote(v))
+				for _, pd := range sf.Patches[v] {
+					if len(pd.Fixes) > 0 {
+						quotedFixes := make([]string, len(pd.Fixes))
+						for i, fx := range pd.Fixes {
+							quotedFixes[i] = strconv.Quote(fx)
+						}
+						fmt.Fprintf(&b, "            patch(%s, fixes = [%s]),\n", strconv.Quote(pd.Name), strings.Join(quotedFixes, ", "))
+					} else {
+						fmt.Fprintf(&b, "            %s,\n", strconv.Quote(pd.Name))
+					}
+				}
+				b.WriteString("        ],\n")
+			}
+			b.WriteString("    },\n")
+		}
+	}
 	b.WriteString(")\n")
 	return b.String()
 }
