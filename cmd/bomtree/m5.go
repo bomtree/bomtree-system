@@ -37,6 +37,9 @@ func cmdApply(ctx context.Context, args []string) error {
 	hostPkgs := fs.String("host-pkgs", "gcc,glibc", "comma-separated non-root packages satisfied by host /usr when --host-toolchain is set")
 	kernelPath := fs.String("kernel", "", "optional kernel image path to hash & copy to ESP")
 	initrdPath := fs.String("initrd", "", "optional initrd image path to hash & copy to ESP")
+	overlayUsr := fs.String("overlay-usr", "", "optional staged usr/... overlay directory merged on top of closure manifests")
+	overlayPkgName := fs.String("overlay-pkg-name", "bomtree-os-overlay", "package name for --overlay-usr manifest")
+	overlayPkgVersion := fs.String("overlay-pkg-version", "0.1.0", "package version for --overlay-usr manifest")
 	rootParam := fs.String("root-param", "LABEL=BOMTREE_ROOT", "kernel root= parameter for systemd-boot")
 	extraKargs := fs.String("extra-kargs", "", "extra kernel cmdline arguments")
 	materializeDir := fs.Bool("materialize-dir", false, "also materialize fallback .dir tree for non-EROFS boots")
@@ -86,9 +89,18 @@ func cmdApply(ctx context.Context, args []string) error {
 		HostProvidedPkgs: parseHostPkgs(*hostToolchain, *hostPkgs),
 		RemoteCache:      remote,
 		TrustPolicy:      policy,
+		RuntimeOnly:      true,
 		OnProgress:       newCLIProgressReporter(os.Stderr),
 	})
 	bres, err := b.BuildGraph(ctx, g)
+	if err != nil {
+		return err
+	}
+
+	rc, err := builder.CollectRuntimeClosure(g, bres, st, builder.RuntimeClosureOptions{
+		Outputs:                []string{"out"},
+		AllowIncompleteClosure: *hostToolchain,
+	})
 	if err != nil {
 		return err
 	}
@@ -97,28 +109,74 @@ func cmdApply(ctx context.Context, args []string) error {
 	var realisations []string
 	var srcHashes []string
 	seenOut := make(map[string]bool)
+	seenPkgName := make(map[string]bool)
 	for _, id := range bres.Order {
 		nr := bres.Nodes[id]
-		if nr.Status == builder.StatusHostProvided {
+		if nr.Status == builder.StatusHostProvided || nr.Kind != "source" {
 			continue
 		}
-		if nr.Kind == "source" {
-			if sh, ok := nr.Outputs["src"]; ok {
-				srcHashes = append(srcHashes, sh)
+		if sh, ok := nr.Outputs["src"]; ok {
+			srcHashes = append(srcHashes, sh)
+		}
+	}
+	for _, id := range rc.NodeIDs {
+		nr := bres.Nodes[id]
+		if nr.InputHash != "" {
+			realisations = append(realisations, nr.InputHash)
+		}
+	}
+	for _, m := range rc.Manifests {
+		if seenOut[m.OutputHash] {
+			continue
+		}
+		seenOut[m.OutputHash] = true
+		seenPkgName[m.Package] = true
+		manifests = append(manifests, m)
+	}
+
+	gm := generation.NewManager(st, *etcDir, *varLibDir, *bootDir)
+	if prev, perr := gm.Current(); perr == nil && prev != nil {
+		for _, p := range prev.Packages {
+			switch p.Package {
+			case "bomtree-os-base", "bomtree-base", "bomtree-demo", "bomtree-demo-base":
+			default:
+				continue
 			}
-			continue
+			if seenPkgName[p.Package] || seenOut[p.OutputHash] {
+				continue
+			}
+			if *overlayUsr != "" && p.Package == *overlayPkgName {
+				continue
+			}
+			m, err := st.ReadPkgManifestByHash(p.OutputHash, p.Output)
+			if err != nil {
+				return fmt.Errorf("carrying forward %s:%s from generation %d: %w", p.Package, p.Version, prev.ID, err)
+			}
+			seenOut[p.OutputHash] = true
+			seenPkgName[p.Package] = true
+			manifests = append(manifests, m)
 		}
-		realisations = append(realisations, nr.InputHash)
-		outHash, ok := nr.Outputs["out"]
-		if !ok || seenOut[outHash] {
-			continue
-		}
-		seenOut[outHash] = true
-		m, err := st.ReadPkgManifestByHash(outHash, "out")
+	}
+
+	if *overlayUsr != "" {
+		entries, outHash, err := st.IngestDir(*overlayUsr)
 		if err != nil {
+			return fmt.Errorf("ingesting overlay %s: %w", *overlayUsr, err)
+		}
+		om := &store.Manifest{
+			FormatVersion: store.FormatVersion,
+			Kind:          "binary",
+			Package:       *overlayPkgName,
+			Version:       *overlayPkgVersion,
+			Output:        "out",
+			TargetArch:    target.Arch,
+			Entries:       entries,
+			OutputHash:    outHash,
+		}
+		if _, err := st.WritePkgManifest(om); err != nil {
 			return err
 		}
-		manifests = append(manifests, m)
+		manifests = append(manifests, om)
 	}
 
 	var repoCommits []string
@@ -131,7 +189,6 @@ func cmdApply(ctx context.Context, args []string) error {
 	}
 	sort.Strings(repoCommits)
 
-	gm := generation.NewManager(st, *etcDir, *varLibDir, *bootDir)
 	res, err := gm.Apply(generation.ApplyOptions{
 		Profile:                ws.System.Profile,
 		Manifests:              manifests,

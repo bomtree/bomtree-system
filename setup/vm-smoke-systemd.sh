@@ -148,17 +148,72 @@ if [ -x /usr/bin/bomtree-tour ]; then
     '
 fi
 
-# Optional two-phase systemd-soft-reboot smoke verification.
+# Optional two-phase live apply + /etc 3-way merge + bomtreed + bomtree soft-reboot + rollback smoke test.
 if grep -q 'bomtree.smoke.softreboot=1' /proc/cmdline 2>/dev/null; then
     CUR_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id)"
     if [ ! -f "$STATE_FILE" ]; then
         if [ -z "$FAIL" ] && [ -d /bomtree/generations/2 ]; then
-            echo "[smoke] Phase 1 passed; triggering systemctl soft-reboot -> generation 2 (boot_id=${CUR_BOOT_ID})..."
-            echo "$CUR_BOOT_ID" > "$STATE_FILE"
-            ln -sfn 2 /bomtree/generations/current
-            sync
-            systemctl soft-reboot
-            exit 0
+            check "bomtreed gc --dry-run succeeds" \
+                bomtree gc --store /bomtree --socket /run/bomtree/bomtreed.sock --dry-run
+            check "bomtreed run less --version (kernel EROFS)" sh -c \
+                'bomtree run --store /bomtree --socket /run/bomtree/bomtreed.sock -f /etc/bomtree/system.bt bomtree#less -- less --version | grep -qi "^less "'
+
+            # Live bomtree apply #1 -> Gen 3 with v1 factory /etc files.
+            rm -rf /tmp/smoke-overlay-v1 /tmp/smoke-overlay-v2
+            mkdir -p /tmp/smoke-overlay-v1/usr/share/bomtree /tmp/smoke-overlay-v1/usr/share/factory/etc
+            echo "v1" > /tmp/smoke-overlay-v1/usr/share/bomtree/smoke-apply-v1
+            printf '# Bomtree smoke config\nmode=default\nport=8080\nbanner=v1\n' \
+                > /tmp/smoke-overlay-v1/usr/share/factory/etc/bomtree-smoke.conf
+            printf 'auto=v1\n' > /tmp/smoke-overlay-v1/usr/share/factory/etc/bomtree-smoke-auto.conf
+
+            check "live bomtree apply (Gen 3, v1 factory /etc)" sh -c '
+                bomtree apply --store /bomtree --etc /etc --var-lib /var/lib/bomtree --boot /boot \
+                    -f /etc/bomtree/system.bt --overlay-usr /tmp/smoke-overlay-v1 --overlay-pkg-version 1.0 &&
+                bomtree generations --store /bomtree | grep -qE "^\* *3 " &&
+                test -f /boot/loader/entries/bomtree-gen-3.conf &&
+                grep -q "^default bomtree-gen-3\.conf$" /boot/loader/loader.conf &&
+                test -s /boot/bomtree/gen-3/vmlinuz &&
+                test -s /boot/bomtree/gen-3/initrd.img &&
+                grep -q "^banner=v1$" /etc/bomtree-smoke.conf &&
+                grep -q "^auto=v1$" /etc/bomtree-smoke-auto.conf
+            '
+
+            # Edit /etc/bomtree-smoke.conf locally, leave /etc/bomtree-smoke-auto.conf untouched,
+            # then apply Gen 4 with v2 factory /etc files to exercise conflict preservation & 3-way merge.
+            sed -i 's/^mode=default$/mode=custom/' /etc/bomtree-smoke.conf
+            mkdir -p /tmp/smoke-overlay-v2/usr/share/bomtree /tmp/smoke-overlay-v2/usr/share/factory/etc
+            echo "v2" > /tmp/smoke-overlay-v2/usr/share/bomtree/smoke-apply-v2
+            printf '# Bomtree smoke config\nmode=default\nport=8080\nbanner=v2\n' \
+                > /tmp/smoke-overlay-v2/usr/share/factory/etc/bomtree-smoke.conf
+            printf 'auto=v2\n' > /tmp/smoke-overlay-v2/usr/share/factory/etc/bomtree-smoke-auto.conf
+
+            check "live bomtree apply (Gen 4, v2 factory /etc + conflict preservation)" sh -c '
+                bomtree apply --store /bomtree --etc /etc --var-lib /var/lib/bomtree --boot /boot \
+                    -f /etc/bomtree/system.bt --overlay-usr /tmp/smoke-overlay-v2 --overlay-pkg-version 2.0 &&
+                bomtree generations --store /bomtree | grep -qE "^\* *4 " &&
+                test -f /boot/loader/entries/bomtree-gen-4.conf &&
+                grep -q "^default bomtree-gen-4\.conf$" /boot/loader/loader.conf &&
+                grep -q "^auto=v2$" /etc/bomtree-smoke-auto.conf &&
+                grep -q "^mode=custom$" /etc/bomtree-smoke.conf &&
+                grep -q "^banner=v1$" /etc/bomtree-smoke.conf &&
+                bomtree etc diff --etc /etc --var-lib /var/lib/bomtree | grep -q "bomtree-smoke\.conf"
+            '
+
+            check "bomtree etc merge --strategy 3way" sh -c '
+                bomtree etc merge --etc /etc --var-lib /var/lib/bomtree --strategy 3way bomtree-smoke.conf &&
+                grep -q "^mode=custom$" /etc/bomtree-smoke.conf &&
+                grep -q "^banner=v2$" /etc/bomtree-smoke.conf &&
+                ! grep -q "<<<<<<<" /etc/bomtree-smoke.conf
+            '
+
+            rm -rf /tmp/smoke-overlay-v1 /tmp/smoke-overlay-v2
+            if [ -z "$FAIL" ]; then
+                echo "[smoke] Phase 1 passed; triggering bomtree soft-reboot -> generation 4 (boot_id=${CUR_BOOT_ID})..."
+                echo "$CUR_BOOT_ID" > "$STATE_FILE"
+                sync
+                bomtree soft-reboot --store /bomtree
+                exit 0
+            fi
         else
             FAIL="${FAIL} soft-reboot-gen2-missing"
         fi
@@ -166,8 +221,22 @@ if grep -q 'bomtree.smoke.softreboot=1' /proc/cmdline 2>/dev/null; then
         PREV_BOOT_ID="$(cat "$STATE_FILE")"
         rm -f "$STATE_FILE"
         check "soft-reboot preserved kernel boot_id" test "$CUR_BOOT_ID" = "$PREV_BOOT_ID"
-        check "soft-reboot switched /usr to gen 2" test -f /usr/share/bomtree/gen2-marker
+        check "soft-reboot switched /usr to live-applied gen 4" sh -c \
+            'test -f /usr/share/bomtree/smoke-apply-v2 && ! test -f /usr/share/bomtree/smoke-apply-v1'
+        check "3-way merged /etc persisted across soft-reboot" sh -c \
+            'grep -q "^mode=custom$" /etc/bomtree-smoke.conf && grep -q "^banner=v2$" /etc/bomtree-smoke.conf && grep -q "^auto=v2$" /etc/bomtree-smoke-auto.conf'
         check "stale /run/bomtree/cfs-* cleaned up" check_single_cfs_mount
+        check "bomtree rollback --with-etc 3 restores pre-Gen-3 /etc and /boot" sh -c '
+            bomtree rollback --store /bomtree --etc /etc --var-lib /var/lib/bomtree --boot /boot --with-etc 3 &&
+            bomtree generations --store /bomtree | grep -qE "^\* *3 " &&
+            grep -q "^default bomtree-gen-3\.conf$" /boot/loader/loader.conf &&
+            ! test -e /etc/bomtree-smoke.conf
+        '
+        check "bomtree rollback 1 updates current gen and /boot" sh -c '
+            bomtree rollback --store /bomtree --etc /etc --var-lib /var/lib/bomtree --boot /boot 1 &&
+            bomtree generations --store /bomtree | grep -qE "^\* *1 " &&
+            grep -q "^default bomtree-gen-1\.conf$" /boot/loader/loader.conf
+        '
     fi
 fi
 

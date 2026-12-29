@@ -521,9 +521,18 @@ EOF
     echo "%wheel ALL=(ALL:ALL) ALL" > "${USR_OVERLAY}/usr/share/factory/etc/sudoers.d/wheel"
     chmod 0440 "${USR_OVERLAY}/usr/share/factory/etc/sudoers.d/wheel"
 
+    if printf '%s' "$PKG_REV" | grep -qE '^[0-9a-f]{40}$'; then
+        PKG_SHA="$PKG_REV"
+    elif [ -d "$PKG_REPO" ]; then
+        PKG_SHA="$(git -C "$PKG_REPO" rev-parse "${PKG_REV}^{commit}" 2>/dev/null || echo "$PKG_REV")"
+    else
+        PKG_SHA="$(git ls-remote "$PKG_REPO" "refs/heads/${PKG_REV}" "refs/tags/${PKG_REV}^{}" "refs/tags/${PKG_REV}" "$PKG_REV" 2>/dev/null | awk 'NR==1{print $1}')"
+        [ -n "$PKG_SHA" ] || PKG_SHA="$PKG_REV"
+    fi
+
     cat > "${USR_OVERLAY}/usr/share/factory/etc/bomtree/system.bt" <<EOF
 repos = {
-    "bomtree": repo(url = "${PKG_REPO}", rev = "${PKG_REV}"),
+    "bomtree": repo(url = "${PKG_REPO}", rev = "${PKG_SHA}"),
 }
 
 system(
@@ -577,7 +586,7 @@ EOF
             --store "$BUILD_STORE" \
             --arch "$TARGET_ARCH" \
             --repo "$PKG_REPO" \
-            --rev "$PKG_REV" \
+            --rev "$PKG_SHA" \
             --cache "$CACHE_URL" \
             --keys "$KEYS_FILE"
     fi
@@ -649,6 +658,16 @@ EOF
         # Keep Generation 1 as the initial boot default so soft-reboot smoke tests boot Gen 1 -> Gen 2.
         "$HOST_BOMTREE" rollback --store "${ROOTFS}/bomtree" --etc "${ROOTFS}/etc" --var-lib "${ROOTFS}/var/lib/bomtree" --boot "$ESP_STAGE" 1
     fi
+
+    # Copy materialized pinned repo tree(s) into /bomtree/repos so offline `bomtree apply`
+    # and `bomtree run` work inside the VM without git or network access.
+    for rtree in "${BUILD_STORE}/repos/"*/"${PKG_SHA}"; do
+        [ -d "$rtree" ] || continue
+        rid="$(basename "$(dirname "$rtree")")"
+        mkdir -p "${ROOTFS}/bomtree/repos/${rid}"
+        cp -a "$rtree" "${ROOTFS}/bomtree/repos/${rid}/${PKG_SHA}"
+        echo "[build-vm] Staged offline repo tree ${rid}/${PKG_SHA}"
+    done
 fi
 
 if [ ! -s "${OUT_DIR}/vmlinuz" ]; then
