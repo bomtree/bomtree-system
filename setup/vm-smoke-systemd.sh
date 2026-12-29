@@ -82,7 +82,9 @@ check_os_release() {
 }
 
 check_generations() {
-    bomtree generations --store /bomtree | grep -qE '^\* *[0-9]+ '
+    local out
+    out="$(bomtree generations --store /bomtree)" || return 1
+    printf '%s\n' "$out" | grep -qE '^\* *[0-9]+ '
 }
 
 check_etc_diff() {

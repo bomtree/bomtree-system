@@ -11,8 +11,23 @@ permissions:
 
 jobs:
   vm-systemd-smoke:
-    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    concurrency:
+      group: presubmit-vm-systemd-${{ github.event.pull_request.number || github.ref }}-${{ matrix.arch }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            qemu_pkgs: qemu-system-x86 ovmf
+            smoke_timeout: 240
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            qemu_pkgs: qemu-system-arm qemu-efi-aarch64
+            smoke_timeout: 360
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
@@ -26,7 +41,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             e2fsprogs dosfstools fdisk mtools cpio gzip busybox-static \
-            qemu-system-x86 ovmf ca-certificates curl
+            ${{ matrix.qemu_pkgs }} ca-certificates curl
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Build systemd VM image (2 generations)
@@ -34,7 +49,8 @@ jobs:
           set -euo pipefail
           ./setup/build-vm-image.sh \
             --init systemd \
-            --out ./dist/vm-systemd \
+            --arch "${{ matrix.arch }}" \
+            --out "./dist/vm-systemd-${{ matrix.arch }}" \
             --cache https://cache.bomtree.org \
             --keys ./install/keys.bt \
             --stage-gen2 \
@@ -43,4 +59,9 @@ jobs:
       - name: Run QEMU UEFI smoke test (including soft-reboot)
         run: |
           set -euo pipefail
-          ./setup/run-qemu.sh --uefi --smoke-test --timeout 240 ./dist/vm-systemd
+          ./setup/run-qemu.sh \
+            --arch "${{ matrix.arch }}" \
+            --uefi \
+            --smoke-test \
+            --timeout "${{ matrix.smoke_timeout }}" \
+            "./dist/vm-systemd-${{ matrix.arch }}"
