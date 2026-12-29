@@ -73,9 +73,10 @@ func ImportCargoLock(ctx context.Context, path string, opts CargoLockOptions) (*
 			_, err := fetch.FetchSource(ctx, st, "cargo/"+p.name, p.version, "NOASSERTION",
 				fmt.Sprintf("pkg:cargo/%s@%s", p.name, p.version),
 				eval.SourceSpec{
-					Handler: "https_tarball",
-					URL:     crateURL,
-					Hash:    hashStr,
+					Handler:     "https_tarball",
+					URL:         crateURL,
+					Hash:        hashStr,
+					StripPrefix: fmt.Sprintf("%s-%s", p.name, p.version),
 				})
 			if err != nil {
 				return nil, fmt.Errorf("verifying crate %s@%s: %w", p.name, p.version, err)

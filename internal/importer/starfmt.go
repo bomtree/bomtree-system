@@ -37,6 +37,7 @@ type SourceFile struct {
 	Description  string
 	Versions     map[string]VersionSpec
 	Patches      map[string][]PatchDecl
+	IgnoredCVEs  map[string]string
 }
 
 var starOpts = &syntax.FileOptions{
@@ -47,7 +48,7 @@ var starOpts = &syntax.FileOptions{
 }
 
 // MergeAndWriteSourceFile parses any existing .bt file at dst using go.starlark.net/syntax
-// so manually curated licenses, metadata, patches, and existing versions are preserved,
+// so manually curated licenses, metadata, patches, ignored_cves, and existing versions are preserved,
 // merges incoming versions, validates the formatted Starlark output parses cleanly,
 // and writes it atomically.
 func MergeAndWriteSourceFile(dst string, incoming SourceFile) (added, preserved int, err error) {
@@ -93,6 +94,12 @@ func MergeAndWriteSourceFile(dst string, incoming SourceFile) (added, preserved 
 				merged.Patches[v] = cp
 			}
 		}
+		if len(existing.IgnoredCVEs) > 0 {
+			merged.IgnoredCVEs = make(map[string]string, len(existing.IgnoredCVEs))
+			for cve, reason := range existing.IgnoredCVEs {
+				merged.IgnoredCVEs[cve] = reason
+			}
+		}
 	}
 
 	for v, spec := range incoming.Versions {
@@ -111,6 +118,14 @@ func MergeAndWriteSourceFile(dst string, incoming SourceFile) (added, preserved 
 				cp[i] = PatchDecl{Name: d.Name, Fixes: append([]string(nil), d.Fixes...)}
 			}
 			merged.Patches[v] = cp
+		}
+	}
+	if len(incoming.IgnoredCVEs) > 0 {
+		if merged.IgnoredCVEs == nil {
+			merged.IgnoredCVEs = make(map[string]string, len(incoming.IgnoredCVEs))
+		}
+		for cve, reason := range incoming.IgnoredCVEs {
+			merged.IgnoredCVEs[cve] = reason
 		}
 	}
 	if merged.License == "" {
@@ -253,6 +268,29 @@ func parseSourceFileAST(filename string, src []byte, helperFunc string) (*Source
 						decls = append(decls, pd)
 					}
 					out.Patches[ver] = decls
+				}
+			case "ignored_cves":
+				dict, ok := kw.Y.(*syntax.DictExpr)
+				if !ok {
+					return nil, fmt.Errorf("ignored_cves must be a dict literal")
+				}
+				if out.IgnoredCVEs == nil {
+					out.IgnoredCVEs = make(map[string]string, len(dict.List))
+				}
+				for _, entry := range dict.List {
+					de, ok := entry.(*syntax.DictEntry)
+					if !ok {
+						return nil, fmt.Errorf("ignored_cves entries must be key: value pairs")
+					}
+					cve, ok := literalString(de.Key)
+					if !ok {
+						return nil, fmt.Errorf("ignored_cves keys must be string literals")
+					}
+					reason, ok := literalString(de.Value)
+					if !ok {
+						return nil, fmt.Errorf("ignored_cves[%q] value must be a string literal", cve)
+					}
+					out.IgnoredCVEs[cve] = reason
 				}
 			}
 		}
@@ -465,6 +503,18 @@ func formatSourceFile(sf SourceFile) string {
 			}
 			b.WriteString("    },\n")
 		}
+	}
+	if len(sf.IgnoredCVEs) > 0 {
+		cves := make([]string, 0, len(sf.IgnoredCVEs))
+		for cve := range sf.IgnoredCVEs {
+			cves = append(cves, cve)
+		}
+		sort.Strings(cves)
+		b.WriteString("    ignored_cves = {\n")
+		for _, cve := range cves {
+			fmt.Fprintf(&b, "        %s: %s,\n", strconv.Quote(cve), strconv.Quote(sf.IgnoredCVEs[cve]))
+		}
+		b.WriteString("    },\n")
 	}
 	b.WriteString(")\n")
 	return b.String()
