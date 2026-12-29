@@ -20,13 +20,14 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install VM build & QEMU dependencies
+      - name: Install VM build & QEMU dependencies and enable userns
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             e2fsprogs dosfstools fdisk mtools cpio gzip busybox-static \
             qemu-system-x86 ovmf ca-certificates curl
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Build systemd VM image (2 generations)
         run: |
