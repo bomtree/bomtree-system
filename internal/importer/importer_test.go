@@ -202,9 +202,77 @@ checksum = "2222222222222222222222222222222222222222222222222222222222222222"
 	}
 }
 
+func seedPatchAwareHelperRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		dst := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("lib/fetch.bt", `def https(url, hash):
+    return source_spec(handler = "https", url = url, hash = hash)
+
+def https_tarball(url, hash, strip_prefix = ""):
+    return source_spec(handler = "https_tarball", url = url, hash = hash, strip_prefix = strip_prefix)
+`)
+	write("lib/go.bt", `def go_module_versions(name, license, versions, homepage = "", maintainer = "", description = "", patches = None):
+    mod = name.removeprefix("go-mod/")
+    extra = {}
+    if homepage:
+        extra["homepage"] = homepage
+    if maintainer:
+        extra["maintainer"] = maintainer
+    if description:
+        extra["description"] = description
+    for ver, src in versions.items():
+        ver_extra = dict(extra)
+        if patches != None and ver in patches:
+            ver_extra["patches"] = patches[ver]
+        package(
+            name = name,
+            version = ver,
+            kind = "source",
+            license = license,
+            purl = "pkg:golang/{m}@v{v}".format(m = mod, v = ver),
+            src = src,
+            **ver_extra
+        )
+`)
+	write("lib/rust.bt", `def crate_versions(name, license, versions, homepage = "", maintainer = "", description = "", patches = None):
+    crate = name.removeprefix("cargo/")
+    extra = {}
+    if homepage:
+        extra["homepage"] = homepage
+    if maintainer:
+        extra["maintainer"] = maintainer
+    if description:
+        extra["description"] = description
+    for ver, src in versions.items():
+        ver_extra = dict(extra)
+        if patches != None and ver in patches:
+            ver_extra["patches"] = patches[ver]
+        package(
+            name = name,
+            version = ver,
+            kind = "source",
+            license = license,
+            purl = "pkg:cargo/{c}@{v}".format(c = crate, v = ver),
+            src = src,
+            **ver_extra
+        )
+`)
+	return dir
+}
+
 func TestMergePreservesMetadataAndPatches(t *testing.T) {
 	ctx := context.Background()
-	repoDir := seedHelperRepo(t)
+	repoDir := seedPatchAwareHelperRepo(t)
 
 	// Go module with curated homepage, description, and per-version patches.
 	goStar := filepath.Join(repoDir, "sources", "go-mod", "example.com", "secmod.bt")
