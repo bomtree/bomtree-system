@@ -137,7 +137,7 @@ if [ "$NO_NET" -eq 0 ]; then
     if [ -n "$SSH_PORT" ]; then
         NETDEV="${NETDEV},hostfwd=tcp::${SSH_PORT}-:22"
     fi
-    QEMU_ARGS+=(-netdev "$NETDEV" -device virtio-net-pci,netdev=net0)
+    QEMU_ARGS+=(-netdev "$NETDEV" -device virtio-net-pci,netdev=net0,romfile=)
 fi
 
 if [ "$SMOKE_TEST" -eq 1 ]; then
