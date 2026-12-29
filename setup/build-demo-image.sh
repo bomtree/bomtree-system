@@ -282,6 +282,16 @@ repos = {
 }
 EOF
 
+if [ "$INIT_MODE" = "systemd" ] && [ ! -d "${BUILD_STORE}/bootstrap/${TARGET_ARCH}/usr" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ] && [ "$USE_CACHE" -eq 1 ] && [ -n "$CACHE_URL" ]; then
+    echo "[build-demo] Bootstrapping Stage 1 base (${TARGET_ARCH}) into ${BUILD_STORE} from remote cache..."
+    "$HOST_BOMTREE_BIN" bootstrap --run --stage 1 \
+        --store "$BUILD_STORE" \
+        --arch "$TARGET_ARCH" \
+        --repo "file://${LOCAL_REPO}" \
+        --rev "$BOMTREE_SHA" \
+        "${CACHE_ARGS[@]}"
+fi
+
 # Helper to extract a single file from a built package's `out` manifest in BUILD_STORE.
 extract_from_store() {
     local pkg_ref="$1"

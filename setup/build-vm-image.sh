@@ -567,6 +567,21 @@ EOF
     printf "root:::\nwheel:::\nbomtree:::\n" > "${ROOTFS}/etc/gshadow"
     chmod 0600 "${ROOTFS}/etc/gshadow"
 
+    if [ -z "$BUILD_STORE" ]; then
+        BUILD_STORE="${WORK}/build-store"
+    fi
+    mkdir -p "$BUILD_STORE"
+    if [ ! -d "${BUILD_STORE}/bootstrap/${TARGET_ARCH}/usr" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ] && [ -n "$CACHE_URL" ] && [ -n "$KEYS_FILE" ]; then
+        echo "[build-vm] Bootstrapping Stage 1 base (${TARGET_ARCH}) into ${BUILD_STORE} from remote cache..."
+        "$HOST_BOMTREE" bootstrap --run --stage 1 \
+            --store "$BUILD_STORE" \
+            --arch "$TARGET_ARCH" \
+            --repo "$PKG_REPO" \
+            --rev "$PKG_REV" \
+            --cache "$CACHE_URL" \
+            --keys "$KEYS_FILE"
+    fi
+
     STAGE_ARGS=(
         image stage
         --store "${ROOTFS}/bomtree"
