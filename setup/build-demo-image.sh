@@ -696,6 +696,8 @@ EOF
     # (allowing `bomtree rollback --with-etc 1` to restore a working Gen 1 /etc).
     cp -a "${USR_GEN1}/usr/share/factory/etc/." "${ROOTFS}/etc/"
 
+    # bomtree#linux always builds in EROFS + overlayfs, so composefs mounts /usr directly
+    # without needing duplicate materialized .dir fallback trees in /bomtree/env.
     "$HOST_BOMTREE_BIN" image stage \
         --store "${ROOTFS}/bomtree" \
         --etc "${ROOTFS}/etc" \
@@ -709,7 +711,8 @@ EOF
         --kernel "${OUT_DIR}/vmlinuz" \
         --initrd "$INITRD_IMG" \
         --root-param "LABEL=BOMTREE_ROOT" \
-        --extra-kargs "$KARGS"
+        --extra-kargs "$KARGS" \
+        --materialize-dir=false
 
     # 11. Stage Generation 2 (default: full showcase + bomtree-tour).
     echo "[build-demo] Staging Generation 2 (busybox full showcase + bomtree-tour)..."
@@ -741,7 +744,8 @@ EOF
         --kernel "${OUT_DIR}/vmlinuz" \
         --initrd "$INITRD_IMG" \
         --root-param "LABEL=BOMTREE_ROOT" \
-        --extra-kargs "$KARGS"
+        --extra-kargs "$KARGS" \
+        --materialize-dir=false
 
     ESP_SIZE_MB=96
     IMG_PREFIX="bomtree-os"
@@ -1023,6 +1027,8 @@ EOF
   - Switch back to the full demo with: bomtree rollback 2 && systemctl soft-reboot" \
         0
 
+    # bomtree#linux always builds in EROFS + overlayfs, so composefs mounts /usr directly
+    # without needing duplicate materialized .dir fallback trees in /bomtree/env.
     "$HOST_BOMTREE_BIN" image stage \
         --store "${ROOTFS}/bomtree" \
         --etc "${ROOTFS}/etc" \
@@ -1040,7 +1046,8 @@ EOF
         --kernel "${OUT_DIR}/vmlinuz" \
         --initrd "$INITRD_IMG" \
         --root-param "LABEL=BOMTREE_ROOT" \
-        --extra-kargs "$KARGS"
+        --extra-kargs "$KARGS" \
+        --materialize-dir=false
 
     # Refresh Gen 1 /etc snapshot after initial factory sync so it holds the full Gen 1 /etc.
     rm -rf "${ROOTFS}/var/lib/bomtree/etc-snapshots/1/files"
@@ -1096,7 +1103,8 @@ EOF
         --kernel "${OUT_DIR}/vmlinuz" \
         --initrd "$INITRD_IMG" \
         --root-param "LABEL=BOMTREE_ROOT" \
-        --extra-kargs "$KARGS"
+        --extra-kargs "$KARGS" \
+        --materialize-dir=false
 
     if [ "$DESKTOP_MODE" != "none" ]; then
         # Place greetd autologin config in mutable /etc (never /usr/share/factory/etc/greetd/config.toml)

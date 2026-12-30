@@ -143,7 +143,7 @@ How `bomtree apply` resolves these fields:
    - `bomtree:pkgs/l/linux/BUILD.bt` already enables `CONFIG_DRM_VIRTIO_GPU=y`, `CONFIG_INPUT_EVDEV=y`, and `CONFIG_VIRTIO_INPUT=y`.
    - **Additions needed:**
      - Explicitly set and assert `CONFIG_DRM_VIRTIO_GPU_KMS=y` (required for `virtio-gpu` connectors, per `bomtree-demo:docs/graphics.md`).
-     - Enable `CONFIG_VSOCKETS=y` and `CONFIG_VIRTIO_VSOCKETS=y` so `bomtree-demo`'s `waarm64` guest agent can handle live display resize and host↔guest clipboard sharing.
+     - Enable `CONFIG_VSOCKETS=y`, `CONFIG_VIRTIO_VSOCKETS=y`, `CONFIG_FW_CFG_SYSFS=y`, and `CONFIG_DMI_SYSFS=y` so `bomtree-demo`'s `waarm64` guest agent can be injected via SMBIOS Type 11 credentials + `fw_cfg` and handle live display resize and host↔guest clipboard sharing over `vsock`.
      - Optional: `CONFIG_SND=y` and `CONFIG_SND_VIRTIO=y` for VM audio.
 
 5. **OS overlay carry-forward & user session plumbing (`bomtree-system`)**
@@ -230,7 +230,7 @@ Register a `bomtree-os-desktop` entry in `bomtree-demo:deploy/disks/demos.json`,
 - `"display": "3d"` (`virgl` on WebGL2 with automatic 2D fallback)
 - `"ramMiB": 1536` (headroom for live `bomtree apply` inside the GUI)
 - `"mouse": true`, `"clipboard": true`
-- Bundle `waarm64`'s guest agent binary (`agent/`) as a small systemd service in the demo overlay for automatic live display resize and clipboard sync.
+- `waarm64` automatically injects `waarm64-agent.service` at boot via SMBIOS Type 11 credentials (`CONFIG_DMI_SYSFS=y`) and `fw_cfg` (`CONFIG_FW_CFG_SYSFS=y`) over `vsock` (`CONFIG_VIRTIO_VSOCKETS=y`) for automatic live display resize and clipboard sync — no binary needs to be bundled into the disk image.
 
 ---
 
