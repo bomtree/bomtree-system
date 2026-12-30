@@ -299,7 +299,7 @@ repos = {
 }
 EOF
 
-if [ "$INIT_MODE" = "systemd" ] && [ ! -d "${BUILD_STORE}/bootstrap/${TARGET_ARCH}/usr" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ] && [ "$USE_CACHE" -eq 1 ] && [ -n "$CACHE_URL" ]; then
+if [ ! -d "${BUILD_STORE}/bootstrap/${TARGET_ARCH}/usr" ] && [ "$TARGET_ARCH" = "$HOST_ARCH" ] && [ "$USE_CACHE" -eq 1 ] && [ -n "$CACHE_URL" ]; then
     echo "[build-demo] Bootstrapping Stage 1 base (${TARGET_ARCH}) into ${BUILD_STORE} from remote cache..."
     "$HOST_BOMTREE_BIN" bootstrap --run --stage 1 \
         --store "$BUILD_STORE" \
