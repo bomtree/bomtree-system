@@ -53,8 +53,7 @@ jobs:
           set -euo pipefail
           all='[{"name":"busybox","init":"busybox","desktop":"none","out_dir":"dist/demo","artifact_name":"bomtree-demo-aarch64","manifest_r2":"manifest.json","sums_r2":"SHA256SUMS","smoke_timeout":180,"memory":1024,"qcow2_glob":"bomtree-os-*.qcow2"},{"name":"systemd","init":"systemd","desktop":"none","out_dir":"dist/demo-systemd","artifact_name":"bomtree-demo-systemd-aarch64","manifest_r2":"manifest-systemd.json","sums_r2":"SHA256SUMS-systemd","smoke_timeout":300,"memory":1024,"qcow2_glob":"bomtree-os-systemd-*.qcow2"},{"name":"desktop","init":"systemd","desktop":"labwc","out_dir":"dist/demo-desktop","artifact_name":"bomtree-demo-desktop-aarch64","manifest_r2":"manifest-desktop.json","sums_r2":"SHA256SUMS-desktop","smoke_timeout":360,"memory":1536,"qcow2_glob":"bomtree-os-desktop-*.qcow2"}]'
           if [ -z "$VARIANT" ] || [ "$VARIANT" = "all" ]; then
-            # Keep tag/default "all" builds on busybox + systemd until Wave C/D desktop packages land in bomtree.
-            selected="$(jq -c 'map(select(.name == "busybox" or .name == "systemd"))' <<< "$all")"
+            selected="$all"
           else
             selected="$(jq -c --arg v "$VARIANT" 'map(select(.name == $v))' <<< "$all")"
           fi
