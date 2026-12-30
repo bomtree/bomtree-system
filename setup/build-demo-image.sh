@@ -1156,19 +1156,47 @@ with open(eval_json_path) as f:
     graph = json.load(f)
 
 nodes = graph["nodes"]
-runtime_ids = set()
-stack = list(graph["roots"])
+root_outputs = graph.get("root_outputs") or []
+
+def runtime_outputs_for(node, output):
+    out = output or "out"
+    output_deps = node.get("output_deps") or {}
+    if out in output_deps:
+        return output_deps[out] or []
+    rdeps = node.get("runtime_deps") or []
+    rdep_outputs = node.get("runtime_dep_outputs") or {}
+    refs = []
+    for dep_id in rdeps:
+        splits = rdep_outputs.get(dep_id) or ["out"]
+        for sp in splits:
+            refs.append({"node_id": dep_id, "output": sp})
+    return refs
+
+needed_splits = {}
+visited = set()
+stack = []
+for idx, nid in enumerate(graph.get("roots") or []):
+    split = root_outputs[idx] if idx < len(root_outputs) and root_outputs[idx] else "out"
+    stack.append((nid, split))
+
 while stack:
-    nid = stack.pop()
-    if nid in runtime_ids:
+    nid, split = stack.pop()
+    split = split or "out"
+    if split in ("dev", "doc", "debug", "src"):
+        continue
+    key = (nid, split)
+    if key in visited:
         continue
     n = nodes.get(nid)
     if not n or n.get("kind") == "source":
         continue
-    runtime_ids.add(nid)
-    for dep in n.get("runtime_deps") or []:
-        if dep not in runtime_ids:
-            stack.append(dep)
+    visited.add(key)
+    needed_splits.setdefault(nid, set()).add(split)
+    for dep in runtime_outputs_for(n, split):
+        dep_id = dep.get("node_id") or nid
+        dep_split = dep.get("output") or "out"
+        if (dep_id, dep_split) not in visited:
+            stack.append((dep_id, dep_split))
 
 pkg_index = {}
 src_pkg_dir = os.path.join(src_store, "pkg")
@@ -1193,7 +1221,7 @@ def copy_blob(digest_hex):
     shutil.copyfile(src, dst)
     copied_blobs += 1
 
-for nid in sorted(runtime_ids):
+for nid in sorted(needed_splits):
     n = nodes[nid]
     ih = n["input_hash"].removeprefix("sha256:")
     src_real = os.path.join(src_store, "realisations", ih + ".json")
@@ -1212,11 +1240,15 @@ for nid in sorted(runtime_ids):
         if os.path.exists(se) and not os.path.exists(de):
             shutil.copyfile(se, de)
 
-    for out_name, out_val in (real.get("outputs") or {}).items():
+    outputs = real.get("outputs") or {}
+    for out_name in sorted(needed_splits[nid]):
+        out_val = outputs.get(out_name)
+        if not out_val:
+            raise SystemExit(f"realisation {nid} missing required output {out_name!r}")
         out_hash = out_val.removeprefix("sha256:")
         matches = [f for f in pkg_index.get(out_hash, []) if f.endswith(f"-{out_name}.manifest")]
         if not matches:
-            continue
+            raise SystemExit(f"missing {out_name} manifest for {out_hash} ({nid})")
         mf_name = matches[0]
         src_mf = os.path.join(src_pkg_dir, mf_name)
         dst_mf = os.path.join(dst_store, "pkg", mf_name)
