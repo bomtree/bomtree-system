@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       variant:
-        description: "Demo image init variant(s) to build"
+        description: "Demo image variant(s) to build"
         required: false
         default: "all"
         type: choice
@@ -15,8 +15,9 @@ on:
           - all
           - busybox
           - systemd
+          - desktop
       version:
-        description: "Version label for bomtree-os[-systemd]-<ver>-<sha8>.qcow2 (defaults to tag or short SHA)"
+        description: "Version label for bomtree-os[-systemd|-desktop]-<ver>-<sha8>.qcow2 (defaults to tag or short SHA)"
         required: false
         type: string
       bomtree_repo:
@@ -50,11 +51,12 @@ jobs:
           VARIANT: ${{ github.event_name == 'workflow_dispatch' && inputs.variant || 'all' }}
         run: |
           set -euo pipefail
-          all='[{"init":"busybox","out_dir":"dist/demo","artifact_name":"bomtree-demo-aarch64","manifest_r2":"manifest.json","sums_r2":"SHA256SUMS","smoke_timeout":180,"qcow2_glob":"bomtree-os-*.qcow2"},{"init":"systemd","out_dir":"dist/demo-systemd","artifact_name":"bomtree-demo-systemd-aarch64","manifest_r2":"manifest-systemd.json","sums_r2":"SHA256SUMS-systemd","smoke_timeout":300,"qcow2_glob":"bomtree-os-systemd-*.qcow2"}]'
+          all='[{"name":"busybox","init":"busybox","desktop":"none","out_dir":"dist/demo","artifact_name":"bomtree-demo-aarch64","manifest_r2":"manifest.json","sums_r2":"SHA256SUMS","smoke_timeout":180,"memory":1024,"qcow2_glob":"bomtree-os-*.qcow2"},{"name":"systemd","init":"systemd","desktop":"none","out_dir":"dist/demo-systemd","artifact_name":"bomtree-demo-systemd-aarch64","manifest_r2":"manifest-systemd.json","sums_r2":"SHA256SUMS-systemd","smoke_timeout":300,"memory":1024,"qcow2_glob":"bomtree-os-systemd-*.qcow2"},{"name":"desktop","init":"systemd","desktop":"labwc","out_dir":"dist/demo-desktop","artifact_name":"bomtree-demo-desktop-aarch64","manifest_r2":"manifest-desktop.json","sums_r2":"SHA256SUMS-desktop","smoke_timeout":360,"memory":1536,"qcow2_glob":"bomtree-os-desktop-*.qcow2"}]'
           if [ -z "$VARIANT" ] || [ "$VARIANT" = "all" ]; then
-            selected="$(jq -c '.' <<< "$all")"
+            # Keep tag/default "all" builds on busybox + systemd until Wave C/D desktop packages land in bomtree.
+            selected="$(jq -c 'map(select(.name == "busybox" or .name == "systemd"))' <<< "$all")"
           else
-            selected="$(jq -c --arg v "$VARIANT" 'map(select(.init == $v))' <<< "$all")"
+            selected="$(jq -c --arg v "$VARIANT" 'map(select(.name == $v))' <<< "$all")"
           fi
           echo "matrix=${selected}" >> "$GITHUB_OUTPUT"
           echo "Selected matrix: ${selected}"
@@ -103,7 +105,7 @@ jobs:
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
           echo "Resolved demo image version: ${ver}"
 
-      - name: Build aarch64 Demo 1 image (${{ matrix.init }})
+      - name: Build aarch64 Demo 1 image (${{ matrix.name }})
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           BOMTREE_REPO: ${{ inputs.bomtree_repo || 'https://github.com/bomtree/bomtree.git' }}
@@ -112,6 +114,7 @@ jobs:
           set -euo pipefail
           ./setup/build-demo-image.sh \
             --init "${{ matrix.init }}" \
+            --desktop "${{ matrix.desktop }}" \
             --arch aarch64 \
             --out "${{ matrix.out_dir }}" \
             --version "$VERSION" \
@@ -119,14 +122,14 @@ jobs:
             --bomtree-rev "$BOMTREE_REV" \
             --boot-timeout 5
 
-      - name: Smoke-test Demo 1 qcow2 in UEFI QEMU (aarch64, ${{ matrix.init }})
+      - name: Smoke-test Demo 1 qcow2 in UEFI QEMU (aarch64, ${{ matrix.name }})
         run: |
           set -euo pipefail
           ./setup/run-qemu.sh \
             --arch aarch64 \
             --uefi \
             --smoke-test \
-            --memory 1024 \
+            --memory "${{ matrix.memory }}" \
             --cpus 2 \
             --timeout "${{ matrix.smoke_timeout }}" \
             ${{ matrix.out_dir }}/${{ matrix.qcow2_glob }}
