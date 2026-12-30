@@ -125,6 +125,14 @@ func patchELFSelfRunpath(path, placeholder, selfLibDir string) (bool, error) {
 	if ef.Class != elf.ELFCLASS64 && ef.Class != elf.ELFCLASS32 {
 		return false, nil
 	}
+	if ef.Type != elf.ET_EXEC && ef.Type != elf.ET_DYN {
+		return false, nil
+	}
+	if ef.OSABI == elf.ELFOSABI_STANDALONE {
+		// Standalone/VM ELF containers (e.g. GNU Guile .go bytecode objects)
+		// use their own loader and custom .dynamic sections without OS RUNPATHs.
+		return false, nil
+	}
 	if selfLibDir != "" && len(selfLibDir) != len(placeholder) {
 		return false, fmt.Errorf("self libDir %q length %d != placeholder %q length %d", selfLibDir, len(selfLibDir), placeholder, len(placeholder))
 	}
@@ -139,20 +147,8 @@ func patchELFSelfRunpath(path, placeholder, selfLibDir string) (bool, error) {
 	if dynSec == nil {
 		return false, nil
 	}
-	if dynSec.Offset+dynSec.Size > uint64(len(data)) {
+	if dynSec.Offset > uint64(len(data)) || dynSec.Size > uint64(len(data))-dynSec.Offset {
 		return false, fmt.Errorf("corrupt .dynamic section bounds")
-	}
-
-	dynstrIdx := int(dynSec.Link)
-	if dynstrIdx < 0 || dynstrIdx >= len(ef.Sections) {
-		return false, fmt.Errorf("invalid .dynamic string table link index %d", dynstrIdx)
-	}
-	dynstrSec := ef.Sections[dynstrIdx]
-	if dynstrSec.Type != elf.SHT_STRTAB {
-		return false, fmt.Errorf("linked section %d is not SHT_STRTAB", dynstrIdx)
-	}
-	if dynstrSec.Offset+dynstrSec.Size > uint64(len(data)) {
-		return false, fmt.Errorf("corrupt .dynstr section bounds")
 	}
 
 	bo := ef.ByteOrder
@@ -186,6 +182,8 @@ func patchELFSelfRunpath(path, placeholder, selfLibDir string) (bool, error) {
 		}
 	}
 
+	var dynstrSec *elf.Section
+	var dynstrIdx int
 	numEntries := dynSec.Size / entrySize
 	modified := false
 	for idx := uint64(0); idx < numEntries; {
@@ -196,6 +194,19 @@ func patchELFSelfRunpath(path, placeholder, selfLibDir string) (bool, error) {
 		if tag != int64(elf.DT_RUNPATH) && tag != int64(elf.DT_RPATH) {
 			idx++
 			continue
+		}
+		if dynstrSec == nil {
+			dynstrIdx = int(dynSec.Link)
+			if dynstrIdx <= 0 || dynstrIdx >= len(ef.Sections) {
+				return false, fmt.Errorf("invalid .dynamic string table link index %d", dynstrIdx)
+			}
+			dynstrSec = ef.Sections[dynstrIdx]
+			if dynstrSec.Type != elf.SHT_STRTAB {
+				return false, fmt.Errorf("linked section %d is not SHT_STRTAB", dynstrIdx)
+			}
+			if dynstrSec.Offset > uint64(len(data)) || dynstrSec.Size > uint64(len(data))-dynstrSec.Offset {
+				return false, fmt.Errorf("corrupt .dynstr section bounds")
+			}
 		}
 		if val >= dynstrSec.Size {
 			return false, fmt.Errorf("invalid DT_RUNPATH/DT_RPATH string offset %d (size %d)", val, dynstrSec.Size)
@@ -514,6 +525,9 @@ func AuditELFRPATH(outDir string, stagedUsrDirs ...string) ([]ELFRPathIssue, err
 		}
 		defer ef.Close()
 		if ef.Type != elf.ET_EXEC && ef.Type != elf.ET_DYN {
+			return nil
+		}
+		if ef.OSABI == elf.ELFOSABI_STANDALONE {
 			return nil
 		}
 		neededLibs, err := ef.ImportedLibraries()
