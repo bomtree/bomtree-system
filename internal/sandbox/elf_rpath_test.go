@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -701,4 +702,205 @@ func TestPatchELFSelfRunpathPreservesSetuid(t *testing.T) {
 	if info.Mode()&os.ModeSetuid == 0 || info.Mode().Perm() != 0o755 {
 		t.Fatalf("patched sudo mode = %v (%o), want setuid 0755", info.Mode(), info.Mode().Perm())
 	}
+}
+
+type synthDynEntry struct {
+	tag int64
+	val uint64
+}
+
+// writeSyntheticELF64 writes a minimal valid 64-bit little-endian ELF file with
+// sections: [0] SHT_NULL, [1] SHT_DYNAMIC (with configurable sh_link), [2] .shstrtab.
+func writeSyntheticELF64(t *testing.T, path string, typ elf.Type, osabi elf.OSABI, dynLink uint32, entries []synthDynEntry) []byte {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shstrtab := []byte("\x00.dynamic\x00.shstrtab\x00")
+	dynNameOff := uint32(1)
+	shstrNameOff := uint32(len("\x00.dynamic\x00"))
+
+	dynOff := uint64(64)
+	dynSize := uint64(len(entries) * 16)
+	shstrOff := dynOff + dynSize
+	shstrSize := uint64(len(shstrtab))
+	shOff := shstrOff + shstrSize
+
+	var buf bytes.Buffer
+	hdr := elf.Header64{
+		Ident: [elf.EI_NIDENT]byte{
+			0x7f, 'E', 'L', 'F',
+			byte(elf.ELFCLASS64),
+			byte(elf.ELFDATA2LSB),
+			byte(elf.EV_CURRENT),
+			byte(osabi),
+		},
+		Type:      uint16(typ),
+		Machine:   uint16(elf.EM_X86_64),
+		Version:   uint32(elf.EV_CURRENT),
+		Shoff:     shOff,
+		Ehsize:    64,
+		Shentsize: 64,
+		Shnum:     3,
+		Shstrndx:  2,
+	}
+	if err := binary.Write(&buf, binary.LittleEndian, &hdr); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if err := binary.Write(&buf, binary.LittleEndian, uint64(e.tag)); err != nil {
+			t.Fatal(err)
+		}
+		if err := binary.Write(&buf, binary.LittleEndian, e.val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf.Write(shstrtab)
+
+	sections := []elf.Section64{
+		{
+			Type: uint32(elf.SHT_NULL),
+		},
+		{
+			Name:      dynNameOff,
+			Type:      uint32(elf.SHT_DYNAMIC),
+			Off:       dynOff,
+			Size:      dynSize,
+			Link:      dynLink,
+			Addralign: 8,
+			Entsize:   16,
+		},
+		{
+			Name:      shstrNameOff,
+			Type:      uint32(elf.SHT_STRTAB),
+			Off:       shstrOff,
+			Size:      shstrSize,
+			Addralign: 1,
+		},
+	}
+	for _, s := range sections {
+		if err := binary.Write(&buf, binary.LittleEndian, &s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	data := buf.Bytes()
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prove the fixture parses cleanly with debug/elf and contains SHT_DYNAMIC.
+	ef, err := elf.Open(path)
+	if err != nil {
+		t.Fatalf("elf.Open(%s): %v", path, err)
+	}
+	defer ef.Close()
+	if ef.SectionByType(elf.SHT_DYNAMIC) == nil {
+		t.Fatalf("synthetic ELF %s missing SHT_DYNAMIC", path)
+	}
+	return data
+}
+
+func TestPatchELFSelfRunpathNonStandardELF(t *testing.T) {
+	placeholder := SelfLibDirPlaceholder("guile")
+
+	t.Run("guile_standalone_dynamic_without_dynstr", func(t *testing.T) {
+		tmp := t.TempDir()
+		outDir := filepath.Join(tmp, "out")
+		goPath := filepath.Join(outDir, "usr/lib/guile/3.0/ccache/ice-9/and-let-star.go")
+		before := writeSyntheticELF64(t, goPath, elf.ET_DYN, elf.ELFOSABI_STANDALONE, 0, []synthDynEntry{
+			{tag: int64(elf.DT_INIT), val: 0x1000},
+			{tag: 0x37146000, val: 0x00030000},
+			{tag: int64(elf.DT_NULL), val: 0},
+		})
+
+		modified, err := patchELFSelfRunpath(goPath, placeholder, "")
+		if err != nil {
+			t.Fatalf("patchELFSelfRunpath returned error: %v", err)
+		}
+		if modified {
+			t.Fatal("expected standalone ELF not to be modified")
+		}
+		after, err := os.ReadFile(goPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("standalone ELF bytes were modified")
+		}
+
+		// Also create a dummy relocated library directory so AuditELFRPATH scans all ELFs.
+		dummyBomtree := filepath.Join(outDir, "usr/lib/bomtree/guile-0123456789ab")
+		if err := os.MkdirAll(dummyBomtree, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dummyBomtree, "libguile-3.0.so.1"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := FinalizePlatformArtifacts(outDir, "guile", "3.0.12", nil); err != nil {
+			t.Fatalf("FinalizePlatformArtifacts failed: %v", err)
+		}
+		issues, err := AuditELFRPATH(outDir)
+		if err != nil {
+			t.Fatalf("AuditELFRPATH failed: %v", err)
+		}
+		if len(issues) != 0 {
+			t.Fatalf("expected 0 AuditELFRPATH issues, got %+v", issues)
+		}
+	})
+
+	t.Run("sysv_dynamic_without_dynstr_or_runpath", func(t *testing.T) {
+		tmp := t.TempDir()
+		p := filepath.Join(tmp, "nodystr.so")
+		before := writeSyntheticELF64(t, p, elf.ET_DYN, elf.ELFOSABI_NONE, 0, []synthDynEntry{
+			{tag: int64(elf.DT_INIT), val: 0x1000},
+			{tag: int64(elf.DT_NULL), val: 0},
+		})
+
+		modified, err := patchELFSelfRunpath(p, placeholder, "")
+		if err != nil {
+			t.Fatalf("patchELFSelfRunpath returned error: %v", err)
+		}
+		if modified {
+			t.Fatal("expected dynstr-less ELF without DT_RUNPATH not to be modified")
+		}
+		after, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("ELF bytes were modified")
+		}
+	})
+
+	t.Run("sysv_dynamic_with_runpath_and_missing_dynstr_errors", func(t *testing.T) {
+		tmp := t.TempDir()
+		p := filepath.Join(tmp, "badrunpath.so")
+		writeSyntheticELF64(t, p, elf.ET_DYN, elf.ELFOSABI_NONE, 0, []synthDynEntry{
+			{tag: int64(elf.DT_RUNPATH), val: 1},
+			{tag: int64(elf.DT_NULL), val: 0},
+		})
+
+		if _, err := patchELFSelfRunpath(p, placeholder, ""); err == nil {
+			t.Fatal("expected error for DT_RUNPATH with missing .dynstr link, got nil")
+		}
+	})
+
+	t.Run("relocatable_elf_skipped", func(t *testing.T) {
+		tmp := t.TempDir()
+		p := filepath.Join(tmp, "obj.o")
+		writeSyntheticELF64(t, p, elf.ET_REL, elf.ELFOSABI_NONE, 0, []synthDynEntry{
+			{tag: int64(elf.DT_RUNPATH), val: 1},
+			{tag: int64(elf.DT_NULL), val: 0},
+		})
+
+		modified, err := patchELFSelfRunpath(p, placeholder, "")
+		if err != nil {
+			t.Fatalf("patchELFSelfRunpath returned error for ET_REL: %v", err)
+		}
+		if modified {
+			t.Fatal("expected ET_REL ELF not to be modified")
+		}
+	})
 }
