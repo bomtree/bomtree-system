@@ -915,4 +915,160 @@ package(
 	}
 }
 
+func TestRunGraphStage0DoesNotSubstituteRemoteCache(t *testing.T) {
+	ctx := context.Background()
+	tarData, tarHash := buildTestTarGz(t, map[string]string{
+		"tool.c": "int main(void){return 0;}\n",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(tarData)
+	}))
+	defer srv.Close()
 
+	repoDir := t.TempDir()
+	files := map[string]string{
+		"REPO.bt": `repo_meta(name = "mini", schema_version = 1, platforms = ["x86_64", "aarch64"])` + "\n",
+		"lib/fetch.bt": `def https_tarball(url, hash):
+    return source_spec(handler = "https_tarball", url = url, hash = hash)
+`,
+		"pkgs/m/minitool/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "minitool",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+gcc -static -O2 -fno-ident -Wl,--build-id=none -x c - -o "$OUT/out/usr/bin/sh" <<'EOF'
+#include <stdlib.h>
+#include <sys/stat.h>
+int main(void) {
+    return 0;
+}
+EOF
+""",
+)
+`,
+		"pkgs/s/seedtool/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "seedtool",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = """
+mkdir -p "$OUT/out/usr/bin"
+echo ok > "$OUT/out/usr/bin/seedtool"
+""",
+)
+`,
+		"pkgs/o/other/BUILD.bt": `load("//lib/fetch.bt", "https_tarball")
+
+package(
+    name = "other",
+    version = "1.0.0",
+    kind = "binary",
+    license = "MIT",
+    src = https_tarball(
+        url = "` + srv.URL + `/tool.tar.gz",
+        hash = "` + tarHash + `",
+    ),
+    outputs = ["out"],
+    build_cmd = "true",
+)
+`,
+	}
+	for rel, body := range files {
+		p := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit(t, repoDir, "init", "-b", "main")
+	runGit(t, repoDir, "config", "user.email", "test@bomtree.local")
+	runGit(t, repoDir, "config", "user.name", "Test")
+	runGit(t, repoDir, "add", ".")
+	runGit(t, repoDir, "commit", "-m", "seed")
+	runGit(t, repoDir, "tag", "v1.0.0")
+
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStoreDir := t.TempDir()
+	seedRep, err := RunGraph(ctx, GraphOptions{
+		StoreDir:   seedStoreDir,
+		RepoURL:    repoDir,
+		RepoRev:    "v1.0.0",
+		RepoAlias:  "bomtree",
+		Arch:       "x86_64",
+		MaxStage:   Stage1InitialNative,
+		SigningKey: priv,
+		BuilderID:  "seed-builder",
+		KeyID:      "bootstrap",
+		StagePackages: [4][]string{
+			{"bomtree#minitool", "bomtree#seedtool"},
+			{"bomtree#seedtool"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed RunGraph: %v", err)
+	}
+
+	cacheDir := t.TempDir()
+	remote, err := cache.NewClient("file://" + cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedStore := store.New(seedStoreDir)
+	for _, h := range seedRep.Built {
+		if _, err := remote.PushRealisation(ctx, seedStore, h, nil, "", ""); err != nil {
+			t.Fatalf("PushRealisation(%s): %v", h, err)
+		}
+	}
+
+	policy := &cache.TrustPolicy{
+		Keys:   map[string]*store.Verifier{"bootstrap": pub},
+		Quorum: 1,
+	}
+	rep, err := RunGraph(ctx, GraphOptions{
+		StoreDir:    t.TempDir(),
+		RepoURL:     repoDir,
+		RepoRev:     "v1.0.0",
+		RepoAlias:   "bomtree",
+		Arch:        "x86_64",
+		MaxStage:    Stage1InitialNative,
+		RemoteCache: remote,
+		TrustPolicy: policy,
+		StagePackages: [4][]string{
+			{"bomtree#minitool", "bomtree#seedtool"},
+			{"bomtree#seedtool", "bomtree#other"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunGraph with remote cache: %v", err)
+	}
+	if s0Seed, ok := rep.Stages[0].Packages["seedtool"]; !ok || s0Seed.Substituted {
+		t.Fatalf("expected Stage0HostSeed to build seedtool locally without remote substitution, got: %+v", s0Seed)
+	}
+	if s1Seed, ok := rep.Stages[1].Packages["seedtool"]; !ok || !s1Seed.Substituted {
+		t.Fatalf("expected Stage1InitialNative to substitute seedtool from remote cache, got: %+v", s1Seed)
+	}
+	if s1Other, ok := rep.Stages[1].Packages["other"]; !ok || s1Other.Substituted {
+		t.Fatalf("expected Stage1InitialNative to build uncached other locally, got: %+v", s1Other)
+	}
+}

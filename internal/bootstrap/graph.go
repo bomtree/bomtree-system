@@ -201,7 +201,11 @@ func RunGraph(ctx context.Context, opts GraphOptions) (*Report, error) {
 		if stg == Stage0HostSeed {
 			bOpts.HostProvidedPkgs = map[string]bool{"gcc": true, "glibc": true}
 		}
-		if opts.RemoteCache != nil && opts.TrustPolicy != nil {
+		// Never substitute remote-cached binaries in Stage0HostSeed: Stage 0 executes
+		// against host glibc (via HostProvidedPkgs), whereas cached Stage 1+ binaries
+		// link against Bomtree's glibc and fail when host glibc is older (e.g. perl
+		// POSIX.so needing GLIBC_2.42/2.43/2.44 on Ubuntu 24.04 glibc 2.39).
+		if stg != Stage0HostSeed && opts.RemoteCache != nil && opts.TrustPolicy != nil {
 			bOpts.RemoteCache = opts.RemoteCache
 			bOpts.TrustPolicy = opts.TrustPolicy
 			bOpts.PullSplits = []string{"out", "dev"}
