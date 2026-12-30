@@ -8,6 +8,7 @@ set -euo pipefail
 #
 # Options:
 #   --init busybox|systemd    Init variant (default: busybox)
+#   --desktop none|labwc      Desktop variant (default: none; requires --init systemd)
 #   --arch aarch64|x86_64     Target architecture (default: host arch)
 #   --out DIR                 Output directory (default: ./dist/demo)
 #   --version VER             Release version label (default: git tag or 0.1.0)
@@ -22,15 +23,16 @@ set -euo pipefail
 #   --busybox-bin PATH        Static target-arch busybox binary (default: host busybox when native, or extracted from bomtree#busybox when cross-building)
 #   --bomtree-bin PATH        Prebuilt target-arch static bomtree binary
 #   --bomtreed-bin PATH       Prebuilt target-arch static bomtreed binary
-#   --size-mb N               Virtual raw disk size in MiB (default: 768 busybox, 1536 systemd)
+#   --size-mb N               Virtual raw disk size in MiB (default: 768 busybox, 1536 systemd, 2048 desktop)
 #   --boot-timeout N          systemd-boot picker timeout in seconds (default: 5)
 #   --extra-kargs STR         Extra kernel command-line args
 #
 # Outputs in --out:
 #   bomtree-os-<ver>-<sha8>.qcow2          (busybox) Compressed GPT UEFI disk image (96 MiB FAT32 ESP + ext4 BOMTREE_ROOT)
 #   bomtree-os-systemd-<ver>-<sha8>.qcow2  (systemd) Compressed GPT UEFI disk image (128 MiB FAT32 ESP + ext4 BOMTREE_ROOT)
+#   bomtree-os-desktop-<ver>-<sha8>.qcow2  (desktop) Compressed GPT UEFI disk image (128 MiB FAT32 ESP + ext4 BOMTREE_ROOT)
 #   SHA256SUMS                             SHA-256 checksum for the .qcow2 image
-#   manifest.json                          Build metadata (version, init, arch, sha256, size_bytes, virtual_bytes, packages, generations)
+#   manifest.json                          Build metadata (version, init, desktop, arch, sha256, size_bytes, virtual_bytes, packages, generations)
 #   vmlinuz / initrd.img                   Copies for optional direct QEMU boot debugging
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -53,6 +55,7 @@ arch_to_goarch() {
 
 HOST_ARCH="$(normalize_arch "$(uname -m)")"
 INIT_MODE="busybox"
+DESKTOP_MODE="none"
 TARGET_ARCH="$HOST_ARCH"
 OUT_DIR="${REPO_ROOT}/dist/demo"
 VERSION=""
@@ -114,6 +117,7 @@ SYSTEMD_OS_PKGS=(
 while [ $# -gt 0 ]; do
     case "$1" in
         --init) INIT_MODE="$2"; shift 2 ;;
+        --desktop) DESKTOP_MODE="$2"; shift 2 ;;
         --arch) TARGET_ARCH="$(normalize_arch "$2")"; shift 2 ;;
         --out) OUT_DIR="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
@@ -132,7 +136,7 @@ while [ $# -gt 0 ]; do
         --boot-timeout) BOOT_TIMEOUT="$2"; shift 2 ;;
         --extra-kargs) EXTRA_KARGS="$2"; shift 2 ;;
         -h|--help)
-            sed -n '3,34p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '3,36p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -144,8 +148,20 @@ case "$INIT_MODE" in
     *) echo "ERROR: --init must be 'busybox' or 'systemd' (got '$INIT_MODE')" >&2; exit 2 ;;
 esac
 
+case "$DESKTOP_MODE" in
+    none|labwc) ;;
+    *) echo "ERROR: --desktop must be 'none' or 'labwc' (got '$DESKTOP_MODE')" >&2; exit 2 ;;
+esac
+
+if [ "$DESKTOP_MODE" != "none" ] && [ "$INIT_MODE" != "systemd" ]; then
+    echo "ERROR: --desktop requires --init systemd" >&2
+    exit 2
+fi
+
 if [ -z "$SIZE_MB" ]; then
-    if [ "$INIT_MODE" = "systemd" ]; then
+    if [ "$DESKTOP_MODE" != "none" ]; then
+        SIZE_MB=2048
+    elif [ "$INIT_MODE" = "systemd" ]; then
         SIZE_MB=1536
     else
         SIZE_MB=768
@@ -732,26 +748,50 @@ EOF
     MANIFEST_PKGS=("${SHOWCASE_PKGS[@]}")
 else
     # systemd Demo OS closure.
-    STAGE_SYSTEM_BT="${WORK}/stage-system.bt"
-    {
-        echo "repos = {"
-        echo "    \"bomtree\": repo(url = \"file://${LOCAL_REPO}\", rev = \"${BOMTREE_SHA}\"),"
-        echo "}"
-        echo ""
-        echo "system("
-        echo "    profile = \"demo\","
-        echo "    packages = ["
-        for p in "${SYSTEMD_OS_PKGS[@]}"; do
-            echo "        \"${p}\","
-        done
-        echo "    ],"
-        echo ")"
-    } > "$STAGE_SYSTEM_BT"
+    write_system_bt() {
+        local out_path="$1"
+        local repo_url="$2"
+        local is_desktop="$3"
+        {
+            echo "repos = {"
+            echo "    \"bomtree\": repo(url = \"${repo_url}\", rev = \"${BOMTREE_SHA}\"),"
+            echo "}"
+            echo ""
+            if [ "$is_desktop" = "1" ]; then
+                echo "overrides = ["
+                echo "    override(target = \"bomtree#mesa\", replacement = \"bomtree#mesa[-llvm]\"),"
+                echo "]"
+                echo ""
+            fi
+            echo "system("
+            echo "    profile = \"demo\","
+            if [ "$is_desktop" = "1" ]; then
+                echo "    desktop = \"${DESKTOP_MODE}\","
+                echo "    display_manager = \"greetd\","
+            fi
+            echo "    packages = ["
+            for p in "${SYSTEMD_OS_PKGS[@]}"; do
+                echo "        \"${p}\","
+            done
+            echo "    ],"
+            echo ")"
+        } > "$out_path"
+    }
+
+    STAGE_SYSTEM_BT_GEN1="${WORK}/stage-system-gen1.bt"
+    STAGE_SYSTEM_BT_GEN2="${WORK}/stage-system-gen2.bt"
+    write_system_bt "$STAGE_SYSTEM_BT_GEN1" "file://${LOCAL_REPO}" 0
+    if [ "$DESKTOP_MODE" != "none" ]; then
+        write_system_bt "$STAGE_SYSTEM_BT_GEN2" "file://${LOCAL_REPO}" 1
+    else
+        cp "$STAGE_SYSTEM_BT_GEN1" "$STAGE_SYSTEM_BT_GEN2"
+    fi
 
     prepare_systemd_overlay() {
         local dst="$1"
         local pretty="$2"
         local motd_content="$3"
+        local is_desktop_gen="${4:-0}"
         mkdir -p \
             "${dst}/usr/bin" \
             "${dst}/usr/sbin" \
@@ -832,12 +872,28 @@ EOF
 /usr/bin/sh
 /usr/bin/bash
 EOF
-        echo "root:x:0:0:root:/root:/bin/bash" > "${dst}/usr/share/factory/etc/passwd"
-        cat > "${dst}/usr/share/factory/etc/group" <<'EOF'
+        if [ "$DESKTOP_MODE" != "none" ]; then
+            cat > "${dst}/usr/share/factory/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/bash
+demo:x:1000:1000:Bomtree Demo:/home/demo:/bin/bash
+EOF
+            cat > "${dst}/usr/share/factory/etc/group" <<'EOF'
+root:x:0:
+wheel:x:10:root,demo
+video:x:44:demo,greeter
+input:x:104:demo
+render:x:105:demo
+bomtree:x:990:root,demo
+demo:x:1000:
+EOF
+        else
+            echo "root:x:0:0:root:/root:/bin/bash" > "${dst}/usr/share/factory/etc/passwd"
+            cat > "${dst}/usr/share/factory/etc/group" <<'EOF'
 root:x:0:
 wheel:x:10:root
 bomtree:x:990:root
 EOF
+        fi
         ln -sf ../run/systemd/resolve/stub-resolv.conf "${dst}/usr/share/factory/etc/resolv.conf"
         ln -sf ../proc/self/mounts "${dst}/usr/share/factory/etc/mtab"
 
@@ -902,21 +958,13 @@ EOF
 
         echo "%wheel ALL=(ALL:ALL) ALL" > "${dst}/usr/share/factory/etc/sudoers.d/wheel"
         chmod 0440 "${dst}/usr/share/factory/etc/sudoers.d/wheel"
+        if [ "$DESKTOP_MODE" != "none" ]; then
+            echo "demo ALL=(ALL:ALL) NOPASSWD: ALL" > "${dst}/usr/share/factory/etc/sudoers.d/demo"
+            chmod 0440 "${dst}/usr/share/factory/etc/sudoers.d/demo"
+            echo "d /home/demo 0755 demo demo -" > "${dst}/usr/lib/tmpfiles.d/bomtree-demo-user.conf"
+        fi
 
-        {
-            echo "repos = {"
-            echo "    \"bomtree\": repo(url = \"file:///srv/bomtree-repo\", rev = \"${BOMTREE_SHA}\"),"
-            echo "}"
-            echo ""
-            echo "system("
-            echo "    profile = \"demo\","
-            echo "    packages = ["
-            for p in "${SYSTEMD_OS_PKGS[@]}"; do
-                echo "        \"${p}\","
-            done
-            echo "    ],"
-            echo ")"
-        } > "${dst}/usr/share/factory/etc/bomtree/system.bt"
+        write_system_bt "${dst}/usr/share/factory/etc/bomtree/system.bt" "file:///srv/bomtree-repo" "$is_desktop_gen"
         if [ -f "$KEYS_FILE" ]; then
             cp "$KEYS_FILE" "${dst}/usr/share/factory/etc/bomtree/keys.bt"
         fi
@@ -927,31 +975,65 @@ EOF
     # - /etc/shadow & /etc/gshadow require strict 0600 permissions on ext4
     : > "${ROOTFS}/etc/machine-id"
     chmod 0444 "${ROOTFS}/etc/machine-id"
-    echo "root::19000:0:99999:7:::" > "${ROOTFS}/etc/shadow"
+    if [ "$DESKTOP_MODE" != "none" ]; then
+        printf "root::19000:0:99999:7:::\ndemo::19000:0:99999:7:::\n" > "${ROOTFS}/etc/shadow"
+        printf "root:::\nwheel:::\nvideo:::\ninput:::\nrender:::\nbomtree:::\ndemo:::\n" > "${ROOTFS}/etc/gshadow"
+    else
+        echo "root::19000:0:99999:7:::" > "${ROOTFS}/etc/shadow"
+        printf "root:::\nwheel:::\nbomtree:::\n" > "${ROOTFS}/etc/gshadow"
+    fi
     chmod 0600 "${ROOTFS}/etc/shadow"
-    printf "root:::\nwheel:::\nbomtree:::\n" > "${ROOTFS}/etc/gshadow"
     chmod 0600 "${ROOTFS}/etc/gshadow"
 
-    # 10. Stage Generation 1 (systemd base without bomtree-tour).
-    echo "[build-demo] Staging Generation 1 (systemd base, arch=${TARGET_ARCH})..."
+    if [ "$DESKTOP_MODE" != "none" ]; then
+        GEN1_PKG_NAME="bomtree-demo-desktop-base"
+        GEN2_PKG_NAME="bomtree-demo-desktop"
+        GEN1_PRETTY="Bomtree Linux ${VERSION} (Demo Gen 1 — Headless Base)"
+        GEN2_PRETTY="Bomtree Linux ${VERSION} (Demo — Desktop)"
+        GEN2_MOTD="Welcome to Bomtree Linux Desktop (${DESKTOP_MODE})!
+  /usr is read-only composefs from /bomtree/objects; /etc and /var are mutable.
+  Two OS generations are staged offline (Gen 1 headless base, Gen 2 active ${DESKTOP_MODE} desktop).
+  desktop-sway is pre-cached offline in /bomtree for live switching:
+    bomtree desktop disable --now
+    bomtree desktop enable --now
+    sudo bomtree desktop set sway && sudo systemctl soft-reboot
+    sudo bomtree rollback 2 && sudo systemctl soft-reboot"
+    else
+        GEN1_PKG_NAME="bomtree-demo-systemd-base"
+        GEN2_PKG_NAME="bomtree-demo-systemd"
+        GEN1_PRETTY="Bomtree Linux ${VERSION} (Demo Gen 1 — systemd Base)"
+        GEN2_PRETTY="Bomtree Linux ${VERSION} (Demo — systemd)"
+        GEN2_MOTD="Welcome to Bomtree Linux (systemd)!
+  /usr is read-only composefs from /bomtree/objects; /etc and /var are mutable.
+  Two OS generations are staged offline (Gen 1 base, Gen 2 active showcase).
+
+  Run 'bomtree-tour' for a guided 5-step walkthrough, or jump right in:
+    systemctl status | bomtree generations
+    cd ~/demo && bomtree eval --tree bomtree#nginx
+    bomtree run -f ~/demo/bomtree.bt bomtree#jq -- jq --version"
+    fi
+
+    # 10. Stage Generation 1 (systemd base without bomtree-tour or desktop).
+    echo "[build-demo] Staging Generation 1 (${GEN1_PKG_NAME}, arch=${TARGET_ARCH})..."
     USR_GEN1="${WORK}/usr-gen1"
     prepare_systemd_overlay "$USR_GEN1" \
-        "Bomtree Linux ${VERSION} (Demo Gen 1 — systemd Base)" \
+        "$GEN1_PRETTY" \
         "Welcome to Bomtree Linux (Generation 1 — systemd Base).
   - /usr is read-only composefs; /etc and /var are writable.
-  - Switch back to the full demo with: bomtree rollback 2 && systemctl soft-reboot"
+  - Switch back to the full demo with: bomtree rollback 2 && systemctl soft-reboot" \
+        0
 
     "$HOST_BOMTREE_BIN" image stage \
         --store "${ROOTFS}/bomtree" \
         --etc "${ROOTFS}/etc" \
         --var-lib "${ROOTFS}/var/lib/bomtree" \
         --boot "$ESP_STAGE" \
-        -f "$STAGE_SYSTEM_BT" \
+        -f "$STAGE_SYSTEM_BT_GEN1" \
         --overlay-usr "$USR_GEN1" \
         --build-store "$BUILD_STORE" \
         --target "$TARGET_ARCH" \
         "${CACHE_ARGS[@]}" \
-        --pkg-name "bomtree-demo-systemd-base" \
+        --pkg-name "$GEN1_PKG_NAME" \
         --pkg-version "$VERSION" \
         --profile "demo" \
         --boot-timeout "$BOOT_TIMEOUT" \
@@ -965,19 +1047,17 @@ EOF
     mkdir -p "${ROOTFS}/var/lib/bomtree/etc-snapshots/1/files"
     cp -a "${ROOTFS}/etc/." "${ROOTFS}/var/lib/bomtree/etc-snapshots/1/files/"
 
-    # 11. Stage Generation 2 (default: full systemd showcase + bomtree-tour + bomtree-smoke).
-    echo "[build-demo] Staging Generation 2 (systemd full showcase + bomtree-tour, arch=${TARGET_ARCH})..."
+    # 11. Stage Generation 2 (default: full systemd showcase or desktop + bomtree-tour + bomtree-smoke).
+    echo "[build-demo] Staging Generation 2 (${GEN2_PKG_NAME}, desktop=${DESKTOP_MODE}, arch=${TARGET_ARCH})..."
     USR_GEN2="${WORK}/usr-gen2"
+    IS_DESKTOP_GEN2=0
+    if [ "$DESKTOP_MODE" != "none" ]; then
+        IS_DESKTOP_GEN2=1
+    fi
     prepare_systemd_overlay "$USR_GEN2" \
-        "Bomtree Linux ${VERSION} (Demo — systemd)" \
-        "Welcome to Bomtree Linux (systemd)!
-  /usr is read-only composefs from /bomtree/objects; /etc and /var are mutable.
-  Two OS generations are staged offline (Gen 1 base, Gen 2 active showcase).
-
-  Run 'bomtree-tour' for a guided 5-step walkthrough, or jump right in:
-    systemctl status | bomtree generations
-    cd ~/demo && bomtree eval --tree bomtree#nginx
-    bomtree run -f ~/demo/bomtree.bt bomtree#jq -- jq --version"
+        "$GEN2_PRETTY" \
+        "$GEN2_MOTD" \
+        "$IS_DESKTOP_GEN2"
 
     cp "${SCRIPT_DIR}/bomtree-tour.sh" "${USR_GEN2}/usr/bin/bomtree-tour"
     chmod 0755 "${USR_GEN2}/usr/bin/bomtree-tour"
@@ -985,17 +1065,31 @@ EOF
     chmod 0755 "${USR_GEN2}/usr/lib/bomtree/vm-smoke-systemd.sh"
     ln -sf ../lib/bomtree/vm-smoke-systemd.sh "${USR_GEN2}/usr/sbin/bomtree-smoke"
 
+    if [ "$DESKTOP_MODE" != "none" ]; then
+        cat > "${USR_GEN2}/usr/bin/bomtree-session" <<'EOF'
+#!/bin/sh
+if command -v labwc >/dev/null 2>&1; then
+    exec labwc
+elif command -v sway >/dev/null 2>&1; then
+    exec sway
+else
+    exec /bin/bash -l
+fi
+EOF
+        chmod 0755 "${USR_GEN2}/usr/bin/bomtree-session"
+    fi
+
     "$HOST_BOMTREE_BIN" image stage \
         --store "${ROOTFS}/bomtree" \
         --etc "${ROOTFS}/etc" \
         --var-lib "${ROOTFS}/var/lib/bomtree" \
         --boot "$ESP_STAGE" \
-        -f "$STAGE_SYSTEM_BT" \
+        -f "$STAGE_SYSTEM_BT_GEN2" \
         --overlay-usr "$USR_GEN2" \
         --build-store "$BUILD_STORE" \
         --target "$TARGET_ARCH" \
         "${CACHE_ARGS[@]}" \
-        --pkg-name "bomtree-demo-systemd" \
+        --pkg-name "$GEN2_PKG_NAME" \
         --pkg-version "$VERSION" \
         --profile "demo" \
         --boot-timeout "$BOOT_TIMEOUT" \
@@ -1004,9 +1098,148 @@ EOF
         --root-param "LABEL=BOMTREE_ROOT" \
         --extra-kargs "$KARGS"
 
-    ESP_SIZE_MB=128
-    IMG_PREFIX="bomtree-os-systemd"
-    MANIFEST_PKGS=("${SYSTEMD_OS_PKGS[@]}" "${SHOWCASE_PKGS[@]}")
+    if [ "$DESKTOP_MODE" != "none" ]; then
+        # Place greetd autologin config in mutable /etc (never /usr/share/factory/etc/greetd/config.toml)
+        # to avoid MergeManifests conflicts with bomtree#greetd.
+        mkdir -p "${ROOTFS}/etc/greetd"
+        cat > "${ROOTFS}/etc/greetd/config.toml" <<'EOF'
+[terminal]
+vt = 1
+
+[initial_session]
+command = "/usr/bin/bomtree-session"
+user = "demo"
+
+[default_session]
+command = "tuigreet --time --remember --sessions /usr/share/wayland-sessions"
+user = "greeter"
+EOF
+        if [ -d "${ROOTFS}/var/lib/bomtree/etc-snapshots/2/files" ]; then
+            mkdir -p "${ROOTFS}/var/lib/bomtree/etc-snapshots/2/files/greetd"
+            cp -a "${ROOTFS}/etc/greetd/config.toml" "${ROOTFS}/var/lib/bomtree/etc-snapshots/2/files/greetd/config.toml"
+        fi
+
+        # Pre-cache bomtree#desktop-sway offline inside /bomtree (sharing mesa[-llvm]).
+        echo "[build-demo] Pre-caching bomtree#desktop-sway offline into target /bomtree..."
+        SWAY_PRECACHE_BT="${WORK}/sway-precache.bt"
+        cat > "$SWAY_PRECACHE_BT" <<EOF
+repos = {
+    "bomtree": repo(url = "file://${LOCAL_REPO}", rev = "${BOMTREE_SHA}"),
+}
+
+overrides = [
+    override(target = "bomtree#mesa", replacement = "bomtree#mesa[-llvm]"),
+]
+EOF
+        SWAY_BUILD_JSON="${WORK}/sway-build.json"
+        "$HOST_BOMTREE_BIN" build \
+            --store "$BUILD_STORE" \
+            --target "$TARGET_ARCH" \
+            -f "$SWAY_PRECACHE_BT" \
+            "${CACHE_ARGS[@]}" \
+            "${RUNTIME_ONLY_ARGS[@]}" \
+            --no-test \
+            --json \
+            bomtree#desktop-sway > "$SWAY_BUILD_JSON"
+        SWAY_EVAL_JSON="${WORK}/sway-eval.json"
+        "$HOST_BOMTREE_BIN" eval \
+            --store "$BUILD_STORE" \
+            --target "$TARGET_ARCH" \
+            -f "$SWAY_PRECACHE_BT" \
+            bomtree#desktop-sway > "$SWAY_EVAL_JSON"
+
+        python3 - "$BUILD_STORE" "${ROOTFS}/bomtree" "$SWAY_EVAL_JSON" <<'PY'
+import json, os, shutil, sys
+
+src_store, dst_store, eval_json_path = sys.argv[1:4]
+with open(eval_json_path) as f:
+    graph = json.load(f)
+
+nodes = graph["nodes"]
+runtime_ids = set()
+stack = list(graph["roots"])
+while stack:
+    nid = stack.pop()
+    if nid in runtime_ids:
+        continue
+    n = nodes.get(nid)
+    if not n or n.get("kind") == "source":
+        continue
+    runtime_ids.add(nid)
+    for dep in n.get("runtime_deps") or []:
+        if dep not in runtime_ids:
+            stack.append(dep)
+
+pkg_index = {}
+src_pkg_dir = os.path.join(src_store, "pkg")
+for fname in os.listdir(src_pkg_dir):
+    if fname.endswith(".manifest") and "-" in fname:
+        digest = fname.split("-", 1)[0]
+        pkg_index.setdefault(digest, []).append(fname)
+
+copied_blobs = 0
+copied_pkgs = 0
+
+def copy_blob(digest_hex):
+    global copied_blobs
+    rel = os.path.join(digest_hex[:2], digest_hex)
+    src = os.path.join(src_store, "objects", rel)
+    dst = os.path.join(dst_store, "objects", rel)
+    if os.path.exists(dst):
+        return
+    if not os.path.exists(src):
+        raise SystemExit(f"missing object blob {src}")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.copyfile(src, dst)
+    copied_blobs += 1
+
+for nid in sorted(runtime_ids):
+    n = nodes[nid]
+    ih = n["input_hash"].removeprefix("sha256:")
+    src_real = os.path.join(src_store, "realisations", ih + ".json")
+    if not os.path.exists(src_real):
+        raise SystemExit(f"missing realisation {src_real} for {nid}")
+    dst_real = os.path.join(dst_store, "realisations", ih + ".json")
+    if not os.path.exists(dst_real):
+        shutil.copyfile(src_real, dst_real)
+    with open(src_real) as f:
+        real = json.load(f)
+
+    eih = (real.get("effective_input_hash") or "").removeprefix("sha256:")
+    if eih:
+        se = os.path.join(src_store, "realisations", eih + ".json")
+        de = os.path.join(dst_store, "realisations", eih + ".json")
+        if os.path.exists(se) and not os.path.exists(de):
+            shutil.copyfile(se, de)
+
+    for out_name, out_val in (real.get("outputs") or {}).items():
+        out_hash = out_val.removeprefix("sha256:")
+        matches = [f for f in pkg_index.get(out_hash, []) if f.endswith(f"-{out_name}.manifest")]
+        if not matches:
+            continue
+        mf_name = matches[0]
+        src_mf = os.path.join(src_pkg_dir, mf_name)
+        dst_mf = os.path.join(dst_store, "pkg", mf_name)
+        if not os.path.exists(dst_mf):
+            shutil.copyfile(src_mf, dst_mf)
+        with open(src_mf) as f:
+            manifest = json.load(f)
+        for entry in manifest.get("entries", []):
+            if entry.get("type") == "reg" and entry.get("sha256"):
+                copy_blob(entry["sha256"].removeprefix("sha256:"))
+    copied_pkgs += 1
+
+print(f"[build-demo] Pre-cached {copied_pkgs} desktop-sway package(s) and {copied_blobs} new blob(s)")
+PY
+
+        ESP_SIZE_MB=128
+        IMG_PREFIX="bomtree-os-desktop"
+        MANIFEST_PKGS=("${SYSTEMD_OS_PKGS[@]}" "bomtree#desktop-${DESKTOP_MODE}" "bomtree#greetd" "bomtree#desktop-sway" "${SHOWCASE_PKGS[@]}")
+    else
+        ESP_SIZE_MB=128
+        IMG_PREFIX="bomtree-os-systemd"
+        MANIFEST_PKGS=("${SYSTEMD_OS_PKGS[@]}" "${SHOWCASE_PKGS[@]}")
+    fi
 fi
 
 # Verify both generations and loader.conf timeout.
@@ -1076,11 +1309,11 @@ FINAL_BYTES="$(stat -c '%s' "$FINAL_PATH")"
 
 (cd "$OUT_DIR" && sha256sum "$FINAL_NAME" > SHA256SUMS)
 
-python3 - "$OUT_DIR/manifest.json" "$FINAL_NAME" "$VERSION" "$INIT_MODE" "$TARGET_ARCH" "$FULL_SHA" "$FINAL_BYTES" "$VIRTUAL_BYTES" "$BOMTREE_SHA" "$BOOT_TIMEOUT" "${MANIFEST_PKGS[@]}" <<'PY'
+python3 - "$OUT_DIR/manifest.json" "$FINAL_NAME" "$VERSION" "$INIT_MODE" "$DESKTOP_MODE" "$TARGET_ARCH" "$FULL_SHA" "$FINAL_BYTES" "$VIRTUAL_BYTES" "$BOMTREE_SHA" "$BOOT_TIMEOUT" "${MANIFEST_PKGS[@]}" <<'PY'
 import datetime, json, sys
 
-out_path, fname, ver, init_mode, arch, sha256, size_bytes, virtual_bytes, repo_sha, boot_timeout = sys.argv[1:11]
-pkgs = list(dict.fromkeys(sys.argv[11:]))
+out_path, fname, ver, init_mode, desktop_mode, arch, sha256, size_bytes, virtual_bytes, repo_sha, boot_timeout = sys.argv[1:12]
+pkgs = list(dict.fromkeys(sys.argv[12:]))
 manifest = {
     "filename": fname,
     "version": ver,
@@ -1096,6 +1329,8 @@ manifest = {
     "packages": pkgs,
     "built_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
+if desktop_mode != "none":
+    manifest["desktop"] = desktop_mode
 with open(out_path, "w") as f:
     json.dump(manifest, f, indent=2)
     f.write("\n")

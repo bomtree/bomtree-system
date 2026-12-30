@@ -142,7 +142,7 @@ func cmdApply(ctx context.Context, args []string) error {
 	if prev, perr := gm.Current(); perr == nil && prev != nil {
 		for _, p := range prev.Packages {
 			switch p.Package {
-			case "bomtree-os-base", "bomtree-base", "bomtree-demo", "bomtree-demo-base", "bomtree-demo-systemd", "bomtree-demo-systemd-base":
+			case "bomtree-os-base", "bomtree-base", "bomtree-demo", "bomtree-demo-base", "bomtree-demo-systemd", "bomtree-demo-systemd-base", "bomtree-demo-desktop", "bomtree-demo-desktop-base":
 			default:
 				continue
 			}
