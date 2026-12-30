@@ -249,20 +249,20 @@ The same three-layer pattern extends cleanly to full desktops using packages alr
 
 1. **Phase 1 — Foundation (`bomtree` & `bomtree-system`)**
    - [x] Per-dependency output selection (`^<output>`) and `output_deps` in `bomtree-system` (Option C, merged in PR #50).
-   - [x] `kind = "meta"` (optional `src`) support in `bomtree-system` (`feat/meta-and-desktop`).
-   - [ ] Split `bomtree:pkgs/s/systemd/BUILD.bt` into `outputs = ["out", "libs", "dev"]` with `output_deps` and migrate the 11 `eudev` consumers to `//pkgs/s/systemd^libs`.
-   - [ ] Enable `-Dlibseat-logind=systemd` in `bomtree:pkgs/s/seatd/BUILD.bt`.
-   - [ ] Enable `CONFIG_DRM_VIRTIO_GPU_KMS=y` and `CONFIG_VIRTIO_VSOCKETS=y` in `bomtree:pkgs/l/linux/BUILD.bt`; add a `llvm` feature flag (default `True`) to `bomtree:pkgs/m/mesa/BUILD.bt` so only the `waarm64` demo overrides to `mesa[-llvm]`.
-2. **Phase 2 — Declarative Desktop Management (`bomtree-system`, `feat/meta-and-desktop`)**
+   - [x] `kind = "meta"` (optional `src`) support in `bomtree-system`.
+   - [x] Split `bomtree:pkgs/s/systemd/BUILD.bt` into `outputs = ["out", "libs", "dev"]` with `output_deps` and migrate the `eudev` consumers to `//pkgs/s/systemd^libs`.
+   - [x] Enable `-Dlibseat-logind=systemd` in `bomtree:pkgs/s/seatd/BUILD.bt`.
+   - [x] Enable `CONFIG_DRM_VIRTIO_GPU_KMS=y`, `CONFIG_VIRTIO_VSOCKETS=y`, `CONFIG_DMI_SYSFS=y`, and `CONFIG_FW_CFG_SYSFS=y` in `bomtree:pkgs/l/linux/BUILD.bt`; add a `llvm` feature flag (default `True`) to `bomtree:pkgs/m/mesa/BUILD.bt` so only the `waarm64` demo overrides to `mesa[-llvm]`.
+2. **Phase 2 — Declarative Desktop Management (`bomtree-system`)**
    - [x] Add `desktop` and `display_manager` to `system(...)` in [`internal/eval/workspace.go`](../internal/eval/workspace.go) and AST editors in [`internal/sysconfig/sysconfig.go`](../internal/sysconfig/sysconfig.go).
    - [x] Wire `default.target` / `display-manager.service` management into `bomtree apply` and add `bomtree desktop {list,status,set,add,remove,enable,disable}`.
    - [x] Fix `bomtree-demo-systemd` carry-forward in [`cmd/bomtree/m5.go`](../cmd/bomtree/m5.go).
 3. **Phase 3 — Lightweight Desktop Packages (`bomtree`, one package per PR)**
-   - [ ] Add `greetd`, `tuigreet`, `labwc`, `foot`, `sfwbar`, `fuzzel`, `swaybg`, `mako`, and `sway`.
-   - [ ] Add `desktop-labwc` and `desktop-sway` meta-packages with session descriptors and factory configs.
+   - [x] Add `greetd`, `tuigreet`, `labwc`, `foot` (with `glibc-locales`), `sfwbar`, `fuzzel`, `swaybg`, `mako`, and `sway`.
+   - [x] Add `desktop-labwc` and `desktop-sway` meta-packages with session descriptors and factory configs.
 4. **Phase 4 — Browser Demo (`bomtree-system` + `bomtree-demo`)**
-   - [ ] Add `--desktop labwc` to [`setup/build-demo-image.sh`](../setup/build-demo-image.sh) (Gen 1 headless, Gen 2 `labwc` + offline `sway`, `greetd` autologin, optional `waarm64` agent).
-   - [ ] Register `bomtree-os-desktop` (`"display": "3d"`) in `bomtree-demo:deploy/disks/demos.json`, `bomtree-demo:scripts/update-demo-image.mjs`, and `bomtree-demo:web/app/public/store.json`.
+   - [x] Add `--desktop labwc` to [`setup/build-demo-image.sh`](../setup/build-demo-image.sh) (Gen 1 headless, Gen 2 `labwc` + offline `sway`, `greetd` autologin, `--materialize-dir=false`, `variant=all` in `.github/workflows/demo-image.yml`, and dynamic `waarm64` guest agent injection via SMBIOS Type 11 / `fw_cfg` / `vsock`).
+   - [x] Register `bomtree-os-desktop` (`"display": "3d"`) in `bomtree-demo:deploy/disks/demos.json`, `bomtree-demo:scripts/update-demo-image.mjs`, and `bomtree-demo:web/app/public/store.json`.
 
 ---
 
