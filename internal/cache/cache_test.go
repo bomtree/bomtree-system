@@ -929,3 +929,329 @@ func TestPullRealisationMatchingRejectsEffectiveHashMismatch(t *testing.T) {
 		t.Fatalf("unexpected result: pulled=%+v stats=%+v", pulled, stats)
 	}
 }
+
+func TestHTTPBackendRetry5xx(t *testing.T) {
+	origDelay := retryBaseDelay
+	retryBaseDelay = 0
+	t.Cleanup(func() { retryBaseDelay = origDelay })
+
+	ctx := context.Background()
+
+	// Helper to run a scripted response sequence per server.
+	newScriptedServer := func(handler func(attempt int, w http.ResponseWriter, r *http.Request)) (*httptest.Server, *int, *sync.Mutex) {
+		var mu sync.Mutex
+		var count int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			count++
+			n := count
+			mu.Unlock()
+			handler(n, w, r)
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &count, &mu
+	}
+
+	// 1. Recovery on 3rd retry (500, 502, 503, 200).
+	srv, count, mu := newScriptedServer(func(n int, w http.ResponseWriter, _ *http.Request) {
+		switch n {
+		case 1:
+			w.WriteHeader(http.StatusInternalServerError)
+		case 2:
+			w.WriteHeader(http.StatusBadGateway)
+		case 3:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			_, _ = w.Write([]byte("ok"))
+		}
+	})
+	b := &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	got, err := b.Get(ctx, "realisations/recover.json")
+	if err != nil || string(got) != "ok" {
+		t.Fatalf("Get recovery = (%q, %v), want (\"ok\", nil)", got, err)
+	}
+	mu.Lock()
+	gotCount := *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("Get recovery requests = %d, want 4", gotCount)
+	}
+
+	// 2. Persistent 500 -> treated as os.ErrNotExist after 4 attempts.
+	srv, count, mu = newScriptedServer(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if _, err := b.Get(ctx, "realisations/always500.json"); !errors.Is(err, os.ErrNotExist) || !os.IsNotExist(err) {
+		t.Fatalf("Get persistent 500 err = %v, want os.ErrNotExist", err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("Get persistent 500 requests = %d, want 4", gotCount)
+	}
+
+	// 3. Non-5xx errors (404, 403) are NOT retried.
+	srv, count, mu = newScriptedServer(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if _, err := b.Get(ctx, "realisations/404.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Get 404 err = %v, want os.ErrNotExist", err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("Get 404 requests = %d, want 1", gotCount)
+	}
+
+	srv, count, mu = newScriptedServer(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if _, err := b.Get(ctx, "realisations/403.json"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Get 403 err = %v, want non-ErrNotExist error", err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 1 {
+		t.Fatalf("Get 403 requests = %d, want 1", gotCount)
+	}
+
+	// 4. Head retries 500 -> returns (false, nil) after 4 attempts, or (true, nil) on recovery.
+	srv, count, mu = newScriptedServer(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if exists, err := b.Head(ctx, "pkg/always500.tar.zst"); err != nil || exists {
+		t.Fatalf("Head persistent 500 = (%v, %v), want (false, nil)", exists, err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("Head persistent 500 requests = %d, want 4", gotCount)
+	}
+
+	srv, count, mu = newScriptedServer(func(n int, w http.ResponseWriter, _ *http.Request) {
+		if n < 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if exists, err := b.Head(ctx, "pkg/recover.tar.zst"); err != nil || !exists {
+		t.Fatalf("Head recovery = (%v, %v), want (true, nil)", exists, err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 3 {
+		t.Fatalf("Head recovery requests = %d, want 3", gotCount)
+	}
+
+	// 5. Put retries 500 and succeeds on 3rd retry; persistent 500 returns an error (never swallowed).
+	srv, count, mu = newScriptedServer(func(n int, w http.ResponseWriter, _ *http.Request) {
+		if n < 4 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if err := b.Put(ctx, "pkg/recover.tar.zst", []byte("data"), "application/zstd"); err != nil {
+		t.Fatalf("Put recovery err = %v, want nil", err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("Put recovery requests = %d, want 4", gotCount)
+	}
+
+	srv, count, mu = newScriptedServer(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if err := b.Put(ctx, "pkg/fail.tar.zst", []byte("data"), "application/zstd"); err == nil {
+		t.Fatal("Put persistent 500 err = nil, want error")
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("Put persistent 500 requests = %d, want 4", gotCount)
+	}
+
+	// 6. PullRealisation: persistent 500 on realisation returns os.ErrNotExist after 4 attempts.
+	pub, priv, err := store.GenerateHybridKeyPair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := &TrustPolicy{Keys: map[string]*store.Verifier{"b1": pub}, Quorum: 1}
+	inHash := "sha256:" + strings.Repeat("5", 64)
+	inHex := store.TrimHashPrefix(inHash)
+
+	srv, count, mu = newScriptedServer(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	c := &Client{Backend: &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}}
+	if _, _, err := c.PullRealisation(ctx, store.New(t.TempDir()), inHash, policy, "out"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("PullRealisation persistent 500 err = %v, want os.ErrNotExist", err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("PullRealisation persistent 500 requests = %d, want 4", gotCount)
+	}
+
+	// 7. PullRealisation: valid realisation + persistent 500 on bundle wraps os.ErrNotExist after 4 bundle attempts.
+	stSeed := store.New(t.TempDir())
+	seedStoreWithPkg(t, stSeed, inHash, "retry-pkg", "1.0", []byte("payload"))
+	remoteDir := t.TempDir()
+	seedClient, err := NewClient("file://" + remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := seedClient.PushRealisation(ctx, stSeed, inHash, priv, "ci", "b1"); err != nil {
+		t.Fatalf("PushRealisation: %v", err)
+	}
+	realRaw, err := os.ReadFile(filepath.Join(remoteDir, "realisations", inHex+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bundleAttempts int
+	var bmu sync.Mutex
+	srvBundle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/realisations/") {
+			_, _ = w.Write(realRaw)
+			return
+		}
+		bmu.Lock()
+		bundleAttempts++
+		bmu.Unlock()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srvBundle.Close)
+	c = &Client{Backend: &HTTPBackend{BaseURL: srvBundle.URL, Client: srvBundle.Client()}}
+	if _, _, err := c.PullRealisation(ctx, store.New(t.TempDir()), inHash, policy, "out"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("PullRealisation bundle 500 err = %v, want wrapped os.ErrNotExist", err)
+	}
+	bmu.Lock()
+	gotBundle := bundleAttempts
+	bmu.Unlock()
+	if gotBundle != 4 {
+		t.Fatalf("PullRealisation bundle 500 attempts = %d, want 4", gotBundle)
+	}
+
+	// 8. Context cancellation during retry backoff returns context.Canceled (NOT os.ErrNotExist).
+	retryBaseDelay = 200 * time.Millisecond
+	srv, count, mu = newScriptedServer(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	b = &HTTPBackend{BaseURL: srv.URL, Client: srv.Client()}
+	if _, err := b.Get(cancelCtx, "realisations/cancel.json"); !errors.Is(err, context.Canceled) || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Get cancelled during backoff err = %v, want context.Canceled", err)
+	}
+}
+
+func TestS3BackendRetry5xx(t *testing.T) {
+	origDelay := retryBaseDelay
+	retryBaseDelay = 0
+	t.Cleanup(func() { retryBaseDelay = origDelay })
+
+	ctx := context.Background()
+	newS3 := func(handler func(attempt int, w http.ResponseWriter, r *http.Request)) (*S3Backend, *int, *sync.Mutex) {
+		var mu sync.Mutex
+		var count int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			count++
+			n := count
+			mu.Unlock()
+			handler(n, w, r)
+		}))
+		t.Cleanup(srv.Close)
+		return &S3Backend{
+			Bucket:    "bomtree-cache",
+			Region:    "auto",
+			Endpoint:  srv.URL,
+			AccessKey: "AKIAEXAMPLE",
+			SecretKey: "SECRETEXAMPLE",
+			Client:    srv.Client(),
+			Now:       func() time.Time { return time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC) },
+		}, &count, &mu
+	}
+
+	// Get recovers on retry.
+	s3b, count, mu := newS3(func(n int, w http.ResponseWriter, _ *http.Request) {
+		if n < 3 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte("s3-ok"))
+	})
+	got, err := s3b.Get(ctx, "realisations/recover.json")
+	if err != nil || string(got) != "s3-ok" {
+		t.Fatalf("S3 Get recovery = (%q, %v), want (\"s3-ok\", nil)", got, err)
+	}
+	mu.Lock()
+	gotCount := *count
+	mu.Unlock()
+	if gotCount != 3 {
+		t.Fatalf("S3 Get recovery requests = %d, want 3", gotCount)
+	}
+
+	// Get persistent 500 -> os.ErrNotExist after 4 attempts.
+	s3b, count, mu = newS3(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if _, err := s3b.Get(ctx, "realisations/fail.json"); !errors.Is(err, os.ErrNotExist) || !os.IsNotExist(err) {
+		t.Fatalf("S3 Get persistent 500 err = %v, want os.ErrNotExist", err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("S3 Get persistent 500 requests = %d, want 4", gotCount)
+	}
+
+	// Head persistent 500 -> (false, nil) after 4 attempts.
+	s3b, count, mu = newS3(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if exists, err := s3b.Head(ctx, "pkg/fail.tar.zst"); err != nil || exists {
+		t.Fatalf("S3 Head persistent 500 = (%v, %v), want (false, nil)", exists, err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("S3 Head persistent 500 requests = %d, want 4", gotCount)
+	}
+
+	// Put persistent 500 -> error after 4 attempts (never swallowed), preserving snippet.
+	s3b, count, mu = newS3(func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("<Error><Code>InternalError</Code></Error>"))
+	})
+	if err := s3b.Put(ctx, "pkg/fail.tar.zst", []byte("data"), "application/zstd"); err == nil || !strings.Contains(err.Error(), "InternalError") {
+		t.Fatalf("S3 Put persistent 500 err = %v, want error containing InternalError", err)
+	}
+	mu.Lock()
+	gotCount = *count
+	mu.Unlock()
+	if gotCount != 4 {
+		t.Fatalf("S3 Put persistent 500 requests = %d, want 4", gotCount)
+	}
+}
