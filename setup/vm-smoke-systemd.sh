@@ -151,6 +151,19 @@ if [ -x /usr/bin/bomtree-tour ]; then
     '
 fi
 
+# Desktop browser (GNOME Web / Epiphany) assertions when epiphany is installed.
+if command -v epiphany >/dev/null 2>&1; then
+    check "epiphany --version succeeds" sh -c 'epiphany --version | grep -qi "Web"'
+    check "merged GSettings schemas include epiphany, desktop-interface, and gtk4" sh -c '
+        test -s /run/bomtree/glib-schemas/gschemas.compiled &&
+        GSETTINGS_SCHEMA_DIR=/run/bomtree/glib-schemas gsettings list-schemas | grep -qx "org.gnome.Epiphany" &&
+        GSETTINGS_SCHEMA_DIR=/run/bomtree/glib-schemas gsettings list-schemas | grep -qx "org.gnome.desktop.interface" &&
+        GSETTINGS_SCHEMA_DIR=/run/bomtree/glib-schemas gsettings list-schemas | grep -qx "org.gtk.gtk4.Settings.FileChooser"
+    '
+    check "glib-networking GnuTLS GIO module installed" test -f /usr/lib/gio/modules/libgiognutls.so
+    check "dbus-run-session and CA trust bundle available" sh -c 'test -x /usr/bin/dbus-run-session && test -r /etc/ssl/certs/ca-certificates.crt'
+fi
+
 # Optional two-phase live apply + /etc 3-way merge + bomtreed + bomtree soft-reboot + rollback smoke test.
 if grep -q 'bomtree.smoke.softreboot=1' /proc/cmdline 2>/dev/null; then
     CUR_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id)"

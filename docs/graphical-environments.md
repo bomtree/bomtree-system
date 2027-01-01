@@ -186,20 +186,18 @@ Per `bomtree-demo:BOMTREE.md`, `bomtree-demo:web/app/public/store.json`, and `bo
 | Graphics & input | `wayland`, `wlroots`, `libinput`, `mesa`, `pixman`, `xkeyboard-config` | **Already packaged** | Requires `eudev` → `systemd^libs` migration |
 | Optional secondary DE | `sway` (`desktop-sway`) | New (C/Meson, ~2 MB) | Reuses ~95% of `desktop-labwc`'s closure |
 
-### Shrinking the Demo Image Only: `mesa[-llvm]`
+### Shrinking Minimal Images: `mesa[-llvm]`
 
-`bomtree:pkgs/m/mesa/BUILD.bt` currently links shared LLVM (`//pkgs/l/llvm`) solely for `llvmpipe`/`swrast`, adding ~60–100 MB compressed to the image. **`virgl` does not need LLVM**, and 2D fallback uses `wlroots`'s `pixman` renderer.
+`bomtree:pkgs/m/mesa/BUILD.bt` links shared LLVM (`//pkgs/l/llvm`) solely for `llvmpipe`/`swrast` (~66 MB compressed). **`virgl` does not need LLVM**, and 2D fallback uses `wlroots`'s `pixman` renderer.
 
-- **Default for normal VMs and bare metal (`llvm = True`):** Normal workstations, bare-metal installs, and standard QEMU/KVM VMs keep LLVM enabled (needed for AMD `radeonsi`, software `llvmpipe` fallback, and Vulkan `lavapipe`).
-- **Browser demo only (`mesa[-llvm]`):** Only the `waarm64` demo image opts out of LLVM (`-Dgallium-drivers=virgl,softpipe -Dllvm=disabled`), applied cleanly in [`setup/build-demo-image.sh`](../setup/build-demo-image.sh)'s generated `system.bt`:
+- **Default for normal VMs, bare metal, and the browser demo (`llvm = True`):** Normal workstations, bare-metal installs, standard QEMU/KVM VMs, and the `waarm64` desktop demo image keep LLVM enabled. The demo image ships GNOME Web (`bomtree#epiphany` + `bomtree#glib-networking`), whose `webkitgtk` and `gtk:4` dependencies are cached on `cache.bomtree.org` against default `mesa[llvm=true]`; overriding `mesa[-llvm]` would invalidate those hashes and force a full `webkitgtk` rebuild.
+- **Custom minimal builds without WebKitGTK (`mesa[-llvm]`):** Custom headless or lightweight graphical images that omit `webkitgtk`/`epiphany` can still opt out of LLVM (`-Dgallium-drivers=virgl,softpipe -Dllvm=disabled`) via `overrides`:
 
 ```starlark
 overrides = [
     override(target = "bomtree#mesa", replacement = "bomtree#mesa[-llvm]"),
 ]
 ```
-
-This keeps the browser demo's graphical delta to roughly **~30–50 MB compressed** without affecting any standard Bomtree OS install.
 
 ---
 
@@ -272,5 +270,5 @@ The same three-layer pattern extends cleanly to full desktops using packages alr
 - [x] **Meta-package mechanism:** Add `kind = "meta"` (no `src` required) in `bomtree-system/internal/eval` for desktop bundles.
 - [x] **`system.bt` schema:** Use dedicated `desktop` and `display_manager` fields on `system(...)`.
 - [x] **Default display manager:** Use `greetd` (+ `tuigreet`) as the simple lightweight default.
-- [x] **`mesa[-llvm]` scope:** Keep `llvm = True` as the default for normal VMs and bare-metal installs; enable `mesa[-llvm]` **only** in the `waarm64` browser demo image (via `overrides`).
+- [x] **`mesa[-llvm]` scope:** Keep `llvm = True` as the default for normal VMs, bare-metal installs, and the `waarm64` desktop demo image (so `webkitgtk`/`gtk:4`/`epiphany` hit `cache.bomtree.org`); `mesa[-llvm]` remains available via `overrides` for minimal custom builds without WebKitGTK.
 - [x] **Repo location:** Finalized document committed at `docs/graphical-environments.md` in `bomtree-system`.
