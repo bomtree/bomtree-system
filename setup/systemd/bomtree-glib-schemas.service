@@ -1,0 +1,17 @@
+[Unit]
+Description=Compile merged GLib GSettings schemas into /run
+Documentation=https://github.com/bomtree/bomtree-system
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target display-manager.service
+ConditionPathIsExecutable=/usr/bin/glib-compile-schemas
+ConditionDirectoryNotEmpty=/usr/share/glib-2.0/schemas
+
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/mkdir -p /run/bomtree/glib-schemas
+ExecStart=/usr/bin/glib-compile-schemas --targetdir=/run/bomtree/glib-schemas /usr/share/glib-2.0/schemas
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target

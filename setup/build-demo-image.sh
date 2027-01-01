@@ -23,7 +23,7 @@ set -euo pipefail
 #   --busybox-bin PATH        Static target-arch busybox binary (default: host busybox when native, or extracted from bomtree#busybox when cross-building)
 #   --bomtree-bin PATH        Prebuilt target-arch static bomtree binary
 #   --bomtreed-bin PATH       Prebuilt target-arch static bomtreed binary
-#   --size-mb N               Virtual raw disk size in MiB (default: 768 busybox, 1536 systemd, 2048 desktop)
+#   --size-mb N               Virtual raw disk size in MiB (default: 768 busybox, 1536 systemd, 3072 desktop)
 #   --boot-timeout N          systemd-boot picker timeout in seconds (default: 5)
 #   --extra-kargs STR         Extra kernel command-line args
 #
@@ -114,6 +114,11 @@ SYSTEMD_OS_PKGS=(
     bomtree#systemd-boot
 )
 
+DESKTOP_EXTRA_PKGS=(
+    bomtree#epiphany
+    bomtree#glib-networking
+)
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --init) INIT_MODE="$2"; shift 2 ;;
@@ -160,7 +165,7 @@ fi
 
 if [ -z "$SIZE_MB" ]; then
     if [ "$DESKTOP_MODE" != "none" ]; then
-        SIZE_MB=2048
+        SIZE_MB=3072
     elif [ "$INIT_MODE" = "systemd" ]; then
         SIZE_MB=1536
     else
@@ -761,12 +766,7 @@ else
             echo "    \"bomtree\": repo(url = \"${repo_url}\", rev = \"${BOMTREE_SHA}\"),"
             echo "}"
             echo ""
-            if [ "$is_desktop" = "1" ]; then
-                echo "overrides = ["
-                echo "    override(target = \"bomtree#mesa\", replacement = \"bomtree#mesa[-llvm]\"),"
-                echo "]"
-                echo ""
-            fi
+            # Desktop includes epiphany/webkitgtk, which depend on cached default mesa[llvm=true].
             echo "system("
             echo "    profile = \"demo\","
             if [ "$is_desktop" = "1" ]; then
@@ -777,6 +777,11 @@ else
             for p in "${SYSTEMD_OS_PKGS[@]}"; do
                 echo "        \"${p}\","
             done
+            if [ "$is_desktop" = "1" ]; then
+                for p in "${DESKTOP_EXTRA_PKGS[@]}"; do
+                    echo "        \"${p}\","
+                done
+            fi
             echo "    ],"
             echo ")"
         } > "$out_path"
@@ -800,6 +805,7 @@ else
             "${dst}/usr/bin" \
             "${dst}/usr/sbin" \
             "${dst}/usr/lib/bomtree" \
+            "${dst}/usr/lib/environment.d" \
             "${dst}/usr/lib/systemd/system" \
             "${dst}/usr/lib/systemd/system-preset" \
             "${dst}/usr/lib/sysusers.d" \
@@ -824,6 +830,9 @@ else
         cp "${SCRIPT_DIR}/systemd/50-bomtree.preset" "${dst}/usr/lib/systemd/system-preset/"
         cp "${SCRIPT_DIR}/systemd/sysusers.d/bomtree.conf" "${dst}/usr/lib/sysusers.d/"
         cp "${SCRIPT_DIR}/systemd/tmpfiles.d/bomtree.conf" "${dst}/usr/lib/tmpfiles.d/"
+        cat > "${dst}/usr/lib/environment.d/50-bomtree-glib.conf" <<'EOF'
+GSETTINGS_SCHEMA_DIR=/run/bomtree/glib-schemas
+EOF
 
         # Static enablement symlinks for core Bomtree OS plumbing.
         mkdir -p \
@@ -832,6 +841,7 @@ else
             "${dst}/usr/lib/systemd/system/multi-user.target.wants"
         ln -sf ../bomtree-soft-reboot-prepare.service "${dst}/usr/lib/systemd/system/soft-reboot.target.wants/bomtree-soft-reboot-prepare.service"
         ln -sf ../bomtree-generation-cleanup.service "${dst}/usr/lib/systemd/system/sysinit.target.wants/bomtree-generation-cleanup.service"
+        ln -sf ../bomtree-glib-schemas.service "${dst}/usr/lib/systemd/system/sysinit.target.wants/bomtree-glib-schemas.service"
         ln -sf ../bomtree-smoke.service "${dst}/usr/lib/systemd/system/multi-user.target.wants/bomtree-smoke.service"
 
         # Factory default enablement symlinks in /etc/systemd/system (admin-disableable via systemctl disable).
@@ -867,6 +877,9 @@ EOF
         cat > "${dst}/usr/share/factory/etc/profile" <<'EOF'
 export PATH=/usr/bin:/usr/sbin:/bin:/sbin
 export BOMTREE_STORE=/bomtree
+if [ -s /run/bomtree/glib-schemas/gschemas.compiled ]; then
+    export GSETTINGS_SCHEMA_DIR=/run/bomtree/glib-schemas
+fi
 export PS1='[\u@\h \W]# '
 EOF
         printf '%s\n' "$motd_content" > "${dst}/usr/share/factory/etc/motd"
@@ -997,6 +1010,7 @@ EOF
         GEN2_MOTD="Welcome to Bomtree Linux Desktop (${DESKTOP_MODE})!
   /usr is read-only composefs from /bomtree/objects; /etc and /var are mutable.
   Two OS generations are staged offline (Gen 1 headless base, Gen 2 active ${DESKTOP_MODE} desktop).
+  GNOME Web (epiphany) is included (right-click -> Web Browser, Super+D -> Web, or run 'epiphany').
   desktop-sway is pre-cached offline in /bomtree for live switching:
     bomtree desktop disable --now
     bomtree desktop enable --now
@@ -1075,10 +1089,23 @@ EOF
     if [ "$DESKTOP_MODE" != "none" ]; then
         cat > "${USR_GEN2}/usr/bin/bomtree-session" <<'EOF'
 #!/bin/sh
+export LANG="${LANG:-C.UTF-8}"
+if [ -s /run/bomtree/glib-schemas/gschemas.compiled ]; then
+    export GSETTINGS_SCHEMA_DIR=/run/bomtree/glib-schemas
+fi
+export GDK_DISABLE="${GDK_DISABLE:-offload}"
+
+run_wm() {
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+        exec dbus-run-session -- "$@"
+    fi
+    exec "$@"
+}
+
 if command -v labwc >/dev/null 2>&1; then
-    exec labwc
+    run_wm labwc
 elif command -v sway >/dev/null 2>&1; then
-    exec sway
+    run_wm sway
 else
     exec /bin/bash -l
 fi
@@ -1127,17 +1154,42 @@ EOF
             cp -a "${ROOTFS}/etc/greetd/config.toml" "${ROOTFS}/var/lib/bomtree/etc-snapshots/2/files/greetd/config.toml"
         fi
 
-        # Pre-cache bomtree#desktop-sway offline inside /bomtree (sharing mesa[-llvm]).
+        mkdir -p "${ROOTFS}/etc/xdg/labwc"
+        cat > "${ROOTFS}/etc/xdg/labwc/menu.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu">
+    <item label="Terminal">
+      <action name="Execute" command="foot" />
+    </item>
+    <item label="Web Browser">
+      <action name="Execute" command="epiphany" />
+    </item>
+    <item label="Applications">
+      <action name="Execute" command="fuzzel" />
+    </item>
+    <separator />
+    <item label="Reconfigure">
+      <action name="Reconfigure" />
+    </item>
+    <item label="Log Out">
+      <action name="Exit" />
+    </item>
+  </menu>
+</openbox_menu>
+EOF
+        if [ -d "${ROOTFS}/var/lib/bomtree/etc-snapshots/2/files" ]; then
+            mkdir -p "${ROOTFS}/var/lib/bomtree/etc-snapshots/2/files/xdg/labwc"
+            cp -a "${ROOTFS}/etc/xdg/labwc/menu.xml" "${ROOTFS}/var/lib/bomtree/etc-snapshots/2/files/xdg/labwc/menu.xml"
+        fi
+
+        # Pre-cache bomtree#desktop-sway offline inside /bomtree (sharing default mesa[llvm=true]).
         echo "[build-demo] Pre-caching bomtree#desktop-sway offline into target /bomtree..."
         SWAY_PRECACHE_BT="${WORK}/sway-precache.bt"
         cat > "$SWAY_PRECACHE_BT" <<EOF
 repos = {
     "bomtree": repo(url = "file://${LOCAL_REPO}", rev = "${BOMTREE_SHA}"),
 }
-
-overrides = [
-    override(target = "bomtree#mesa", replacement = "bomtree#mesa[-llvm]"),
-]
 EOF
         SWAY_BUILD_JSON="${WORK}/sway-build.json"
         "$HOST_BOMTREE_BIN" build \
@@ -1274,7 +1326,7 @@ PY
 
         ESP_SIZE_MB=128
         IMG_PREFIX="bomtree-os-desktop"
-        MANIFEST_PKGS=("${SYSTEMD_OS_PKGS[@]}" "bomtree#desktop-${DESKTOP_MODE}" "bomtree#greetd" "bomtree#desktop-sway" "${SHOWCASE_PKGS[@]}")
+        MANIFEST_PKGS=("${SYSTEMD_OS_PKGS[@]}" "bomtree#desktop-${DESKTOP_MODE}" "bomtree#greetd" "${DESKTOP_EXTRA_PKGS[@]}" "bomtree#desktop-sway" "${SHOWCASE_PKGS[@]}")
     else
         ESP_SIZE_MB=128
         IMG_PREFIX="bomtree-os-systemd"
