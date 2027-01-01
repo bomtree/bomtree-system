@@ -193,7 +193,7 @@ func LoadStagesConfig(path string) (*StagesConfig, error) {
 	return cfg, nil
 }
 
-// DefaultStagesConfig returns the built-in 17-package bootstrap specification
+// DefaultStagesConfig returns the built-in 18-package bootstrap specification
 // matching bootstrap/stages.bt so `bomtree bootstrap --run` works from any directory.
 func DefaultStagesConfig() *StagesConfig {
 	pkgs := []string{
@@ -204,6 +204,7 @@ func DefaultStagesConfig() *StagesConfig {
 		"bomtree#zlib",
 		"bomtree#make",
 		"bomtree#busybox",
+		"bomtree#ncurses",
 		"bomtree#bash",
 		"bomtree#coreutils",
 		"bomtree#m4",

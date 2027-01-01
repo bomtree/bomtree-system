@@ -173,6 +173,10 @@ func TestAppendInteractiveShellFallback(t *testing.T) {
 	bashH := writeManifest("bash", []store.Entry{
 		{Path: "usr/bin/bash", Type: "reg", Mode: 0o755, Size: 1, SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 	})
+	ncursesH := writeManifest("ncurses", []store.Entry{
+		{Path: "usr/lib/bomtree/ncurses-test/libncursesw.so.6", Type: "reg", Mode: 0o755, Size: 1, SHA256: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+		{Path: "usr/share/terminfo/x/xterm-256color", Type: "reg", Mode: 0o644, Size: 1, SHA256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+	})
 	glibcH := writeManifest("glibc", []store.Entry{
 		{Path: "usr/lib/libc.so.6", Type: "reg", Mode: 0o755, Size: 1, SHA256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
 	})
@@ -189,29 +193,29 @@ func TestAppendInteractiveShellFallback(t *testing.T) {
 	if err := st.WriteBootstrapBase("x86_64", &store.BootstrapBaseMeta{
 		Arch:          "x86_64",
 		Stage:         1,
-		ShellPackages: []string{bashH, glibcH, busyboxH},
+		ShellPackages: []string{bashH, ncursesH, glibcH, busyboxH},
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. curl alone gets bash + glibc + busybox.
+	// 1. curl alone gets bash + ncurses + glibc + busybox.
 	curlM, err := st.ReadPkgManifestByHash(curlH, "out")
 	if err != nil {
 		t.Fatal(err)
 	}
 	gotM, gotH := appendInteractiveShellFallback(st, "x86_64", []*store.Manifest{curlM}, []string{curlH})
-	if len(gotM) != 4 || len(gotH) != 4 || gotH[1] != bashH || gotH[2] != glibcH || gotH[3] != busyboxH {
-		t.Fatalf("curl fallback hashes = %v, want [curl bash glibc busybox]", gotH)
+	if len(gotM) != 5 || len(gotH) != 5 || gotH[1] != bashH || gotH[2] != ncursesH || gotH[3] != glibcH || gotH[4] != busyboxH {
+		t.Fatalf("curl fallback hashes = %v, want [curl bash ncurses glibc busybox]", gotH)
 	}
 
-	// 2. coreutils + curl gets bash + glibc and skips conflicting busybox.
+	// 2. coreutils + curl gets bash + ncurses + glibc and skips conflicting busybox.
 	coreM, err := st.ReadPkgManifestByHash(coreutilsH, "out")
 	if err != nil {
 		t.Fatal(err)
 	}
 	gotM, gotH = appendInteractiveShellFallback(st, "x86_64", []*store.Manifest{coreM, curlM}, []string{coreutilsH, curlH})
-	if len(gotM) != 4 || len(gotH) != 4 || gotH[2] != bashH || gotH[3] != glibcH {
-		t.Fatalf("coreutils+curl fallback hashes = %v, want [coreutils curl bash glibc]", gotH)
+	if len(gotM) != 5 || len(gotH) != 5 || gotH[2] != bashH || gotH[3] != ncursesH || gotH[4] != glibcH {
+		t.Fatalf("coreutils+curl fallback hashes = %v, want [coreutils curl bash ncurses glibc]", gotH)
 	}
 
 	// 3. When bash is already present, nothing is appended.

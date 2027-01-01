@@ -442,9 +442,9 @@ func persistBootstrapBase(
 		_ = os.RemoveAll(oldUsr)
 	}
 
-	// Record ordered interactive shell fallback hashes (bash + glibc first, busybox last).
+	// Record ordered interactive shell fallback hashes (bash + ncurses + glibc first, busybox last).
 	var shellPkgs []string
-	for _, name := range []string{"bash", "glibc", "busybox"} {
+	for _, name := range []string{"bash", "ncurses", "glibc", "busybox"} {
 		if h, ok := pkgOutMap[name]; ok && h != "" {
 			shellPkgs = append(shellPkgs, h)
 		}

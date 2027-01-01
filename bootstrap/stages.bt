@@ -10,6 +10,7 @@ _FULL_NATIVE = [
     "bomtree#zlib",
     "bomtree#make",
     "bomtree#busybox",
+    "bomtree#ncurses",
     "bomtree#bash",
     "bomtree#coreutils",
     "bomtree#m4",
