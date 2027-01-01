@@ -119,7 +119,7 @@ type BootstrapBaseMeta struct {
 	FromCache     bool              `json:"from_cache,omitempty"`
 	Packages      map[string]string `json:"packages"`                 // pkg name -> out output_hash
 	Realisations  []string          `json:"realisations,omitempty"`   // committed input_hashes
-	ShellPackages []string          `json:"shell_packages,omitempty"` // ordered out hashes for interactive shell fallback (bash, glibc, busybox)
+	ShellPackages []string          `json:"shell_packages,omitempty"` // ordered out hashes for interactive shell fallback (bash, ncurses, glibc, busybox)
 }
 
 // BootstrapDir returns <store>/bootstrap/<arch>.
