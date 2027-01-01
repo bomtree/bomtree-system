@@ -18,7 +18,36 @@ import (
 	"time"
 )
 
-const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+const (
+	emptySHA256           = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	maxServerErrorRetries = 3
+)
+
+var retryBaseDelay = 250 * time.Millisecond
+
+func isServerError(statusCode int) bool {
+	return statusCode >= 500 && statusCode <= 599
+}
+
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 4096))
+	_ = body.Close()
+}
+
+func sleepRetry(ctx context.Context, attempt int) error {
+	d := retryBaseDelay << attempt
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 // Backend abstracts static object storage for a Bomtree binary cache.
 type Backend interface {
@@ -191,25 +220,41 @@ func (b *HTTPBackend) Get(ctx context.Context, relPath string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
+	for attempt := 0; attempt <= maxServerErrorRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		if b.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+b.Token)
+		}
+		resp, err := b.httpClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			drainAndClose(resp.Body)
+			return nil, os.ErrNotExist
+		}
+		if isServerError(resp.StatusCode) {
+			drainAndClose(resp.Body)
+			if attempt < maxServerErrorRetries {
+				if err := sleepRetry(ctx, attempt); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return nil, os.ErrNotExist
+		}
+		if resp.StatusCode != http.StatusOK {
+			drainAndClose(resp.Body)
+			return nil, fmt.Errorf("GET %s: HTTP %s", u, resp.Status)
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return data, readErr
 	}
-	if b.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+b.Token)
-	}
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, os.ErrNotExist
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s: HTTP %s", u, resp.Status)
-	}
-	return io.ReadAll(resp.Body)
+	return nil, os.ErrNotExist
 }
 
 func (b *HTTPBackend) Head(ctx context.Context, relPath string) (bool, error) {
@@ -217,25 +262,37 @@ func (b *HTTPBackend) Head(ctx context.Context, relPath string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
-	if err != nil {
-		return false, err
+	for attempt := 0; attempt <= maxServerErrorRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+		if err != nil {
+			return false, err
+		}
+		if b.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+b.Token)
+		}
+		resp, err := b.httpClient().Do(req)
+		if err != nil {
+			return false, err
+		}
+		drainAndClose(resp.Body)
+		if resp.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		if isServerError(resp.StatusCode) {
+			if attempt < maxServerErrorRetries {
+				if err := sleepRetry(ctx, attempt); err != nil {
+					return false, err
+				}
+				continue
+			}
+			return false, nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return false, fmt.Errorf("HEAD %s: HTTP %s", u, resp.Status)
+		}
+		return true, nil
 	}
-	if b.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+b.Token)
-	}
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return false, err
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return false, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("HEAD %s: HTTP %s", u, resp.Status)
-	}
-	return true, nil
+	return false, nil
 }
 
 func (b *HTTPBackend) Put(ctx context.Context, relPath string, data []byte, contentType string) error {
@@ -243,26 +300,38 @@ func (b *HTTPBackend) Put(ctx context.Context, relPath string, data []byte, cont
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
-	if err != nil {
-		return err
+	for attempt := 0; attempt <= maxServerErrorRetries; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(data))
+		if err != nil {
+			return err
+		}
+		req.ContentLength = int64(len(data))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if b.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+b.Token)
+		}
+		resp, err := b.httpClient().Do(req)
+		if err != nil {
+			return err
+		}
+		drainAndClose(resp.Body)
+		if isServerError(resp.StatusCode) {
+			if attempt < maxServerErrorRetries {
+				if err := sleepRetry(ctx, attempt); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("PUT %s: HTTP %s", u, resp.Status)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("PUT %s: HTTP %s", u, resp.Status)
+		}
+		return nil
 	}
-	req.ContentLength = int64(len(data))
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	if b.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+b.Token)
-	}
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return err
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("PUT %s: HTTP %s", u, resp.Status)
-	}
-	return nil
+	return fmt.Errorf("PUT %s: retry loop exhausted", u)
 }
 
 // S3Backend accesses an S3-compatible bucket using pure-Go AWS Signature Version 4.
@@ -445,61 +514,110 @@ func readErrorSnippet(r io.Reader) string {
 }
 
 func (b *S3Backend) Get(ctx context.Context, relPath string) ([]byte, error) {
-	req, err := b.buildRequest(ctx, http.MethodGet, relPath, nil, "")
-	if err != nil {
-		return nil, err
-	}
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, os.ErrNotExist
-	}
-	if resp.StatusCode != http.StatusOK {
-		if snippet := readErrorSnippet(resp.Body); snippet != "" {
-			return nil, fmt.Errorf("S3 GET %s: HTTP %s: %s", relPath, resp.Status, snippet)
+	for attempt := 0; attempt <= maxServerErrorRetries; attempt++ {
+		req, err := b.buildRequest(ctx, http.MethodGet, relPath, nil, "")
+		if err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("S3 GET %s: HTTP %s", relPath, resp.Status)
+		resp, err := b.httpClient().Do(req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			drainAndClose(resp.Body)
+			return nil, os.ErrNotExist
+		}
+		if isServerError(resp.StatusCode) {
+			drainAndClose(resp.Body)
+			if attempt < maxServerErrorRetries {
+				if err := sleepRetry(ctx, attempt); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return nil, os.ErrNotExist
+		}
+		if resp.StatusCode != http.StatusOK {
+			snippet := readErrorSnippet(resp.Body)
+			_ = resp.Body.Close()
+			if snippet != "" {
+				return nil, fmt.Errorf("S3 GET %s: HTTP %s: %s", relPath, resp.Status, snippet)
+			}
+			return nil, fmt.Errorf("S3 GET %s: HTTP %s", relPath, resp.Status)
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return data, readErr
 	}
-	return io.ReadAll(resp.Body)
+	return nil, os.ErrNotExist
 }
 
 func (b *S3Backend) Head(ctx context.Context, relPath string) (bool, error) {
-	req, err := b.buildRequest(ctx, http.MethodHead, relPath, nil, "")
-	if err != nil {
-		return false, err
+	for attempt := 0; attempt <= maxServerErrorRetries; attempt++ {
+		req, err := b.buildRequest(ctx, http.MethodHead, relPath, nil, "")
+		if err != nil {
+			return false, err
+		}
+		resp, err := b.httpClient().Do(req)
+		if err != nil {
+			return false, err
+		}
+		drainAndClose(resp.Body)
+		if resp.StatusCode == http.StatusNotFound {
+			return false, nil
+		}
+		if isServerError(resp.StatusCode) {
+			if attempt < maxServerErrorRetries {
+				if err := sleepRetry(ctx, attempt); err != nil {
+					return false, err
+				}
+				continue
+			}
+			return false, nil
+		}
+		if resp.StatusCode != http.StatusOK {
+			return false, fmt.Errorf("S3 HEAD %s: HTTP %s", relPath, resp.Status)
+		}
+		return true, nil
 	}
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return false, err
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return false, nil
-	}
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("S3 HEAD %s: HTTP %s", relPath, resp.Status)
-	}
-	return true, nil
+	return false, nil
 }
 
 func (b *S3Backend) Put(ctx context.Context, relPath string, data []byte, contentType string) error {
-	req, err := b.buildRequest(ctx, http.MethodPut, relPath, data, contentType)
-	if err != nil {
-		return err
-	}
-	resp, err := b.httpClient().Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if snippet := readErrorSnippet(resp.Body); snippet != "" {
-			return fmt.Errorf("S3 PUT %s: HTTP %s: %s", relPath, resp.Status, snippet)
+	for attempt := 0; attempt <= maxServerErrorRetries; attempt++ {
+		req, err := b.buildRequest(ctx, http.MethodPut, relPath, data, contentType)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("S3 PUT %s: HTTP %s", relPath, resp.Status)
+		resp, err := b.httpClient().Do(req)
+		if err != nil {
+			return err
+		}
+		if isServerError(resp.StatusCode) {
+			if attempt < maxServerErrorRetries {
+				drainAndClose(resp.Body)
+				if err := sleepRetry(ctx, attempt); err != nil {
+					return err
+				}
+				continue
+			}
+			snippet := readErrorSnippet(resp.Body)
+			_ = resp.Body.Close()
+			if snippet != "" {
+				return fmt.Errorf("S3 PUT %s: HTTP %s: %s", relPath, resp.Status, snippet)
+			}
+			return fmt.Errorf("S3 PUT %s: HTTP %s", relPath, resp.Status)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			snippet := readErrorSnippet(resp.Body)
+			_ = resp.Body.Close()
+			if snippet != "" {
+				return fmt.Errorf("S3 PUT %s: HTTP %s: %s", relPath, resp.Status, snippet)
+			}
+			return fmt.Errorf("S3 PUT %s: HTTP %s", relPath, resp.Status)
+		}
+		drainAndClose(resp.Body)
+		return nil
 	}
-	return nil
+	return fmt.Errorf("S3 PUT %s: retry loop exhausted", relPath)
 }
